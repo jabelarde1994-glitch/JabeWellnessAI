@@ -1215,8 +1215,8 @@ struct BreathingCueScriptTests {
     }
 
     @Test func conversationLinesAreWarm() {
-        #expect(BreathingCueScript.coachName     == "Alex")
-        #expect(BreathingCueScript.thanks        == "Thank you for sharing that with me.")
+        #expect(BreathingVoiceChoice.alex.coachName == "Alex")
+        #expect(BreathingCueScript.thanks       == "Thank you for sharing that with me.")
         #expect(BreathingCueScript.readyQuestion == "Are you ready to start?")
         #expect(BreathingCueScript.readyAgain    == "Take your time. Just say yes when you'd like to start.")
         #expect(BreathingCueScript.declined      == "That's completely okay. I'll be right here whenever you'd like to breathe together.")
@@ -1247,8 +1247,8 @@ struct BreathingCueScriptTests {
     // Round 6: Alex's portrait (a generated image, not a real person) replaces the "A" placeholder.
     // The test host is the app, so the asset catalog image must load from it.
     @Test func alexHasAPortraitInTheAssetCatalog() {
-        #expect(BreathingCueScript.portraitImageName == "AlexPortrait")
-        #expect(UIImage(named: BreathingCueScript.portraitImageName) != nil)
+        #expect(BreathingCueScript.portraitImageName(for: .alex) == "AlexPortrait")
+        #expect(UIImage(named: BreathingCueScript.portraitImageName(for: .alex) ?? "") != nil)
     }
 
     // Round 4, item 6: the pause line Joel asked for, and no "three misses" ending any more.
@@ -1305,13 +1305,12 @@ struct BreathingCueScriptTests {
         #expect(BreathingCueScript.voiceLanguage == "en-US")
     }
 
-    @Test func eachChoiceHasANaturalPitchAndJabeIsDeeper() {
-        let alex = BreathingCueScript.pitch(for: .alex)
-        let jabe = BreathingCueScript.pitch(for: .jabe)
-        #expect((0.85...1.15).contains(alex))
-        #expect((0.85...1.15).contains(jabe))
-        #expect(jabe < alex)
-        #expect(BreathingCueScript.pitch(for: nil) == BreathingCueScript.pitch(for: .alex))
+    // 2026-11-21: Jabe still sounded robotic. Lowering a voice's pitch is extra processing on top of the
+    // voice itself; Jabe's voice is already a male voice, so both choices keep the voice's own pitch.
+    @Test func eachChoiceKeepsItsVoicesOwnPitch() {
+        #expect(BreathingCueScript.pitch(for: .alex) == 1.0)
+        #expect(BreathingCueScript.pitch(for: .jabe) == 1.0)
+        #expect(BreathingCueScript.pitch(for: nil) == 1.0)
     }
 
     @Test func everyUtteranceUsesTheseSettingsAndPausesBetweenLines() {
@@ -1409,10 +1408,88 @@ struct ReadyAnswerTests {
 struct BreathingVoicePickerTests {
 
     private func voice(_ name: String, gender: AVSpeechSynthesisVoiceGender, quality: AVSpeechSynthesisVoiceQuality = .default,
-                       language: String = "en-US", legacy: Bool = false, novelty: Bool = false, personal: Bool = false) -> BreathingVoiceCandidate {
-        let id = legacy ? "com.apple.speech.synthesis.voice.\(name)" : "com.apple.voice.compact.\(language).\(name)"
+                       language: String = "en-US", legacy: Bool = false, eloquence: Bool = false, superCompact: Bool = false,
+                       novelty: Bool = false, personal: Bool = false) -> BreathingVoiceCandidate {
+        let id = legacy ? "com.apple.speech.synthesis.voice.\(name)"
+            : eloquence ? "com.apple.eloquence.\(language).\(name)"
+            : superCompact ? "com.apple.voice.super-compact.\(language).\(name)"
+            : "com.apple.voice.compact.\(language).\(name)"
         return BreathingVoiceCandidate(identifier: id, name: name, language: language, gender: gender,
                                        quality: quality, isNovelty: novelty, isPersonal: personal)
+    }
+
+    /// The English voices a phone has before any download, as listed by the iOS 26 simulator on 2026-11-21
+    /// (the novelty voices are left out: they are never picked).
+    private var stockSet: [BreathingVoiceCandidate] {
+        [voice("Samantha", gender: .female, superCompact: true),
+         voice("Fred", gender: .male, legacy: true),
+         voice("Junior", gender: .unspecified, legacy: true), voice("Kathy", gender: .unspecified, legacy: true),
+         voice("Ralph", gender: .unspecified, legacy: true),
+         voice("Daniel", gender: .male, language: "en-GB", superCompact: true),
+         voice("Karen", gender: .female, language: "en-AU", superCompact: true),
+         voice("Moira", gender: .female, language: "en-IE", superCompact: true),
+         voice("Rishi", gender: .male, language: "en-IN", superCompact: true),
+         voice("Tessa", gender: .female, language: "en-ZA", superCompact: true)]
+    }
+
+    // Joel, 2026-11-21: "When I switch to Jabe the voice is too obvious AI/Robotic." On a phone with no
+    // downloaded voices the only US male voice is Fred, a 1980s synthesizer, and Jabe got Fred. The
+    // phone's own British male voice (Daniel) is a current voice, so it is used instead of Fred.
+    @Test func jabeOnAStockPhoneIsNotTheOldFredVoice() {
+        #expect(BreathingVoicePicker.pick(.jabe, from: stockSet)?.name == "Daniel")
+        #expect(BreathingVoicePicker.pick(.alex, from: stockSet)?.name == "Samantha")
+    }
+
+    // Apple's Eloquence voices (Eddy, Reed, Rocko, Grandpa, Flo, Sandy, Shelley, Grandma) are robotic too.
+    @Test func eloquenceVoicesComeAfterEveryCurrentVoice() {
+        let reed  = voice("Reed (English (US))", gender: .male, eloquence: true)
+        let aaron = voice("Aaron", gender: .male)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [reed, aaron])?.name == "Aaron")
+        let daniel = voice("Daniel", gender: .male, language: "en-GB", superCompact: true)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [reed, daniel])?.name == "Daniel")
+        let flo = voice("Flo (English (US))", gender: .female, eloquence: true)
+        let samantha = voice("Samantha", gender: .female, superCompact: true)
+        #expect(BreathingVoicePicker.pick(.alex, from: [flo, samantha])?.name == "Samantha")
+    }
+
+    // The coach keeps a US accent whenever a current US voice is installed; another English accent is
+    // only used instead of an old robotic voice.
+    @Test func aCurrentUSVoiceIsKeptBeforeAnotherAccent() {
+        let samantha = voice("Samantha", gender: .female, superCompact: true)
+        let kate     = voice("Kate (Premium)", gender: .female, quality: .premium, language: "en-GB")
+        #expect(BreathingVoicePicker.pick(.alex, from: [kate, samantha])?.name == "Samantha")
+        let evan   = voice("Evan (Enhanced)", gender: .male, quality: .enhanced)
+        let daniel = voice("Daniel", gender: .male, language: "en-GB", superCompact: true)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [daniel, evan])?.name == "Evan (Enhanced)")
+        #expect(BreathingVoicePicker.pick(.alex, from: [voice("Moira", gender: .female, language: "en-IE")]) != nil)
+        #expect(BreathingVoicePicker.pick(.alex, from: [voice("Amélie", gender: .female, language: "fr-FR")]) == nil)
+    }
+
+    // A compact voice is a little fuller than the super-compact one a phone ships with.
+    @Test func compactBeatsSuperCompact() {
+        let superCompact = voice("Samantha", gender: .female, superCompact: true)
+        let compact      = voice("Nicky", gender: .female)
+        #expect(BreathingVoicePicker.pick(.alex, from: [superCompact, compact])?.name == "Nicky")
+    }
+
+    // Item 3/4: with only a basic voice, the screen says so and names the voice to download.
+    @Test func aBasicVoiceIsReportedAndEnhancedOrPremiumIsNot() {
+        #expect(BreathingVoicePicker.isBasic(nil))
+        #expect(BreathingVoicePicker.isBasic(voice("Samantha", gender: .female, superCompact: true)))
+        #expect(BreathingVoicePicker.isBasic(voice("Fred", gender: .male, legacy: true)))
+        #expect(!BreathingVoicePicker.isBasic(voice("Ava (Enhanced)", gender: .female, quality: .enhanced)))
+        #expect(!BreathingVoicePicker.isBasic(voice("Zoe (Premium)", gender: .female, quality: .premium)))
+    }
+
+    @Test func theTipNamesWhereToDownloadABetterVoice() {
+        for choice in BreathingVoiceChoice.allCases {
+            let tip = BreathingCueScript.betterVoiceTip(for: choice)
+            #expect(tip.contains("Settings > Accessibility > Spoken Content > Voices"))
+            #expect(tip.contains("Enhanced"))
+            #expect(tip.contains(choice.coachName))
+        }
+        #expect(BreathingCueScript.betterVoiceTip(for: .alex).contains("Ava"))
+        #expect(BreathingCueScript.betterVoiceTip(for: .jabe).contains("Evan"))
     }
 
     private var simulatorSet: [BreathingVoiceCandidate] {
@@ -1434,12 +1511,12 @@ struct BreathingVoicePickerTests {
         #expect(BreathingVoicePicker.pick(.alex, from: simulatorSet)?.name == "Samantha")
     }
 
-    @Test func alexNeverPicksAMaleNoveltyPersonalOrOtherLanguageVoice() {
+    @Test func alexNeverPicksAMaleNoveltyPersonalOrNonEnglishVoice() {
         let pick = BreathingVoicePicker.pick(.alex, from: [
             voice("Aaron", gender: .male, quality: .premium),
             voice("Bubbles", gender: .female, quality: .premium, novelty: true),
             voice("Me", gender: .female, quality: .premium, personal: true),
-            voice("Kate", gender: .female, quality: .premium, language: "en-GB"),
+            voice("Amélie", gender: .female, quality: .premium, language: "fr-CA"),
         ])
         #expect(pick == nil)
     }
@@ -2385,8 +2462,13 @@ struct AlexPortraitGlowTests {
     }
 
     // The voice guide publishes whether a line is playing, and clears it on silence.
+    /// Kept alive for the whole run, like BreathingVoiceSwitchTests: freeing a guide right after cutting off
+    /// its line crashed the test host inside Apple's TextToSpeech, taking unrelated tests down with it.
+    private static var keptAlive: [BreathingVoiceGuide] = []
+
     @Test func voiceGuideReportsSpeakingAndClearsItOnSilence() {
         let guide = BreathingVoiceGuide()
+        Self.keptAlive.append(guide)
         #expect(!guide.isSpeaking)
         guide.speak("Breathe in with me.")
         #expect(guide.isSpeaking)
@@ -2410,18 +2492,26 @@ struct BreathingVoiceSwitchTests {
         return guide
     }
 
+    /// The two choices map to different installed voices (on the iOS 26 simulator: Samantha and Daniel).
+    private func voiceIdentifier(for choice: BreathingVoiceChoice) -> String {
+        let guide = makeGuide()
+        guide.use(choice)
+        return guide.voiceIdentifier
+    }
+
     @Test func pickingJabeWhileAlexSpeaksRevoicesTheLineAndWhatFollows() {
+        let alexVoice = voiceIdentifier(for: .alex), jabeVoice = voiceIdentifier(for: .jabe)
+        #expect(alexVoice != jabeVoice)
         let guide = makeGuide()
         guide.use(.alex)
         var finished = 0
         guide.speak(BreathingCueScript.settle)
         guide.speak(BreathingCueScript.calibrate, completion: { finished += 1 })
-        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .alex), BreathingCueScript.pitch(for: .alex)])
+        #expect(guide.queuedVoiceIdentifiers == [alexVoice, alexVoice])
 
         guide.use(.jabe)
         #expect(guide.queuedLines == [BreathingCueScript.settle, BreathingCueScript.calibrate])  // same words, same order
-        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .jabe), BreathingCueScript.pitch(for: .jabe)])
-        #expect(guide.queuedVoiceIdentifiers.allSatisfy { $0 == guide.voiceIdentifier })
+        #expect(guide.queuedVoiceIdentifiers == [jabeVoice, jabeVoice])
         #expect(finished == 0)                       // switching never skips ahead in the talk
         #expect(guide.isSpeaking)
 
@@ -2430,17 +2520,32 @@ struct BreathingVoiceSwitchTests {
         #expect(guide.queuedLines.isEmpty)
     }
 
-    // During the exercise a count line is short and on the beat: it is not restarted (that would put the
-    // voice off the beat); the next count, at most 3 seconds later, is in the new voice.
-    @Test func aCountLineKeepsTheBeatAndTheNextCountUsesTheNewVoice() {
+    // Joel, 2026-11-21: "when I switch to Jabe it doesn't repeat the same message". He confirmed the rule:
+    // the current line starts again in the new voice. That now includes a count line during the exercise;
+    // it stays a count line, so the next phase's count still cuts it off and the beat comes back.
+    @Test func aCountLineRestartsInTheNewVoiceAndTheNextCountStillCutsIn() {
+        let jabeVoice = voiceIdentifier(for: .jabe)
         let guide = makeGuide()
         guide.use(.alex)
         guide.speakOnBeat(BreathingCueScript.cue(for: .inhale))
         guide.use(.jabe)
-        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .alex)])
+        #expect(guide.queuedLines == [BreathingCueScript.cue(for: .inhale)])
+        #expect(guide.queuedVoiceIdentifiers == [jabeVoice])
         guide.speakOnBeat(BreathingCueScript.cue(for: .holdAfterInhale))
         #expect(guide.queuedLines == [BreathingCueScript.cue(for: .holdAfterInhale)])
-        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .jabe)])
+        #expect(guide.queuedVoiceIdentifiers == [jabeVoice])
+        guide.silence()
+    }
+
+    // The opening line names the coach, so it restarts with the new coach's name ("I'm Jabe" in Jabe's voice).
+    @Test func theOpeningLineRestartsWithTheNewCoachsName() {
+        let guide = makeGuide()
+        guide.use(.alex)
+        guide.speak(BreathingCueScript.opening(name: "Sam", coach: .alex))
+        guide.use(.jabe)
+        #expect(guide.queuedLines == [BreathingCueScript.opening(name: "Sam", coach: .jabe)])
+        guide.use(.alex)
+        #expect(guide.queuedLines == [BreathingCueScript.opening(name: "Sam", coach: .alex)])
         guide.silence()
     }
 
@@ -2450,11 +2555,23 @@ struct BreathingVoiceSwitchTests {
         guide.use(.jabe)
         var finished = 0
         guide.speak(BreathingCueScript.readyQuestion, completion: { finished += 1 })
+        let before = guide.queuedVoiceIdentifiers
         guide.use(.jabe)
         #expect(guide.queuedLines == [BreathingCueScript.readyQuestion])
-        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .jabe)])
+        #expect(guide.queuedVoiceIdentifiers == before)
         #expect(finished == 0)
         guide.silence()
+    }
+
+    // The screen's "basic voice" tip follows the voice really in use (on the stock simulator: basic for both).
+    @Test func theGuideReportsWhetherItsVoiceIsBasic() {
+        let installed = AVSpeechSynthesisVoice.speechVoices().map(BreathingVoiceCandidate.init(voice:))
+        let guide = makeGuide()
+        #expect(!guide.usesBasicVoice)                       // nothing chosen yet: no tip
+        for choice in BreathingVoiceChoice.allCases {
+            guide.use(choice)
+            #expect(guide.usesBasicVoice == BreathingVoicePicker.isBasic(BreathingVoicePicker.pick(choice, from: installed)))
+        }
     }
 }
 
@@ -2489,5 +2606,94 @@ struct BreathingAnswerGateTests {
         #expect(BreathingConversation.answer(.ready(nil), at: .askAnotherRound(attempt: 1)) == .askAnotherRound(attempt: 2))
         #expect(BreathingConversation.answer(.ready(nil), at: .goAgain) == nil)
         #expect(BreathingConversation.answer(.crisis, at: .askReady(attempt: 1, thankFirst: false)) == nil)
+    }
+}
+
+// Joel, 2026-11-21: "when I click Box Breathing Alex appear and talked." Pick first: every time Breathing
+// opens, nothing is said and no coach is chosen until the user taps Alex or Jabe. The choice from last time
+// is only shown as a hint; it never starts the talk by itself.
+struct BreathingCoachGateTests {
+
+    @Test func theGateStartsClosedEveryTimeEvenWithAChoiceFromLastTime() {
+        for saved in [nil, "", "alex", "jabe", "men"] as [String?] {
+            let gate = BreathingCoachGate(saved: saved)
+            #expect(gate.coach == nil, "\(saved ?? "nil")")
+            #expect(!gate.isOpen, "\(saved ?? "nil")")
+        }
+        #expect(BreathingCoachGate(saved: "jabe").lastTime == .jabe)
+        #expect(BreathingCoachGate(saved: "men").lastTime == .jabe)
+        #expect(BreathingCoachGate(saved: nil).lastTime == nil)
+    }
+
+    // Only the pick that opens the gate starts the talk; a later switch changes the coach without restarting.
+    @Test func theFirstPickStartsTheTalkOnceAndLaterPicksOnlySwitch() {
+        var gate = BreathingCoachGate(saved: "alex")
+        let first = gate.pick(.jabe)
+        #expect(first)
+        #expect(gate.isOpen)
+        #expect(gate.coach == .jabe)
+        let second = gate.pick(.alex)
+        #expect(!second)
+        #expect(gate.coach == .alex)
+        let third = gate.pick(.alex)
+        #expect(!third)
+    }
+
+    @Test func theQuestionAsksWhoToBreatheWith() {
+        #expect(BreathingCueScript.pickCoachQuestion == "Who would you like to breathe with?")
+        #expect(BreathingVoiceChoice.alex.voiceDescription == "Female voice")
+        #expect(BreathingVoiceChoice.jabe.voiceDescription == "Male voice")
+    }
+}
+
+// The screen must not claim to be Alex when Jabe is picked: Jabe says his own name, and Alex's photo
+// (a woman) is not shown for him. There is no Jabe portrait yet, so he gets a plain person symbol.
+struct BreathingCoachIdentityTests {
+
+    @Test func eachCoachSaysTheirOwnName() {
+        #expect(BreathingCueScript.opening(name: "Sam", coach: .jabe)
+                == "Hi Sam, I'm Jabe. I'll guide your breathing today. How are you feeling right now?")
+        #expect(BreathingCueScript.opening(name: nil, coach: .alex)
+                == "Hi there, I'm Alex. I'll guide your breathing today. How are you feeling right now?")
+        #expect(BreathingVoiceChoice.jabe.coachName == "Jabe")
+        #expect(BreathingCueScript.coachTitle(for: .jabe) == "Jabe, your breathing coach")
+        #expect(BreathingCueScript.coachTitle(for: .alex) == "Alex, your breathing coach")
+    }
+
+    @Test func onlyAlexShowsAlexsPortrait() {
+        #expect(BreathingCueScript.portraitImageName(for: .alex) == "AlexPortrait")
+        #expect(BreathingCueScript.portraitImageName(for: .jabe) == nil)
+    }
+
+    // A line already playing is re-said by the new coach: only the coach's own name changes.
+    @Test func recastSwapsOnlyTheCoachsName() {
+        let alexLine = BreathingCueScript.opening(name: "Sam", coach: .alex)
+        let jabeLine = BreathingCueScript.opening(name: "Sam", coach: .jabe)
+        #expect(BreathingCueScript.recast(alexLine, as: .jabe) == jabeLine)
+        #expect(BreathingCueScript.recast(jabeLine, as: .alex) == alexLine)
+        #expect(BreathingCueScript.recast(alexLine, as: .alex) == alexLine)
+        #expect(BreathingCueScript.recast("“\(alexLine)”", as: .jabe) == "“\(jabeLine)”")       // the caption too
+        for line in BreathingCueScript.allSpokenLines(name: "Alex") where !line.contains("I'm ") {
+            #expect(BreathingCueScript.recast(line, as: .jabe) == line)
+        }
+    }
+
+    // A switch while the coach is listening for an answer: the question just asked is asked again in the
+    // new voice (never the thanks before it), so the user hears the switch and can still answer.
+    @Test func theQuestionRepeatedOnASwitchIsTheOneJustAsked() {
+        typealias S = BreathingConversation.Step
+        #expect(BreathingCueScript.question(at: S.askFeeling, name: "Sam", coach: .jabe)
+                == BreathingCueScript.opening(name: "Sam", coach: .jabe))
+        #expect(BreathingCueScript.question(at: S.askReady(attempt: 1, thankFirst: true), name: nil, coach: .alex)
+                == BreathingCueScript.readyQuestion)
+        #expect(BreathingCueScript.question(at: S.askReady(attempt: 2, thankFirst: false), name: nil, coach: .alex)
+                == BreathingCueScript.readyAgain)
+        #expect(BreathingCueScript.question(at: S.askAnotherRound(attempt: 1), name: nil, coach: .alex)
+                == BreathingCueScript.anotherRound)
+        #expect(BreathingCueScript.question(at: S.askAnotherRound(attempt: 2), name: nil, coach: .alex)
+                == BreathingCueScript.anotherRoundAgain)
+        for step: S in [.begin, .endGently, .goAgain, .goodbye, .crisis] {
+            #expect(BreathingCueScript.question(at: step, name: nil, coach: .alex) == nil)
+        }
     }
 }

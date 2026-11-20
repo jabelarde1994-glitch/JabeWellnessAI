@@ -2669,13 +2669,48 @@ nonisolated enum BreathingCueScript {
         BreathingPhase.allCases.map { "\($0.label) \($0.seconds)s" }.joined(separator: " · ")
     }
 
-    static let coachName = "Alex"
-
-    /// "Hi Sam, …" with the first name from Sign in with Apple, otherwise "Hi there, …".
-    static func opening(name: String?) -> String {
+    /// "Hi Sam, …" with the first name from Sign in with Apple, otherwise "Hi there, …". Each coach says
+    /// their own name (2026-11-21: Jabe used to say "I'm Alex").
+    static func opening(name: String?, coach: BreathingVoiceChoice = .alex) -> String {
         let first = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hello = first.isEmpty ? "Hi there" : "Hi \(first)"
-        return "\(hello), I'm Alex. I'll guide your breathing today. How are you feeling right now?"
+        return "\(hello), \(introduction(coach)) I'll guide your breathing today. How are you feeling right now?"
+    }
+
+    private static func introduction(_ coach: BreathingVoiceChoice) -> String { "I'm \(coach.coachName)." }
+
+    /// A line already playing, re-said by the new coach after a switch: only the coach's own name changes.
+    static func recast(_ line: String, as coach: BreathingVoiceChoice) -> String {
+        BreathingVoiceChoice.allCases.filter { $0 != coach }.reduce(line) {
+            $0.replacingOccurrences(of: introduction($1), with: introduction(coach))
+        }
+    }
+
+    /// The question the coach is waiting on an answer to, or nil at a step that asks nothing. A voice switch
+    /// while listening asks it again in the new voice (the thanks before it is not repeated).
+    static func question(at step: BreathingConversation.Step, name: String?, coach: BreathingVoiceChoice) -> String? {
+        switch step {
+        case .askFeeling:                 return opening(name: name, coach: coach)
+        case .askReady(let attempt, _):   return attempt == 1 ? readyQuestion : readyAgain
+        case .askAnotherRound(let attempt): return attempt == 1 ? anotherRound : anotherRoundAgain
+        case .begin, .endGently, .goAgain, .goodbye, .crisis: return nil
+        }
+    }
+
+    /// 2026-11-21, pick first: shown every time Breathing opens; nothing is said until a coach is tapped.
+    static let pickCoachQuestion = "Who would you like to breathe with?"
+    static let pickCoachHint     = "Tap a coach to begin."
+    static let lastTimeLabel     = "Last time"
+
+    static func coachTitle(for coach: BreathingVoiceChoice) -> String { "\(coach.coachName), your breathing coach" }
+
+    /// Shown on the intro when the phone only has a basic voice for the chosen coach. The app can only use
+    /// voices installed on the phone, so it names where to download a better one.
+    static func betterVoiceTip(for coach: BreathingVoiceChoice) -> String {
+        let example = coach == .alex ? "a female voice such as Ava" : "a male voice such as Evan or Nathan"
+        return "This phone only has a basic voice for \(coach.coachName). For a more natural one, download "
+            + "\(example) (Enhanced or Premium) in Settings > Accessibility > Spoken Content > Voices > English, "
+            + "then open Breathing again."
     }
 
     static let thanks            = "Thank you for sharing that with me."
@@ -2698,8 +2733,11 @@ nonisolated enum BreathingCueScript {
     static let betaLabel = "Breath detection"
     static let betaTag   = "BETA"
 
-    /// Round 6: Alex's portrait in the asset catalog (a generated image, not a real person).
-    static let portraitImageName = "AlexPortrait"
+    /// Round 6: Alex's portrait in the asset catalog (a generated image, not a real person). Jabe has no
+    /// portrait yet, so he gets a plain person symbol rather than Alex's photo.
+    static func portraitImageName(for coach: BreathingVoiceChoice) -> String? {
+        coach == .alex ? "AlexPortrait" : nil
+    }
 
     /// On screen only, while paused.
     static let pauseTip = "Tip: hold your phone gently and keep it still while you breathe."
@@ -2722,7 +2760,7 @@ nonisolated enum BreathingCueScript {
 
     /// Every line Alex can say, for the tests and the task log.
     static func allSpokenLines(name: String?) -> [String] {
-        [opening(name: name), opening(name: nil), thanks, readyQuestion, readyAgain, declined, settle, calibrate,
+        [opening(name: name), opening(name: nil), opening(name: name, coach: .jabe), thanks, readyQuestion, readyAgain, declined, settle, calibrate,
          calibrateAgain, letsBegin, pause, congratulations, anotherRound, anotherRoundAgain, goAgain, goodbye,
          noMotionSensor, cannotHear(permissionRefused: true), cannotHear(permissionRefused: false)]
             + BreathingPhase.allCases.map(cue(for:))
@@ -2732,10 +2770,9 @@ nonisolated enum BreathingCueScript {
     static let voiceLanguage = "en-US"
     /// A little slower than the default rate (0.5), which sounds more like a person speaking calmly.
     static let voiceRate:  Float = 0.46
-    /// Alex keeps a natural pitch; Jabe sits a little lower. Both stay close to the voice's own pitch.
-    static func pitch(for choice: BreathingVoiceChoice?) -> Float {
-        choice == .jabe ? 0.9 : 1.0
-    }
+    /// Both coaches keep their voice's own pitch. 2026-11-21: Jabe's 0.9 was extra processing on top of an
+    /// already male voice, and Joel still heard him as robotic.
+    static func pitch(for choice: BreathingVoiceChoice?) -> Float { 1.0 }
     /// After a pause Alex waits one full breathing phase before she speaks, so she does not talk over the user's breath.
     static let pauseSpeechDelaySeconds = Double(BreathingPhase.inhale.seconds)
     /// A short breath before each line and a short pause after it, so lines do not run together.
@@ -2901,6 +2938,35 @@ nonisolated enum BreathingVoiceChoice: String, CaseIterable {
     }
 
     var label: String { self == .alex ? "Alex" : "Jabe" }
+    /// The name the coach says and the screen shows.
+    var coachName: String { label }
+    var voiceDescription: String { self == .alex ? "Female voice" : "Male voice" }
+}
+
+/// Pick first (Joel, 2026-11-21: "when I click Box Breathing Alex appear and talked"). Every time Breathing
+/// opens, nothing is said and no coach is chosen until the user taps Alex or Jabe. The choice saved last
+/// time is only shown as a hint; it never starts the talk by itself.
+nonisolated struct BreathingCoachGate: Equatable {
+    /// The coach picked on an earlier visit, shown as "Last time".
+    let lastTime: BreathingVoiceChoice?
+    /// The coach picked on this visit; nil until the first tap.
+    private(set) var coach: BreathingVoiceChoice?
+
+    init(saved raw: String?) {
+        lastTime = BreathingVoiceChoice.saved(raw)
+        coach    = nil
+    }
+
+    /// True once a coach has been picked on this visit: the talk may start.
+    var isOpen: Bool { coach != nil }
+
+    /// Records the pick. True only for the pick that opens the gate, which is the one that starts the talk;
+    /// a later pick only switches the voice.
+    mutating func pick(_ choice: BreathingVoiceChoice) -> Bool {
+        let opens = coach == nil
+        coach = choice
+        return opens
+    }
 }
 
 /// A plain copy of the voice fields the picker needs, so the choice can be unit-tested without
@@ -2929,36 +2995,54 @@ nonisolated extension BreathingVoiceCandidate {
     }
 }
 
-/// Alex: the best installed US-English female voice, Premium then Enhanced then standard; at the same
-/// quality, the calmer-sounding names first. Men: Aaron if installed, otherwise the best other male
-/// en-US voice, Apple's current voices before the old MacinTalk ones. Never a novelty voice, the
-/// user's Personal Voice, or the child voice "Junior". nil = use the system default en-US voice.
+/// Alex: a female English voice; Jabe: a male one. Never a novelty voice, the user's Personal Voice, or the
+/// child voice "Junior". In order:
+///   1. Apple's current voices before the old robotic ones (MacinTalk: Fred, Ralph…; Eloquence: Eddy, Reed…)
+///   2. a US voice before another English accent (so the coach keeps a US accent whenever a current US
+///      voice is installed; on a phone with no downloads Jabe gets the British Daniel instead of Fred)
+///   3. the best quality: Premium, Enhanced, compact, then the super-compact voice a phone ships with
+///   4. the calmer-sounding names, then Aaron for Jabe, then the name.
+/// nil = no voice of that kind: the system default en-US voice is used.
 nonisolated enum BreathingVoicePicker {
     static let calmFemaleNames = ["Ava", "Zoe", "Samantha", "Allison", "Susan", "Nicky"]
+    static let preferredMaleNames = ["Aaron"]
 
     static func pick(_ choice: BreathingVoiceChoice, from all: [BreathingVoiceCandidate],
                      language: String = BreathingCueScript.voiceLanguage) -> BreathingVoiceCandidate? {
-        let usable = all.filter { $0.language == language && !$0.isNovelty && !$0.isPersonal }
-        switch choice {
-        case .alex:
-            func calmRank(_ c: BreathingVoiceCandidate) -> Int {
-                calmFemaleNames.firstIndex(of: c.baseName) ?? calmFemaleNames.count
-            }
-            return usable.filter { $0.gender == .female }.min { a, b in
-                if a.quality != b.quality   { return a.quality.rawValue > b.quality.rawValue }
-                if calmRank(a) != calmRank(b) { return calmRank(a) < calmRank(b) }
-                if a.isLegacy != b.isLegacy { return !a.isLegacy }
-                return a.name < b.name
-            }
-        case .jabe:
-            // Current voices before the old ones, then the best quality (Premium first), then Aaron, then name.
-            func preferred(_ a: BreathingVoiceCandidate, _ b: BreathingVoiceCandidate) -> Bool {
-                if a.isLegacy != b.isLegacy { return !a.isLegacy }
-                if a.quality != b.quality   { return a.quality.rawValue > b.quality.rawValue }
-                if (a.baseName == "Aaron") != (b.baseName == "Aaron") { return a.baseName == "Aaron" }
-                return a.name < b.name
-            }
-            return usable.filter { $0.gender == .male && $0.baseName != "Junior" }.min(by: preferred)
+        let family = String(language.prefix { $0 != "-" })
+        let gender: AVSpeechSynthesisVoiceGender = choice == .alex ? .female : .male
+        let names = choice == .alex ? calmFemaleNames : preferredMaleNames
+        func nameRank(_ c: BreathingVoiceCandidate) -> Int { names.firstIndex(of: c.baseName) ?? names.count }
+        return all.filter {
+            ($0.language == family || $0.language.hasPrefix(family + "-")) && $0.gender == gender
+                && !$0.isNovelty && !$0.isPersonal && $0.baseName != "Junior"
+        }.min { a, b in
+            if a.isRobotic != b.isRobotic { return !a.isRobotic }
+            if (a.language == language) != (b.language == language) { return a.language == language }
+            if a.qualityTier != b.qualityTier { return a.qualityTier > b.qualityTier }
+            if nameRank(a) != nameRank(b) { return nameRank(a) < nameRank(b) }
+            return a.name < b.name
+        }
+    }
+
+    /// True when the voice in use is a basic one (or none): the screen then names a better voice to download.
+    static func isBasic(_ voice: BreathingVoiceCandidate?) -> Bool {
+        guard let voice else { return true }
+        return voice.quality != .enhanced && voice.quality != .premium
+    }
+}
+
+nonisolated extension BreathingVoiceCandidate {
+    /// Apple's Eloquence voices (Eddy, Flo, Reed, Rocko, Sandy, Shelley, Grandma, Grandpa).
+    var isEloquence: Bool { identifier.hasPrefix("com.apple.eloquence.") }
+    /// The old synthesizers that sound obviously robotic.
+    var isRobotic: Bool { isLegacy || isEloquence }
+    /// Premium 3, Enhanced 2, compact 1, super-compact (what a phone ships with) 0.
+    var qualityTier: Int {
+        switch quality {
+        case .premium:  return 3
+        case .enhanced: return 2
+        default:        return identifier.contains(".super-compact.") ? 0 : 1
         }
     }
 }
@@ -4054,6 +4138,9 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
 
     /// True while one of Alex's lines is playing. Drives the portrait glow.
     @Published private(set) var isSpeaking = false
+    /// True when the chosen coach's voice is a basic one: the intro then names a better voice to download.
+    @Published private(set) var usesBasicVoice = false
+    private var choice: BreathingVoiceChoice?
 
     /// The voice actually in use, for the task log and the simulator check.
     var voiceIdentifier: String { voice?.identifier ?? "system default" }
@@ -4073,35 +4160,41 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     /// 2026-11-20 device bug: a choice made while a line was playing did not change the voice, because every
     /// line already queued kept the old one. Now the new voice takes over at once (see `revoiceQueuedLines`).
     func use(_ choice: BreathingVoiceChoice?) {
-        let before = (voice: voiceIdentifier, pitch: pitch)
+        let before = (voice: voiceIdentifier, pitch: pitch, choice: self.choice)
+        self.choice = choice
         pitch = BreathingCueScript.pitch(for: choice)
         let installed = AVSpeechSynthesisVoice.speechVoices().map(BreathingVoiceCandidate.init(voice:))
-        if let choice, let pick = BreathingVoicePicker.pick(choice, from: installed),
-           let chosen = AVSpeechSynthesisVoice(identifier: pick.identifier) {
+        let pick = choice.flatMap { BreathingVoicePicker.pick($0, from: installed) }
+        if let pick, let chosen = AVSpeechSynthesisVoice(identifier: pick.identifier) {
             voice = chosen
         } else {
             voice = AVSpeechSynthesisVoice(language: BreathingCueScript.voiceLanguage)
         }
-        if before.voice != voiceIdentifier || before.pitch != pitch { revoiceQueuedLines() }
+        usesBasicVoice = choice != nil && BreathingVoicePicker.isBasic(pick)
+        if before.voice != voiceIdentifier || before.pitch != pitch || before.choice != choice { revoiceQueuedLines() }
     }
 
-    /// The line playing now starts again in the new voice, followed by the lines queued after it; each
-    /// keeps what runs once it has been said, so the talk carries on exactly as before. A count line is
-    /// left to finish (restarting it would put the voice off the beat); the next count, at most 3 s later,
-    /// is in the new voice.
+    /// The line playing now starts again from its beginning in the new voice (and with the new coach's
+    /// name), followed by the lines queued after it; each keeps what runs once it has been said, so the
+    /// talk carries on exactly as before. 2026-11-21 (Joel: restart the current line): a count line restarts
+    /// too. It stays a count line, so the next phase's count cuts it off and the beat comes back.
     private func revoiceQueuedLines() {
-        guard let playing = queued.first, !beatLines.contains(ObjectIdentifier(playing)) else { return }
+        guard !queued.isEmpty else { return }
         let lines = queued
         retire(lines)
         synthesizer.stopSpeaking(at: .immediate)
         var revoiced: [AVSpeechUtterance] = []
+        var revoicedBeats: Set<ObjectIdentifier> = []
         for old in lines {
-            let utterance = BreathingCueScript.utterance(old.speechString, voice: voice, pitch: pitch)
+            let text = choice.map { BreathingCueScript.recast(old.speechString, as: $0) } ?? old.speechString
+            let utterance = BreathingCueScript.utterance(text, voice: voice, pitch: pitch)
             if let completion = completions.removeValue(forKey: ObjectIdentifier(old)) {
                 completions[ObjectIdentifier(utterance)] = completion
             }
+            if beatLines.contains(ObjectIdentifier(old)) { revoicedBeats.insert(ObjectIdentifier(utterance)) }
             revoiced.append(utterance)
         }
+        beatLines = revoicedBeats
         queued = revoiced
         for utterance in revoiced { synthesizer.speak(utterance) }
     }
@@ -4231,6 +4324,8 @@ nonisolated enum AlexPortraitGlow {
 private struct AlexPortraitView: View {
     let size: CGFloat
     let speaking: Bool
+    /// The coach's picture in the asset catalog; nil (Jabe, no portrait yet) draws a plain person symbol.
+    var imageName: String? = BreathingCueScript.portraitImageName(for: .alex)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -4245,11 +4340,21 @@ private struct AlexPortraitView: View {
                     .scaleEffect(1 + 0.08 * level)
                     .blur(radius: size / 16)
                     .opacity(AlexPortraitGlow.haloOpacity(level))
-                Image(BreathingCueScript.portraitImageName)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size, height: size)
-                    .clipShape(Circle())
+                if let imageName {
+                    Image(imageName)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(Circle())
+                } else {
+                    Circle()
+                        .fill(LinearGradient(colors: [Color.teal, Color.blue.opacity(0.8)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: size, height: size)
+                        .overlay(Image(systemName: "person.fill")
+                                    .font(.system(size: size * 0.45))
+                                    .foregroundStyle(.white.opacity(0.9)))
+                }
                 Circle()
                     .stroke(Color.teal.opacity(AlexPortraitGlow.ringOpacity(level)), lineWidth: max(1, size / 70))
                     .scaleEffect(1 + 0.03 * level)
@@ -4313,6 +4418,7 @@ struct BreathingExerciseView: View {
     @State private var rewardUnlocked = false
     @State private var face           = BreathingFace.first
     @State private var crisisText     = ""
+    @State private var gate           = BreathingCoachGate(saved: nil)   // reset in appeared(); pick first
     #if DEBUG
     @State private var debugAnswers: [String] = []
     @State private var debugInhalePlan: [Bool] = []
@@ -4350,7 +4456,7 @@ struct BreathingExerciseView: View {
             .onAppear(perform: appeared)
             .onDisappear { endSession() }
             .onChange(of: voiceEnabled) { _, on in voiceSwitched(on) }
-            .onChange(of: savedVoice) { _, _ in guide.use(BreathingVoiceChoice.saved(savedVoice)) }
+            .onChange(of: savedVoice) { _, raw in coachSwitched(BreathingVoiceChoice.saved(raw)) }
             .onChange(of: listener.transcript) { _, said in heard(said) }
             .onChange(of: listener.isRecording) { _, recording in
                 // Permission callbacks are asynchronous: a recording that opens after Alex has moved on
@@ -4388,25 +4494,75 @@ struct BreathingExerciseView: View {
         .accessibilityIdentifier("breathingRewardCard")
     }
 
-    /// Alex's picture in a circle (round 6: the AlexPortrait asset, a generated image, not a real person).
-    private func alexPortrait(size: CGFloat, speaking: Bool = false) -> some View {
-        AlexPortraitView(size: size, speaking: speaking)
+    /// The coach's picture in a circle: Alex's portrait (a generated image, not a real person), or a plain
+    /// person symbol for Jabe, who has no portrait yet.
+    private func coachPortrait(_ coach: BreathingVoiceChoice, size: CGFloat, speaking: Bool = false) -> some View {
+        AlexPortraitView(size: size, speaking: speaking, imageName: BreathingCueScript.portraitImageName(for: coach))
     }
 
-    /// Alex's intro face: her portrait, name and words.
-    private var introFace: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            alexPortrait(size: 140, speaking: guide.isSpeaking)
-                .shadow(color: Color.blue.opacity(0.25), radius: 12, y: 6)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Alex, your breathing coach")
-                .accessibilityIdentifier("breathingAlexPortrait")
-            VStack(spacing: 4) {
-                Text(BreathingCueScript.coachName).font(.title2).fontWeight(.semibold)
-                Text("Your breathing coach").font(.subheadline).foregroundColor(.secondary)
+    /// The intro face: first the pick (every visit), then the chosen coach's portrait, name and words.
+    @ViewBuilder private var introFace: some View {
+        if let coach = gate.coach {
+            VStack(spacing: 18) {
+                Spacer()
+                coachPortrait(coach, size: 140, speaking: guide.isSpeaking)
+                    .shadow(color: Color.blue.opacity(0.25), radius: 12, y: 6)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(BreathingCueScript.coachTitle(for: coach))
+                    .accessibilityIdentifier("breathingCoachPortrait")
+                VStack(spacing: 4) {
+                    Text(coach.coachName).font(.title2).fontWeight(.semibold)
+                        .accessibilityIdentifier("breathingCoachName")
+                    Text("Your breathing coach").font(.subheadline).foregroundColor(.secondary)
+                }
+                coachBubble(caption, always: true)
+                if voiceEnabled && guide.usesBasicVoice {
+                    Text(BreathingCueScript.betterVoiceTip(for: coach))
+                        .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("breathingBetterVoiceTip")
+                }
+                Spacer()
+                streakLine
+                controls
             }
-            coachBubble(caption, always: true)
+        } else {
+            pickCoachCard
+        }
+    }
+
+    /// Pick first: "Who would you like to breathe with?" with Alex and Jabe. Nothing is said until one is
+    /// tapped; last visit's choice is marked "Last time" but is not selected.
+    private var pickCoachCard: some View {
+        VStack(spacing: 22) {
+            Spacer()
+            Text(BreathingCueScript.pickCoachQuestion)
+                .font(.title3).fontWeight(.semibold).multilineTextAlignment(.center)
+                .accessibilityIdentifier("breathingPickCoachQuestion")
+            HStack(spacing: 16) {
+                ForEach(BreathingVoiceChoice.allCases, id: \.self) { coach in
+                    Button { pickCoach(coach) } label: {
+                        VStack(spacing: 8) {
+                            coachPortrait(coach, size: 96)
+                            Text(coach.coachName).font(.headline).foregroundColor(.primary)
+                            Text(coach.voiceDescription).font(.caption).foregroundColor(.secondary)
+                            Text(BreathingCueScript.lastTimeLabel)
+                                .font(.caption2).fontWeight(.semibold).foregroundColor(.teal)
+                                .opacity(gate.lastTime == coach ? 1 : 0)
+                        }
+                        .padding(.vertical, 14).padding(.horizontal, 10)
+                        .frame(maxWidth: 150)
+                        .background(RoundedRectangle(cornerRadius: 20).fill(Color.secondary.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(coach.coachName), \(coach.voiceDescription.lowercased())"
+                                        + (gate.lastTime == coach ? ", your choice last time" : ""))
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("breathingPick\(coach.coachName)")
+                }
+            }
+            Text(BreathingCueScript.pickCoachHint).font(.footnote).foregroundColor(.secondary)
             Spacer()
             streakLine
             controls
@@ -4469,8 +4625,8 @@ struct BreathingExerciseView: View {
             + (listeningNote.isEmpty ? [] : [listeningNote])
         if !lines.isEmpty {
             HStack(alignment: .center, spacing: 8) {
-                if !always {
-                    alexPortrait(size: 30).accessibilityHidden(true)
+                if !always, let coach = gate.coach {
+                    coachPortrait(coach, size: 30).accessibilityHidden(true)
                 }
                 Text(lines.joined(separator: "\n"))
                     .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
@@ -4507,13 +4663,14 @@ struct BreathingExerciseView: View {
         }
     }
 
-    /// Nothing is selected until the user picks Alex or Jabe; the choice is saved as they pick it.
+    /// The coach picked on this visit (nothing until the pick); a change is saved and switches at once.
     private var voiceChoice: Binding<BreathingVoiceChoice?> {
-        Binding(get: { BreathingVoiceChoice.saved(savedVoice) },
-                set: { savedVoice = $0?.rawValue ?? "" })
+        Binding(get: { gate.coach },
+                set: { if let coach = $0 { savedVoice = coach.rawValue } })
     }
 
-    /// The Voice switch and the Alex/Jabe choice. There is no start button (round 4, item 2).
+    /// The Voice switch and, once a coach is picked, the Alex/Jabe switch. There is no start button
+    /// (round 4, item 2): picking a coach starts the talk.
     private var controls: some View {
         HStack(spacing: 12) {
             Toggle(isOn: $voiceEnabled) {
@@ -4523,13 +4680,15 @@ struct BreathingExerciseView: View {
             .fixedSize()
             .tint(.teal)
             .accessibilityIdentifier("breathingVoiceToggle")
-            Picker("Voice", selection: voiceChoice) {
-                ForEach(BreathingVoiceChoice.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
+            if gate.isOpen {
+                Picker("Voice", selection: voiceChoice) {
+                    ForEach(BreathingVoiceChoice.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 150)
+                .disabled(!voiceEnabled)
+                .accessibilityIdentifier("breathingVoiceChoice")
             }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 150)
-            .disabled(!voiceEnabled)
-            .accessibilityIdentifier("breathingVoiceChoice")
         }
     }
 
@@ -4563,7 +4722,7 @@ struct BreathingExerciseView: View {
         rewardUnlocked = BreathingReward.isUnlocked(by: saved)
         greetingName   = AppleAccount.givenName()
         if let migrated = BreathingVoiceChoice.migratedStoredValue(savedVoice) { savedVoice = migrated }
-        guide.use(BreathingVoiceChoice.saved(savedVoice))
+        gate = BreathingCoachGate(saved: savedVoice)        // pick first, every visit
         #if DEBUG
         debugAnswers    = BreathingDebug.answers(from: BreathingDebug.rawAnswers)
         debugInhalePlan = BreathingDebug.inhalePlan(from: BreathingDebug.rawMotion)
@@ -4572,8 +4731,42 @@ struct BreathingExerciseView: View {
             await AppleSignIn.refreshCredentialState()
             greetingName = AppleAccount.givenName()
         }
+        // 2026-11-21, pick first: nothing is said until a coach is tapped (pickCoach starts the talk).
+    }
+
+    /// A tap on Alex or Jabe on the pick card. The first pick of the visit starts the talk.
+    private func pickCoach(_ coach: BreathingVoiceChoice) {
+        let opens = withAnimation(.easeInOut(duration: 0.3)) { gate.pick(coach) }
+        savedVoice = coach.rawValue
+        guard opens else { return }
+        guide.use(coach)
         let thisRun = run
-        after(1.0, thisRun) { beginConversation() }     // a breath of quiet before Alex speaks
+        after(0.6, thisRun) { beginConversation() }     // a breath of quiet before the coach speaks
+    }
+
+    /// The Alex/Jabe switch after the pick. The line playing restarts in the new voice (BreathingVoiceGuide);
+    /// the caption follows; if the coach is listening for an answer, the question is asked again.
+    private func coachSwitched(_ coach: BreathingVoiceChoice?) {
+        guard let coach, gate.isOpen else { return }       // before the pick nothing is chosen or said
+        _ = gate.pick(coach)
+        caption = BreathingCueScript.recast(caption, as: coach)
+        guide.use(coach)
+        askAgainIfListening(coach)
+    }
+
+    /// Joel, 2026-11-21: a switch while the coach waits for an answer used to change nothing he could hear.
+    /// The microphone closes, the question is asked again in the new voice, then the coach listens again.
+    private func askAgainIfListening(_ coach: BreathingVoiceChoice) {
+        guard stage == .listening,
+              let line = BreathingCueScript.question(at: step, name: greetingName, coach: coach) else { return }
+        stopListening()
+        run += 1                                         // the old listening timer is now stale
+        let thisRun = run
+        let purpose = listeningFor
+        stage         = .talking
+        listeningNote = ""
+        caption       = quoted([line])
+        say([line], thisRun) { listen(for: purpose, thisRun) }
     }
 
     private func beginConversation() {
@@ -4596,7 +4789,7 @@ struct BreathingExerciseView: View {
         switch next {
         case .askFeeling:
             stage = .talking
-            let line = BreathingCueScript.opening(name: greetingName)
+            let line = BreathingCueScript.opening(name: greetingName, coach: gate.coach ?? .alex)
             caption = quoted([line])
             say([line], thisRun) { listen(for: .feeling, thisRun) }
         case .askReady(let attempt, let thankFirst):
