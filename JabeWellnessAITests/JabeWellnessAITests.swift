@@ -1297,20 +1297,30 @@ struct BreathingCueScriptTests {
     }
 
     // Round 4, item 1: Apple's normal speed (0.5), pitch 1.05 for a little energy, no added gaps.
-    @Test func voiceIsNormalSpeedWithALittleMoreEnergy() {
-        #expect(BreathingCueScript.voiceRate == AVSpeechUtteranceDefaultSpeechRate)
-        #expect(BreathingCueScript.voiceRate == 0.5)
-        #expect(BreathingCueScript.voicePitch == 1.05)
+    // Item 4: Alex sounds less robotic on the phone's own voices: a little slower than the default rate, a
+    // natural pitch for each choice, and a short breath between lines. Nothing leaves the phone.
+    @Test func voiceIsASlightlySlowerNaturalPace() {
+        #expect(BreathingCueScript.voiceRate < AVSpeechUtteranceDefaultSpeechRate)
+        #expect(BreathingCueScript.voiceRate >= 0.44)
         #expect(BreathingCueScript.voiceLanguage == "en-US")
     }
 
-    @Test func everyUtteranceUsesTheseSettings() {
-        let u = BreathingCueScript.utterance("Breathe in, two, three.", voice: nil)
+    @Test func eachChoiceHasANaturalPitchAndJabeIsDeeper() {
+        let alex = BreathingCueScript.pitch(for: .alex)
+        let jabe = BreathingCueScript.pitch(for: .jabe)
+        #expect((0.85...1.15).contains(alex))
+        #expect((0.85...1.15).contains(jabe))
+        #expect(jabe < alex)
+        #expect(BreathingCueScript.pitch(for: nil) == BreathingCueScript.pitch(for: .alex))
+    }
+
+    @Test func everyUtteranceUsesTheseSettingsAndPausesBetweenLines() {
+        let u = BreathingCueScript.utterance("Breathe in, two, three.", voice: nil, pitch: 0.95)
         #expect(u.speechString == "Breathe in, two, three.")
-        #expect(u.rate == 0.5)
-        #expect(u.pitchMultiplier == 1.05)
-        #expect(u.preUtteranceDelay == 0)
-        #expect(u.postUtteranceDelay == 0)
+        #expect(u.rate == BreathingCueScript.voiceRate)
+        #expect(u.pitchMultiplier == 0.95)
+        #expect((0...0.15).contains(u.preUtteranceDelay))
+        #expect((0.15...0.5).contains(u.postUtteranceDelay))
     }
 }
 
@@ -1432,6 +1442,15 @@ struct BreathingVoicePickerTests {
             voice("Kate", gender: .female, quality: .premium, language: "en-GB"),
         ])
         #expect(pick == nil)
+    }
+
+    // The best installed voice wins for Jabe too: Premium, then Enhanced, then standard.
+    @Test func jabePrefersTheBestInstalledMaleVoice() {
+        let standard = voice("Aaron", gender: .male)
+        let premium  = voice("Tom (Premium)", gender: .male, quality: .premium)
+        let enhanced = voice("Evan (Enhanced)", gender: .male, quality: .enhanced)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [standard, premium])?.name == "Tom (Premium)")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [standard, enhanced])?.name == "Evan (Enhanced)")
     }
 
     @Test func menGetsAaronWhenInstalled() {

@@ -2730,17 +2730,24 @@ nonisolated enum BreathingCueScript {
 
     // Round 4, item 1: Apple's normal speed (AVSpeechUtteranceDefaultSpeechRate = 0.5), pitch up 5%.
     static let voiceLanguage = "en-US"
-    static let voiceRate:  Float = 0.5
-    static let voicePitch: Float = 1.05
+    /// A little slower than the default rate (0.5), which sounds more like a person speaking calmly.
+    static let voiceRate:  Float = 0.46
+    /// Alex keeps a natural pitch; Jabe sits a little lower. Both stay close to the voice's own pitch.
+    static func pitch(for choice: BreathingVoiceChoice?) -> Float {
+        choice == .jabe ? 0.9 : 1.0
+    }
+    /// A short breath before each line and a short pause after it, so lines do not run together.
+    static let preLineDelay:  TimeInterval = 0.05
+    static let postLineDelay: TimeInterval = 0.25
 
-    /// Every line is spoken with these settings and no extra silence before or after it.
-    static func utterance(_ text: String, voice: AVSpeechSynthesisVoice?) -> AVSpeechUtterance {
+    /// Every line is spoken with these settings and a short pause before and after it.
+    static func utterance(_ text: String, voice: AVSpeechSynthesisVoice?, pitch: Float = 1.0) -> AVSpeechUtterance {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice              = voice
         utterance.rate               = voiceRate
-        utterance.pitchMultiplier    = voicePitch
-        utterance.preUtteranceDelay  = 0
-        utterance.postUtteranceDelay = 0
+        utterance.pitchMultiplier    = pitch
+        utterance.preUtteranceDelay  = preLineDelay
+        utterance.postUtteranceDelay = postLineDelay
         return utterance
     }
 
@@ -2926,12 +2933,13 @@ nonisolated enum BreathingVoicePicker {
                 return a.name < b.name
             }
         case .jabe:
+            // Current voices before the old ones, then the best quality (Premium first), then Aaron, then name.
             func preferred(_ a: BreathingVoiceCandidate, _ b: BreathingVoiceCandidate) -> Bool {
                 if a.isLegacy != b.isLegacy { return !a.isLegacy }
-                if a.quality != b.quality   { return a.quality.rawValue < b.quality.rawValue }
+                if a.quality != b.quality   { return a.quality.rawValue > b.quality.rawValue }
+                if (a.baseName == "Aaron") != (b.baseName == "Aaron") { return a.baseName == "Aaron" }
                 return a.name < b.name
             }
-            if let aaron = usable.filter({ $0.baseName == "Aaron" }).min(by: preferred) { return aaron }
             return usable.filter { $0.gender == .male && $0.baseName != "Junior" }.min(by: preferred)
         }
     }
@@ -3905,6 +3913,7 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     // var, not let: keeps it main-actor isolated (AVSpeechSynthesizer is not Sendable).
     private var synthesizer = AVSpeechSynthesizer()
     private var voice = AVSpeechSynthesisVoice(language: BreathingCueScript.voiceLanguage)
+    private var pitch: Float = BreathingCueScript.pitch(for: nil)
     private var ownsAudioSession = false
     private var releaseWhenIdle  = false
     private var pending          = 0 {
@@ -3926,6 +3935,7 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     /// Switches to Alex or the male voice (falls back to the system default en-US voice).
     /// nil = nothing chosen yet: the system's default en-US voice.
     func use(_ choice: BreathingVoiceChoice?) {
+        pitch = BreathingCueScript.pitch(for: choice)
         let installed = AVSpeechSynthesisVoice.speechVoices().map(BreathingVoiceCandidate.init(voice:))
         if let choice, let pick = BreathingVoicePicker.pick(choice, from: installed),
            let chosen = AVSpeechSynthesisVoice(identifier: pick.identifier) {
@@ -3954,7 +3964,7 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
 
     /// `completion` runs once the line has finished, or straight away if speech is stopped.
     func speak(_ text: String, completion: (() -> Void)? = nil) {
-        let utterance = BreathingCueScript.utterance(text, voice: voice)
+        let utterance = BreathingCueScript.utterance(text, voice: voice, pitch: pitch)
         if let completion { completions[ObjectIdentifier(utterance)] = completion }
         pending += 1
         synthesizer.speak(utterance)
