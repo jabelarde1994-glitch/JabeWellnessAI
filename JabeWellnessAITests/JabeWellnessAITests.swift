@@ -1735,34 +1735,130 @@ struct BreathTrackerTests {
     }
 }
 
-// Round 4, item 4: the lungs follow the real breath signal, never the timer. They widen while an
-// inhale is seen, narrow on an exhale, and hold still otherwise and while paused.
+// Round 4, item 4: the lungs follow the real breath signal, never the timer. 2026-11-20: they move by as
+// much as the breath moved (a share of a full breath), stay between rest and full, and hold while paused.
 struct LungsMotionTests {
 
-    @Test func widenWhileBreathingInUpToFullSize() {
+    @Test func widenAsFarAsTheBreathInGoesUpToFullSize() {
         var scale = LungsMotion.restScale
-        scale = LungsMotion.next(scale, breath: .inhaling, elapsed: 0.5, paused: false)
-        #expect(scale > LungsMotion.restScale)
-        for _ in 0..<100 { scale = LungsMotion.next(scale, breath: .inhaling, elapsed: 0.05, paused: false) }
+        scale = LungsMotion.next(scale, step: 0.5, paused: false)
+        #expect(abs(scale - (LungsMotion.restScale + LungsMotion.fullScale) / 2) < 1e-9)   // half a breath, half full
+        for _ in 0..<100 { scale = LungsMotion.next(scale, step: 0.05, paused: false) }
         #expect(scale == LungsMotion.fullScale)
     }
 
-    @Test func narrowWhileBreathingOutDownToRest() {
+    @Test func narrowAsFarAsTheBreathOutGoesDownToRest() {
         var scale = LungsMotion.fullScale
-        scale = LungsMotion.next(scale, breath: .exhaling, elapsed: 0.5, paused: false)
-        #expect(scale < LungsMotion.fullScale)
-        for _ in 0..<100 { scale = LungsMotion.next(scale, breath: .exhaling, elapsed: 0.05, paused: false) }
+        scale = LungsMotion.next(scale, step: -0.2, paused: false)
+        #expect(abs(scale - (LungsMotion.fullScale - 0.1)) < 1e-9)
+        for _ in 0..<100 { scale = LungsMotion.next(scale, step: -0.05, paused: false) }
         #expect(scale == LungsMotion.restScale)
     }
 
-    @Test func holdStillWhenNoBreathIsSeen() {
-        #expect(LungsMotion.next(1.2, breath: .still, elapsed: 1, paused: false) == 1.2)
-        #expect(LungsMotion.next(1.2, breath: .unknown, elapsed: 1, paused: false) == 1.2)
+    @Test func holdStillWhenTheBreathDoesNotMove() {
+        #expect(LungsMotion.next(1.2, step: 0, paused: false) == 1.2)
+        #expect(LungsMotion.next(1.2, step: .nan, paused: false) == 1.2)
     }
 
     @Test func holdStillWhilePaused() {
-        #expect(LungsMotion.next(1.2, breath: .inhaling, elapsed: 1, paused: true) == 1.2)
-        #expect(LungsMotion.next(1.2, breath: .exhaling, elapsed: 1, paused: true) == 1.2)
+        #expect(LungsMotion.next(1.2, step: 0.3, paused: true) == 1.2)
+        #expect(LungsMotion.next(1.2, step: -0.3, paused: true) == 1.2)
+    }
+}
+
+// Device bug (2026-11-20): the lungs lagged the real breath. They started about a second after a breath began,
+// kept filling for about two seconds into the hold, and always filled all the way at a fixed speed, however
+// small the breath. These run the whole chain the screen uses (calibration, detector, lungs) on synthetic motion.
+@MainActor
+struct BreathLungsTimingTests {
+
+    /// A monitor calibrated on one natural breath (the same synthetic chest the other tests use).
+    private func calibratedMonitor(_ calibration: [BreathMotionSample] = SyntheticChest.natural()) throws -> BreathMotionMonitor {
+        let monitor = BreathMotionMonitor()
+        monitor.beginCalibration()
+        calibration.forEach(monitor.handle)
+        try #require(monitor.finishCalibration())
+        return monitor
+    }
+
+    /// Feeds the readings and returns the lungs' size after each one.
+    private func feed(_ monitor: BreathMotionMonitor, _ samples: [BreathMotionSample], learnInhale: Bool = false) -> [CGFloat] {
+        monitor.learnsInhale = learnInhale
+        return samples.map { monitor.handle($0); return monitor.lungScale }
+    }
+
+    /// Seconds from the first reading until the lungs have moved by more than 0.01 (nil = they never moved).
+    private func secondsUntilTheLungsMove(_ sizes: [CGFloat], from start: CGFloat) -> Double? {
+        sizes.firstIndex { abs($0 - start) > 0.01 }.map { Double($0) / 20 }
+    }
+
+    private func fullness(_ scale: CGFloat) -> Double {
+        Double((scale - LungsMotion.restScale) / (LungsMotion.fullScale - LungsMotion.restScale))
+    }
+
+    /// The first guided breath teaches which way is "in"; then a hold, a breath out and a hold, back at rest.
+    private func learnedMonitor() throws -> BreathMotionMonitor {
+        let monitor = try calibratedMonitor()
+        _ = feed(monitor, SyntheticChest.ramp(start: 8, from: 0, to: 1), learnInhale: true)
+        _ = feed(monitor, SyntheticChest.still(start: 11, at: 1))
+        _ = feed(monitor, SyntheticChest.ramp(start: 14, from: 1, to: 0))
+        _ = feed(monitor, SyntheticChest.still(start: 17, at: 0))
+        #expect(abs(monitor.lungScale - LungsMotion.restScale) < 0.02)
+        return monitor
+    }
+
+    @Test func theLungsStartFillingWithinHalfASecondOfABreathIn() throws {
+        let monitor = try learnedMonitor()
+        let start = monitor.lungScale
+        let sizes = feed(monitor, SyntheticChest.ramp(start: 20, from: 0, to: 1), learnInhale: true)
+        let moved = try #require(secondsUntilTheLungsMove(sizes, from: start))
+        #expect(moved <= 0.6)
+        #expect((sizes.last ?? start) > start)
+    }
+
+    @Test func theLungsStartEmptyingWithinHalfASecondOfABreathOut() throws {
+        let monitor = try learnedMonitor()
+        _ = feed(monitor, SyntheticChest.ramp(start: 20, from: 0, to: 1), learnInhale: true)
+        _ = feed(monitor, SyntheticChest.still(start: 23, at: 1))
+        let start = monitor.lungScale
+        let sizes = feed(monitor, SyntheticChest.ramp(start: 26, from: 1, to: 0))
+        let moved = try #require(secondsUntilTheLungsMove(sizes, from: start))
+        #expect(moved <= 0.6)
+        #expect((sizes.last ?? start) < start)
+    }
+
+    // A half breath in, then a hold: the lungs stop with the breath instead of filling on through the hold.
+    @Test func theLungsStopWhenTheBreathStops() throws {
+        let monitor = try learnedMonitor()
+        _ = feed(monitor, SyntheticChest.ramp(start: 20, from: 0, to: 0.5), learnInhale: true)
+        let endOfBreath = monitor.lungScale
+        let hold = feed(monitor, SyntheticChest.still(start: 23, at: 0.5))
+        #expect(abs((hold.last ?? endOfBreath) - endOfBreath) < 0.04)
+    }
+
+    // The lungs fill as far as the breath goes: half a breath about half full, a full guided breath full.
+    @Test func theLungsFillAsFarAsTheBreathGoes() throws {
+        let half = try learnedMonitor()
+        _ = feed(half, SyntheticChest.ramp(start: 20, from: 0, to: 0.5), learnInhale: true)
+        _ = feed(half, SyntheticChest.still(start: 23, at: 0.5))
+        #expect(fullness(half.lungScale) > 0.3)
+        #expect(fullness(half.lungScale) < 0.7)
+
+        let full = try learnedMonitor()
+        _ = feed(full, SyntheticChest.ramp(start: 20, from: 0, to: 1), learnInhale: true)
+        _ = feed(full, SyntheticChest.still(start: 23, at: 1))
+        #expect(fullness(full.lungScale) > 0.9)
+    }
+
+    // Following the breath closely must not make the lungs follow the hands: tremor and a slow small sway
+    // in the hands, with no breath, barely move them.
+    @Test func handTremorAndASmallSwayBarelyMoveTheLungs() throws {
+        let monitor = try calibratedMonitor(SyntheticChest.handHeld(start: 0, seconds: 8) { t in 0.8 * (1 - cos(2 * .pi * t / 5)) / 2 })
+        _ = feed(monitor, SyntheticChest.handHeld(start: 8, seconds: 3) { t in 1.2 * min(1, (t - 8) / 2.95) }, learnInhale: true)
+        _ = feed(monitor, SyntheticChest.handHeld(start: 11, seconds: 3) { _ in 1.2 })
+        let start = monitor.lungScale
+        let sizes = feed(monitor, SyntheticChest.handHeld(start: 14, seconds: 10) { t in 1.2 + 0.05 * sin((t - 14) / 2) })
+        #expect(sizes.allSatisfy { abs($0 - start) < 0.05 })
     }
 }
 
@@ -2296,6 +2392,69 @@ struct AlexPortraitGlowTests {
         #expect(guide.isSpeaking)
         guide.silence()
         #expect(!guide.isSpeaking)
+    }
+}
+
+// Device bug (2026-11-20): picking Jabe while Alex was speaking did not change the voice. Every line already
+// handed to the synthesizer kept Alex's voice, and a two-line turn (or a long line) can run for ten seconds.
+// The pitch tells the two choices apart on any device (the installed voices differ between phones).
+@MainActor
+struct BreathingVoiceSwitchTests {
+
+    /// The guides stay alive for the whole run: freeing a speech synthesizer while it is still finishing a
+    /// cancelled line crashed the test host (inside Apple's TextToSpeech), which would hide the real results.
+    private static var keptAlive: [BreathingVoiceGuide] = []
+    private func makeGuide() -> BreathingVoiceGuide {
+        let guide = BreathingVoiceGuide()
+        Self.keptAlive.append(guide)
+        return guide
+    }
+
+    @Test func pickingJabeWhileAlexSpeaksRevoicesTheLineAndWhatFollows() {
+        let guide = makeGuide()
+        guide.use(.alex)
+        var finished = 0
+        guide.speak(BreathingCueScript.settle)
+        guide.speak(BreathingCueScript.calibrate, completion: { finished += 1 })
+        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .alex), BreathingCueScript.pitch(for: .alex)])
+
+        guide.use(.jabe)
+        #expect(guide.queuedLines == [BreathingCueScript.settle, BreathingCueScript.calibrate])  // same words, same order
+        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .jabe), BreathingCueScript.pitch(for: .jabe)])
+        #expect(guide.queuedVoiceIdentifiers.allSatisfy { $0 == guide.voiceIdentifier })
+        #expect(finished == 0)                       // switching never skips ahead in the talk
+        #expect(guide.isSpeaking)
+
+        guide.silence()
+        #expect(finished == 1)                       // the line's "then" still runs, once
+        #expect(guide.queuedLines.isEmpty)
+    }
+
+    // During the exercise a count line is short and on the beat: it is not restarted (that would put the
+    // voice off the beat); the next count, at most 3 seconds later, is in the new voice.
+    @Test func aCountLineKeepsTheBeatAndTheNextCountUsesTheNewVoice() {
+        let guide = makeGuide()
+        guide.use(.alex)
+        guide.speakOnBeat(BreathingCueScript.cue(for: .inhale))
+        guide.use(.jabe)
+        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .alex)])
+        guide.speakOnBeat(BreathingCueScript.cue(for: .holdAfterInhale))
+        #expect(guide.queuedLines == [BreathingCueScript.cue(for: .holdAfterInhale)])
+        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .jabe)])
+        guide.silence()
+    }
+
+    // Choosing the voice that is already in use changes nothing and does not repeat the line.
+    @Test func choosingTheSameVoiceAgainChangesNothing() {
+        let guide = makeGuide()
+        guide.use(.jabe)
+        var finished = 0
+        guide.speak(BreathingCueScript.readyQuestion, completion: { finished += 1 })
+        guide.use(.jabe)
+        #expect(guide.queuedLines == [BreathingCueScript.readyQuestion])
+        #expect(guide.queuedPitches == [BreathingCueScript.pitch(for: .jabe)])
+        #expect(finished == 0)
+        guide.silence()
     }
 }
 

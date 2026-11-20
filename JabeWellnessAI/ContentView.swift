@@ -3159,21 +3159,34 @@ nonisolated enum BreathCalibration {
 }
 
 /// The live breath detector, fed 20 readings a second. The tilt along the calibrated axis is smoothed
-/// (0.4 s), and a breath is only seen once it has moved by the calibrated threshold from its last
-/// turning point; small wobbles and slow drifts below that never count. No new progress for 0.8 s
+/// (0.25 s), and a breath is only seen once it has moved by the calibrated threshold from its last
+/// turning point; small wobbles and slow drifts below that never count. No new progress for 0.4 s
 /// means still (a hold). The first guided inhale sets which direction means "in".
+/// The lungs do not wait for that threshold (`lungStep`): they follow the smoothed tilt itself, as soon
+/// as it has moved a little (40% of the threshold), so they move with the breath and stop when it stops.
 /// APPROXIMATE: a phone held in the hands; real accuracy is known only on a real iPhone.
 nonisolated struct BreathTracker {
-    static let smoothingSeconds    = 0.5
-    static let stillAfterSeconds   = 0.8
+    // 2026-11-20 device bug: 0.5 s smoothing and 0.8 s to "still" made the lungs lag the breath.
+    static let smoothingSeconds    = 0.25
+    static let stillAfterSeconds   = 0.4
     static let handledAcceleration = 0.12      // smoothed g; above this the hands are moving the phone
     static let accelerationSmoothingSeconds = 0.3
+    /// The lungs start to follow once the tilt has moved this share of the breath threshold.
+    static let lungsFollowFraction = 0.4
+    /// A full guided breath is this many natural (calibration) breaths deep: that much movement takes the
+    /// lungs from rest to full.
+    static let fullBreathInNaturalBreaths = 1.5
 
     let profile: BreathProfile
     /// The direction that means "in": +1 when the tilt rises, -1 when it falls. Set once, when the guided
     /// inhale window closes, from the largest move across the whole window (see `add`).
     private(set) var inhaleSign: Int?
     private(set) var movement = BreathMovement.still
+    /// How far the latest reading moved the lungs, as a share of a full breath: positive is in, negative
+    /// is out, 0 when they hold (no movement yet, the direction of "in" unknown, or the phone handled).
+    private(set) var lungStep = 0.0
+    private var anchor = 0.0                 // where the current breath began (its turning point)
+    private var shown: Double?               // the tilt the lungs show now; nil = not following yet
 
     private var level: Double?
     private var acceleration: Double?
@@ -3213,6 +3226,7 @@ nonisolated struct BreathTracker {
     /// `learnInhale`: true during a guided inhale. The direction is taken from the largest move across that
     /// whole window, not the first clear move, so a short exhale at its start cannot set it the wrong way.
     mutating func add(_ sample: BreathMotionSample, learnInhale: Bool) {
+        lungStep = 0
         let dt = lastTime.map { max(0, sample.time - $0) } ?? 0
         lastTime = sample.time
         let x = (sample.gravity * profile.axis).sum()
@@ -3227,6 +3241,7 @@ nonisolated struct BreathTracker {
         if isFirst { becomeStill(at: current) }
         guard shake <= Self.handledAcceleration else {
             becomeStill(at: current)
+            shown = nil                          // the hands moved the phone: the lungs start afresh after
             movement = .handled
             return
         }
@@ -3236,21 +3251,39 @@ nonisolated struct BreathTracker {
         case 1:
             extreme = max(extreme, current)
             if current >= progressMark + 0.1 * threshold { progressMark = current; lastProgress = sample.time }
-            if extreme - current >= threshold { turn(-1, at: current, time: sample.time) }
+            if extreme - current >= threshold { turn(-1, from: extreme, at: current, time: sample.time) }
             else if sample.time - lastProgress > Self.stillAfterSeconds { becomeStill(at: current) }
         case -1:
             extreme = min(extreme, current)
             if current <= progressMark - 0.1 * threshold { progressMark = current; lastProgress = sample.time }
-            if current - extreme >= threshold { turn(1, at: current, time: sample.time) }
+            if current - extreme >= threshold { turn(1, from: extreme, at: current, time: sample.time) }
             else if sample.time - lastProgress > Self.stillAfterSeconds { becomeStill(at: current) }
         default:
             low  = min(low, current)
             high = max(high, current)
-            if current - low >= threshold { turn(1, at: current, time: sample.time) }
-            else if high - current >= threshold { turn(-1, at: current, time: sample.time) }
+            if current - low >= threshold { turn(1, from: low, at: current, time: sample.time) }
+            else if high - current >= threshold { turn(-1, from: high, at: current, time: sample.time) }
         }
         movement = direction == 1 ? .rising : direction == -1 ? .falling : .still
         updateInhaleLearning(current, learnInhale: learnInhale)
+        updateLungStep(current)
+    }
+
+    /// The lungs follow the smoothed tilt during a breath, and also while "still" once it has moved a little
+    /// from where it settled, so they start with the breath rather than once it is counted. They pick up
+    /// from where they last were, so nothing is counted twice and nothing jumps when a breath turns.
+    private mutating func updateLungStep(_ current: Double) {
+        guard let sign = knownInhaleSign else { shown = nil; return }
+        let gate = Self.lungsFollowFraction * profile.threshold
+        let start: Double?
+        if direction != 0                  { start = anchor }
+        else if current - low >= gate      { start = low }
+        else if high - current >= gate     { start = high }
+        else                               { start = nil }
+        guard let start else { return }
+        let from = shown ?? start
+        shown = current
+        lungStep = (current - from) * Double(sign) / (profile.amplitude * Self.fullBreathInNaturalBreaths)
     }
 
     /// Tracks the guided window. When it closes, the direction is committed if the move was clear.
@@ -3266,8 +3299,9 @@ nonisolated struct BreathTracker {
         }
     }
 
-    private mutating func turn(_ newDirection: Int, at x: Double, time: TimeInterval) {
+    private mutating func turn(_ newDirection: Int, from start: Double, at x: Double, time: TimeInterval) {
         direction    = newDirection
+        anchor       = start
         extreme      = x
         progressMark = x
         lastProgress = time
@@ -3296,21 +3330,18 @@ nonisolated struct BreathPhaseWatch {
     }
 }
 
-/// Round 4, item 4: the lungs follow the detector, not the timer. They widen while an inhale is seen,
-/// narrow on an exhale, and hold still otherwise and while the exercise is paused.
+/// Round 4, item 4: the lungs follow the detector, not the timer. 2026-11-20: they move by as much as the
+/// breath moved (BreathTracker.lungStep, a share of a full breath), so a half breath fills them about half
+/// way and they stop when the breath stops. Before, any inhale filled them at a fixed speed, all the way.
+/// They hold still while the exercise is paused.
 nonisolated enum LungsMotion {
     static let restScale: CGFloat = 1.0
     static let fullScale: CGFloat = 1.5
-    static let secondsRestToFull  = 2.5
 
-    static func next(_ scale: CGFloat, breath: Breath, elapsed: Double, paused: Bool) -> CGFloat {
-        guard !paused else { return scale }
-        let step = CGFloat(max(0, elapsed) / secondsRestToFull) * (fullScale - restScale)
-        switch breath {
-        case .inhaling:          return min(fullScale, scale + step)
-        case .exhaling:          return max(restScale, scale - step)
-        case .still, .unknown:   return scale
-        }
+    static func next(_ scale: CGFloat, step: Double, paused: Bool) -> CGFloat {
+        guard !paused, step.isFinite else { return scale }
+        let moved = scale + CGFloat(step) * (fullScale - restScale)
+        return min(fullScale, max(restScale, moved))
     }
 }
 
@@ -3895,7 +3926,6 @@ final class BreathMotionMonitor: ObservableObject {
     private var tracker: BreathTracker?
     private var calibrationSamples: [BreathMotionSample] = []
     private var isCalibrating = false
-    private var lastTime: TimeInterval?
 
     var isCalibrated: Bool { tracker != nil }
 
@@ -3908,7 +3938,6 @@ final class BreathMotionMonitor: ObservableObject {
 
     func start() {
         guard isAvailable else { return }
-        lastTime = nil
         #if DEBUG
         if usesFakeChest { startFakeChest(); return }
         #endif
@@ -3957,9 +3986,8 @@ final class BreathMotionMonitor: ObservableObject {
         lungScale = LungsMotion.restScale
     }
 
-    private func handle(_ sample: BreathMotionSample) {
-        let elapsed = lastTime.map { max(0, sample.time - $0) } ?? 0
-        lastTime = sample.time
+    /// One reading from the sensor (or the simulator's fake chest). Internal so the tests can feed readings.
+    func handle(_ sample: BreathMotionSample) {
         if isCalibrating {
             calibrationSamples.append(sample)
             if calibrationSamples.count > 400 { calibrationSamples.removeFirst(calibrationSamples.count - 400) }
@@ -3968,7 +3996,7 @@ final class BreathMotionMonitor: ObservableObject {
         current.add(sample, learnInhale: learnsInhale)
         tracker = current
         if current.breath != breath { breath = current.breath }
-        let next = LungsMotion.next(lungScale, breath: current.breath, elapsed: elapsed, paused: isPaused)
+        let next = LungsMotion.next(lungScale, step: current.lungStep, paused: isPaused)
         if next != lungScale { lungScale = next }
     }
 
@@ -4013,16 +4041,27 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     private var pitch: Float = BreathingCueScript.pitch(for: nil)
     private var ownsAudioSession = false
     private var releaseWhenIdle  = false
-    private var pending          = 0 {
-        didSet { isSpeaking = pending > 0 }
-    }
     private var completions: [ObjectIdentifier: () -> Void] = [:]
+    /// The lines handed to the synthesizer and not yet finished, in speaking order; the first is playing.
+    private var queued: [AVSpeechUtterance] = [] {
+        didSet { isSpeaking = !queued.isEmpty }
+    }
+    /// The count lines among them (said on the beat during the exercise).
+    private var beatLines: Set<ObjectIdentifier> = []
+    /// Lines cut off by `silence` or a voice change. Kept until the synthesizer reports them ended, so their
+    /// late reports are ignored and cannot be mistaken for a newer line.
+    private var retired: [ObjectIdentifier: AVSpeechUtterance] = [:]
 
     /// True while one of Alex's lines is playing. Drives the portrait glow.
     @Published private(set) var isSpeaking = false
 
     /// The voice actually in use, for the task log and the simulator check.
     var voiceIdentifier: String { voice?.identifier ?? "system default" }
+
+    /// The words, pitch and voice of every line still to be said, in order (for the tests).
+    var queuedLines: [String] { queued.map(\.speechString) }
+    var queuedPitches: [Float] { queued.map(\.pitchMultiplier) }
+    var queuedVoiceIdentifiers: [String] { queued.map { $0.voice?.identifier ?? "system default" } }
 
     override init() {
         super.init()
@@ -4031,7 +4070,10 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
 
     /// Switches to Alex or the male voice (falls back to the system default en-US voice).
     /// nil = nothing chosen yet: the system's default en-US voice.
+    /// 2026-11-20 device bug: a choice made while a line was playing did not change the voice, because every
+    /// line already queued kept the old one. Now the new voice takes over at once (see `revoiceQueuedLines`).
     func use(_ choice: BreathingVoiceChoice?) {
+        let before = (voice: voiceIdentifier, pitch: pitch)
         pitch = BreathingCueScript.pitch(for: choice)
         let installed = AVSpeechSynthesisVoice.speechVoices().map(BreathingVoiceCandidate.init(voice:))
         if let choice, let pick = BreathingVoicePicker.pick(choice, from: installed),
@@ -4040,6 +4082,35 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
         } else {
             voice = AVSpeechSynthesisVoice(language: BreathingCueScript.voiceLanguage)
         }
+        if before.voice != voiceIdentifier || before.pitch != pitch { revoiceQueuedLines() }
+    }
+
+    /// The line playing now starts again in the new voice, followed by the lines queued after it; each
+    /// keeps what runs once it has been said, so the talk carries on exactly as before. A count line is
+    /// left to finish (restarting it would put the voice off the beat); the next count, at most 3 s later,
+    /// is in the new voice.
+    private func revoiceQueuedLines() {
+        guard let playing = queued.first, !beatLines.contains(ObjectIdentifier(playing)) else { return }
+        let lines = queued
+        retire(lines)
+        synthesizer.stopSpeaking(at: .immediate)
+        var revoiced: [AVSpeechUtterance] = []
+        for old in lines {
+            let utterance = BreathingCueScript.utterance(old.speechString, voice: voice, pitch: pitch)
+            if let completion = completions.removeValue(forKey: ObjectIdentifier(old)) {
+                completions[ObjectIdentifier(utterance)] = completion
+            }
+            revoiced.append(utterance)
+        }
+        queued = revoiced
+        for utterance in revoiced { synthesizer.speak(utterance) }
+    }
+
+    /// Lines that will not finish: their late reports from the synthesizer are ignored. The list is
+    /// capped, in case the synthesizer never reports a line that had not started yet.
+    private func retire(_ lines: [AVSpeechUtterance]) {
+        if retired.count > 40 { retired.removeAll() }
+        lines.forEach { retired[ObjectIdentifier($0)] = $0 }
     }
 
     /// Play through the silent switch and lower other audio while guiding. Leaves the session alone
@@ -4063,20 +4134,23 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     func speak(_ text: String, completion: (() -> Void)? = nil) {
         let utterance = BreathingCueScript.utterance(text, voice: voice, pitch: pitch)
         if let completion { completions[ObjectIdentifier(utterance)] = completion }
-        pending += 1
+        queued.append(utterance)
         synthesizer.speak(utterance)
     }
 
     /// A phase line: cut off whatever is left of the last one first, so the voice stays on the beat.
     func speakOnBeat(_ text: String) {
-        if synthesizer.isSpeaking { silence() }
+        if !queued.isEmpty { silence() }
         speak(text)
+        if let line = queued.last { beatLines.insert(ObjectIdentifier(line)) }
     }
 
     /// Cut off anything being said, keeping the audio session.
     func silence() {
         synthesizer.stopSpeaking(at: .immediate)
-        pending = 0
+        retire(queued)
+        queued.removeAll()
+        beatLines.removeAll()
         let waiting = completions.values
         completions.removeAll()
         waiting.forEach { $0() }
@@ -4090,7 +4164,7 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     /// Let anything still queued (the closing line) finish, then hand the audio back.
     func finish() {
         releaseWhenIdle = true
-        if pending == 0 { releaseAudioSession() }
+        if queued.isEmpty { releaseAudioSession() }
     }
 
     /// Stop now: Done tapped, sheet closed, or voice switched off.
@@ -4109,9 +4183,12 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     }
 
     private func utteranceEnded(_ id: ObjectIdentifier) {
-        pending = max(0, pending - 1)
+        if retired.removeValue(forKey: id) != nil { return }      // already handled when it was cut off
+        guard queued.contains(where: { ObjectIdentifier($0) == id }) else { return }
+        queued.removeAll { ObjectIdentifier($0) == id }
+        beatLines.remove(id)
         completions.removeValue(forKey: id)?()
-        if releaseWhenIdle && pending == 0 { releaseAudioSession() }
+        if releaseWhenIdle && queued.isEmpty { releaseAudioSession() }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
