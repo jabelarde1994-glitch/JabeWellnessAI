@@ -1275,11 +1275,25 @@ struct BreathingCueScriptTests {
         #expect(BreathingCueScript.listenSeconds == 8)
     }
 
-    @Test func voiceChoiceIsAlexOrMenAndRemembered() {
+    // Item 5: the choice is Alex or Jabe, and neither is preselected. A saved "men" becomes Jabe.
+    @Test func voiceChoiceIsAlexOrJabeWithNoneSelectedByDefault() {
         #expect(BreathingVoiceChoice.storageKey == "breathingVoiceGender")
-        #expect(BreathingVoiceChoice.defaultChoice == .alex)
+        #expect(BreathingVoiceChoice.allCases == [.alex, .jabe])
         #expect(BreathingVoiceChoice.alex.label == "Alex")
-        #expect(BreathingVoiceChoice.men.label == "Men")
+        #expect(BreathingVoiceChoice.jabe.label == "Jabe")
+        #expect(BreathingVoiceChoice.saved(nil) == nil)
+        #expect(BreathingVoiceChoice.saved("") == nil)
+        #expect(BreathingVoiceChoice.saved("nonsense") == nil)
+    }
+
+    // Saved choices are kept: "alex" stays Alex, "jabe" stays Jabe, and an old "men" keeps the male voice as Jabe.
+    @Test func savedVoiceChoicesAreKeptAndOldMenMigratesToJabe() {
+        #expect(BreathingVoiceChoice.saved("alex") == .alex)
+        #expect(BreathingVoiceChoice.saved("jabe") == .jabe)
+        #expect(BreathingVoiceChoice.saved("men") == .jabe)
+        #expect(BreathingVoiceChoice.migratedStoredValue("men") == "jabe")
+        #expect(BreathingVoiceChoice.migratedStoredValue("alex") == nil)
+        #expect(BreathingVoiceChoice.migratedStoredValue(nil) == nil)
     }
 
     // Round 4, item 1: Apple's normal speed (0.5), pitch 1.05 for a little energy, no added gaps.
@@ -1421,17 +1435,17 @@ struct BreathingVoicePickerTests {
     }
 
     @Test func menGetsAaronWhenInstalled() {
-        let pick = BreathingVoicePicker.pick(.men, from: simulatorSet + [voice("Aaron", gender: .male)])
+        let pick = BreathingVoicePicker.pick(.jabe, from: simulatorSet + [voice("Aaron", gender: .male)])
         #expect(pick?.name == "Aaron")
     }
 
     @Test func menFallsBackToACurrentMaleVoiceBeforeAnOldOne() {
-        let pick = BreathingVoicePicker.pick(.men, from: simulatorSet + [voice("Evan", gender: .male)])
+        let pick = BreathingVoicePicker.pick(.jabe, from: simulatorSet + [voice("Evan", gender: .male)])
         #expect(pick?.name == "Evan")
     }
 
     @Test func menOnTheSimulatorSetGetsFred() {
-        #expect(BreathingVoicePicker.pick(.men, from: simulatorSet)?.name == "Fred")
+        #expect(BreathingVoicePicker.pick(.jabe, from: simulatorSet)?.name == "Fred")
     }
 }
 

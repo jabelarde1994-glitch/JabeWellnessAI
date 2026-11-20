@@ -2853,15 +2853,29 @@ nonisolated struct BreathingCoach {
     var countsForStreak: Bool { completedCycles >= BreathingCueScript.cycles }
 }
 
-/// The voice choice on the breathing screen, remembered on the device. Alex (the coach, a female
-/// voice) is the default; "Men" keeps its label from Revision 2.
+/// The voice choice on the breathing screen, remembered on the device. Alex (a female coach voice) or Jabe
+/// (a male voice). Nothing is preselected: until the user picks one, no choice is saved. A value saved
+/// earlier as "men" is the same male voice, so it is read as Jabe and migrated to "jabe" on launch.
 nonisolated enum BreathingVoiceChoice: String, CaseIterable {
-    case alex, men
+    case alex, jabe
 
-    static let storageKey    = "breathingVoiceGender"
-    static let defaultChoice = BreathingVoiceChoice.alex
+    static let storageKey = "breathingVoiceGender"
 
-    var label: String { self == .alex ? "Alex" : "Men" }
+    /// The choice a saved value stands for, or nil when nothing (or an unknown value) is saved.
+    static func saved(_ raw: String?) -> BreathingVoiceChoice? {
+        switch raw ?? "" {
+        case "alex":        return .alex
+        case "jabe", "men": return .jabe
+        default:            return nil
+        }
+    }
+
+    /// The value to write back for an old saved value, or nil when nothing needs migrating.
+    static func migratedStoredValue(_ raw: String?) -> String? {
+        raw == "men" ? BreathingVoiceChoice.jabe.rawValue : nil
+    }
+
+    var label: String { self == .alex ? "Alex" : "Jabe" }
 }
 
 /// A plain copy of the voice fields the picker needs, so the choice can be unit-tested without
@@ -2911,7 +2925,7 @@ nonisolated enum BreathingVoicePicker {
                 if a.isLegacy != b.isLegacy { return !a.isLegacy }
                 return a.name < b.name
             }
-        case .men:
+        case .jabe:
             func preferred(_ a: BreathingVoiceCandidate, _ b: BreathingVoiceCandidate) -> Bool {
                 if a.isLegacy != b.isLegacy { return !a.isLegacy }
                 if a.quality != b.quality   { return a.quality.rawValue < b.quality.rawValue }
@@ -3910,9 +3924,10 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     }
 
     /// Switches to Alex or the male voice (falls back to the system default en-US voice).
-    func use(_ choice: BreathingVoiceChoice) {
+    /// nil = nothing chosen yet: the system's default en-US voice.
+    func use(_ choice: BreathingVoiceChoice?) {
         let installed = AVSpeechSynthesisVoice.speechVoices().map(BreathingVoiceCandidate.init(voice:))
-        if let pick = BreathingVoicePicker.pick(choice, from: installed),
+        if let choice, let pick = BreathingVoicePicker.pick(choice, from: installed),
            let chosen = AVSpeechSynthesisVoice(identifier: pick.identifier) {
             voice = chosen
         } else {
@@ -4088,7 +4103,7 @@ struct BreathingExerciseView: View {
     @Environment(\.requestReview) private var requestReview
 
     @AppStorage("breathingVoiceEnabled") private var voiceEnabled = true
-    @AppStorage(BreathingVoiceChoice.storageKey) private var voiceChoice = BreathingVoiceChoice.defaultChoice
+    @AppStorage(BreathingVoiceChoice.storageKey) private var savedVoice = ""
     @StateObject private var guide    = BreathingVoiceGuide()
     @StateObject private var listener = VoiceInputManager()     // this screen's own mic, for Alex's questions
     @StateObject private var motion   = BreathMotionMonitor()
@@ -4151,7 +4166,7 @@ struct BreathingExerciseView: View {
             .onAppear(perform: appeared)
             .onDisappear { endSession() }
             .onChange(of: voiceEnabled) { _, on in voiceSwitched(on) }
-            .onChange(of: voiceChoice) { _, choice in guide.use(choice) }
+            .onChange(of: savedVoice) { _, _ in guide.use(BreathingVoiceChoice.saved(savedVoice)) }
             .onChange(of: listener.transcript) { _, said in heard(said) }
             .onChange(of: listener.isRecording) { _, recording in
                 // Permission callbacks are asynchronous: a recording that opens after Alex has moved on
@@ -4309,7 +4324,13 @@ struct BreathingExerciseView: View {
         }
     }
 
-    /// The Voice switch and the Alex/Men choice. There is no start button (round 4, item 2).
+    /// Nothing is selected until the user picks Alex or Jabe; the choice is saved as they pick it.
+    private var voiceChoice: Binding<BreathingVoiceChoice?> {
+        Binding(get: { BreathingVoiceChoice.saved(savedVoice) },
+                set: { savedVoice = $0?.rawValue ?? "" })
+    }
+
+    /// The Voice switch and the Alex/Jabe choice. There is no start button (round 4, item 2).
     private var controls: some View {
         HStack(spacing: 12) {
             Toggle(isOn: $voiceEnabled) {
@@ -4319,8 +4340,8 @@ struct BreathingExerciseView: View {
             .fixedSize()
             .tint(.teal)
             .accessibilityIdentifier("breathingVoiceToggle")
-            Picker("Voice", selection: $voiceChoice) {
-                ForEach(BreathingVoiceChoice.allCases, id: \.self) { Text($0.label).tag($0) }
+            Picker("Voice", selection: voiceChoice) {
+                ForEach(BreathingVoiceChoice.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
             }
             .pickerStyle(.segmented)
             .frame(maxWidth: 150)
@@ -4358,7 +4379,8 @@ struct BreathingExerciseView: View {
         shownStreak    = BreathingStreak.displayed(saved, on: Date())
         rewardUnlocked = BreathingReward.isUnlocked(by: saved)
         greetingName   = AppleAccount.givenName()
-        guide.use(voiceChoice)
+        if let migrated = BreathingVoiceChoice.migratedStoredValue(savedVoice) { savedVoice = migrated }
+        guide.use(BreathingVoiceChoice.saved(savedVoice))
         #if DEBUG
         debugAnswers    = BreathingDebug.answers(from: BreathingDebug.rawAnswers)
         debugInhalePlan = BreathingDebug.inhalePlan(from: BreathingDebug.rawMotion)
