@@ -9,6 +9,8 @@ import Testing
 import Foundation
 import DeviceCheck
 import AVFoundation
+import UIKit
+import simd
 @testable import JabeWellnessAI
 
 struct JabeWellnessAITests {
@@ -1242,9 +1244,11 @@ struct BreathingCueScriptTests {
         #expect(BreathingCueScript.betaTag == "BETA")
     }
 
-    // Round 5, item 6: placeholder portrait until Joel picks one.
-    @Test func placeholderPortraitIsTheLetterA() {
-        #expect(BreathingCueScript.portraitInitial == "A")
+    // Round 6: Alex's portrait (a generated image, not a real person) replaces the "A" placeholder.
+    // The test host is the app, so the asset catalog image must load from it.
+    @Test func alexHasAPortraitInTheAssetCatalog() {
+        #expect(BreathingCueScript.portraitImageName == "AlexPortrait")
+        #expect(UIImage(named: BreathingCueScript.portraitImageName) != nil)
     }
 
     // Round 4, item 6: the pause line Joel asked for, and no "three misses" ending any more.
@@ -1987,5 +1991,101 @@ struct BreathingLayoutTests {
 
     @Test func neverCollapses() {
         #expect(BreathingLayout.circleSize(forHeight: 100) == BreathingLayout.minimumCircleSize)
+    }
+}
+
+// Round 6: the lungs are a 3D model built in code (SceneKit, no asset). The breath detector's scale
+// (LungsMotion, 1.0 at rest to 1.5 full) still drives them: it is mapped to the lobes' 3D scale, the
+// same widths and heights as the old 2D lungs, clamped so a stray value can never blow them up.
+struct Lungs3DTests {
+
+    private let rest = SIMD3<Float>(1, 1, 1)
+
+    @Test func restIsUnscaledAndFullMatchesThe2DLungs() {
+        #expect(Lungs3D.lobeScale(for: LungsMotion.restScale) == rest)
+        let full = Lungs3D.lobeScale(for: LungsMotion.fullScale)
+        #expect(full.x == 1.5)                  // as wide as the 2D lungs at full size
+        #expect(full.y == 1.25)                 // half as much in height, as before
+        #expect(full.z > 1 && full.z < full.x)  // a little deeper too
+    }
+
+    @Test func scaleIsClampedBetweenRestAndFull() {
+        let full = Lungs3D.lobeScale(for: LungsMotion.fullScale)
+        #expect(Lungs3D.lobeScale(for: 0.2) == rest)
+        #expect(Lungs3D.lobeScale(for: -3) == rest)
+        #expect(Lungs3D.lobeScale(for: 9) == full)
+        #expect(Lungs3D.lobeScale(for: .nan) == rest)
+        #expect(Lungs3D.lobeScale(for: .infinity) == full)
+    }
+
+    @Test func breathingInWidensStepByStep() {
+        let steps = stride(from: 1.0, through: 1.5, by: 0.05).map { Lungs3D.lobeScale(for: CGFloat($0)) }
+        for (a, b) in zip(steps, steps.dropFirst()) {
+            #expect(b.x > a.x && b.y > a.y && b.z > a.z)
+        }
+    }
+
+    // The idle turn is gentle, and it stops while the exercise is paused (the lungs hold still) and
+    // for anyone with Reduce Motion on.
+    @Test func idleSwayIsGentleAndStopsWhenPausedOrReduceMotion() {
+        #expect(Lungs3D.swayDegrees > 0 && Lungs3D.swayDegrees <= 25)
+        #expect(Lungs3D.sways(reduceMotion: false, paused: false))
+        #expect(!Lungs3D.sways(reduceMotion: false, paused: true))
+        #expect(!Lungs3D.sways(reduceMotion: true, paused: false))
+        #expect(!Lungs3D.sways(reduceMotion: true, paused: true))
+    }
+
+    // Signed volume > 0 means every triangle is wound to face outward, so SceneKit lights the outside.
+    @Test func eachLobeIsAClosedOutwardFacingMesh() {
+        for side in Lungs3D.Side.allCases {
+            let mesh = Lungs3D.lobeMesh(side)
+            #expect(mesh.indices.count % 3 == 0)
+            #expect(mesh.positions.count == mesh.normals.count)
+            #expect(mesh.positions.count < Int(UInt16.max))
+            #expect(mesh.indices.allSatisfy { Int($0) < mesh.positions.count })
+            #expect(mesh.signedVolume > 0.1)
+            #expect(mesh.positions.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.z.isFinite })
+            #expect(mesh.normals.allSatisfy { abs(simd_length($0) - 1) < 0.001 })
+        }
+    }
+
+    @Test func lobesSitOnTheirOwnSideOfTheChest() {
+        #expect(Lungs3D.lobeMesh(.viewerLeft).positions.allSatisfy { $0.x < 0 })
+        #expect(Lungs3D.lobeMesh(.viewerRight).positions.allSatisfy { $0.x > 0 })
+    }
+
+    // At rest the model fills the inner two-thirds of its view, so at full size it still fits.
+    @Test func fullSizeLungsStayInsideTheView() {
+        let full = Lungs3D.lobeScale(for: LungsMotion.fullScale)
+        for side in Lungs3D.Side.allCases {
+            for p in Lungs3D.lobeMesh(side).positions {
+                let grown = Lungs3D.carina + (p - Lungs3D.carina) * full
+                #expect(abs(grown.x) <= Lungs3D.viewHalfExtent)
+                #expect(abs(grown.y) <= Lungs3D.viewHalfExtent)
+            }
+        }
+        #expect(Lungs3D.tracheaTop <= Lungs3D.viewHalfExtent)
+    }
+
+    // The airway tree starts at the carina and every branch ends inside its own lobe.
+    @Test func airwayBranchesEndInsideTheirLobe() {
+        for side in Lungs3D.Side.allCases {
+            let segments = Lungs3D.airwaySegments(side)
+            #expect(segments.count >= 7)
+            #expect(segments.first?.start == Lungs3D.carina)
+            let points = Lungs3D.lobeMesh(side).positions
+            let lo = points.reduce(SIMD3<Float>(repeating: .infinity)) { simd_min($0, $1) }
+            let hi = points.reduce(SIMD3<Float>(repeating: -.infinity)) { simd_max($0, $1) }
+            for segment in segments.dropFirst() {
+                #expect(segment.radius > 0)
+                #expect(all(segment.end .> lo) && all(segment.end .< hi))
+            }
+        }
+    }
+
+    // The 3D view is drawn at the full-size frame, which is exactly the room the layout already reserves.
+    @Test func visualFrameIsTheReservedFullSizeRoom() {
+        #expect(BreathingLayout.visualFrame(for: 220) == 220 + 2 * BreathingLayout.overflow(for: 220))
+        #expect(BreathingLayout.visualFrame(for: 120) == 180)
     }
 }

@@ -13,6 +13,7 @@ import Charts
 import Speech
 import AVFoundation
 import CoreMotion
+import SceneKit
 import StoreKit
 import Security
 import AuthenticationServices
@@ -2697,8 +2698,8 @@ nonisolated enum BreathingCueScript {
     static let betaLabel = "Breath detection"
     static let betaTag   = "BETA"
 
-    /// Round 5, item 6: placeholder portrait on the intro screen until Joel picks one.
-    static let portraitInitial = "A"
+    /// Round 6: Alex's portrait in the asset catalog (a generated image, not a real person).
+    static let portraitImageName = "AlexPortrait"
 
     /// On screen only, while paused.
     static let pauseTip = "Tip: hold your phone gently and keep it still while you breathe."
@@ -3360,6 +3361,10 @@ nonisolated enum BreathingLayout {
 
     static func overflow(for size: CGFloat) -> CGFloat { size * (maxScale - 1) / 2 }
 
+    /// Round 6: the 3D lungs are drawn in a view as big as the full-size lungs (a 3D view cannot draw
+    /// past its own edges), which is exactly the frame plus the room reserved above and below.
+    static func visualFrame(for size: CGFloat) -> CGFloat { size * maxScale }
+
     /// The largest visual (up to 220 pt) whose full-size drawing fits beside the other content.
     static func circleSize(forHeight height: CGFloat) -> CGFloat {
         let fitting = ((height - otherContentHeight) / maxScale).rounded(.down)
@@ -3367,146 +3372,353 @@ nonisolated enum BreathingLayout {
     }
 }
 
-/// One lung, drawn from code (no image assets), in a unit square. The viewer's left is the person's
-/// right lung; the other side is mirrored with a cardiac notch on its inner edge.
-struct LungLobeShape: Shape {
-    let mirrored: Bool
+/// Round 6: the lungs as a 3D model, built in code with SceneKit (no model file, no licensed asset).
+/// Scene units: at rest the model spans about -1...1; the camera shows -1.5...1.5, so the lungs still
+/// fit at full size (1.5x). The viewer's left is the person's right lung; the person's left lung has
+/// the cardiac notch on its inner edge. This part is plain geometry and maths, so the tests check it.
+nonisolated enum Lungs3D {
 
-    func path(in rect: CGRect) -> Path {
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: rect.minX + (mirrored ? 1 - x : x) * rect.width, y: rect.minY + y * rect.height)
-        }
-        let inner: CGFloat = mirrored ? 0.40 : 0.45      // the cardiac notch on the person's left lung
-        var path = Path()
-        path.move(to: p(0.40, 0.17))
-        path.addCurve(to: p(0.13, 0.48), control1: p(0.30, 0.11), control2: p(0.16, 0.27))
-        path.addCurve(to: p(0.10, 0.86), control1: p(0.09, 0.64), control2: p(0.06, 0.79))
-        path.addCurve(to: p(0.30, 0.89), control1: p(0.14, 0.94), control2: p(0.22, 0.90))
-        path.addCurve(to: p(inner, 0.84), control1: p(0.36, 0.89), control2: p(inner - 0.02, 0.88))
-        path.addCurve(to: p(0.44, 0.58), control1: p(inner + 0.02, 0.74), control2: p(0.47, 0.65))
-        path.addCurve(to: p(0.42, 0.45), control1: p(0.41, 0.54), control2: p(0.40, 0.49))
-        path.addCurve(to: p(0.40, 0.17), control1: p(0.45, 0.36), control2: p(0.44, 0.22))
-        path.closeSubpath()
-        return path
+    enum Side: CaseIterable {
+        case viewerLeft, viewerRight
+        /// -1 on the viewer's left, +1 on the right.
+        var sign: Float { self == .viewerLeft ? -1 : 1 }
     }
-}
 
-/// The faint lines between the lobes (two on the person's right lung, one on the left).
-struct LungFissuresShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height) }
-        var path = Path()
-        path.move(to: p(0.40, 0.38)); path.addQuadCurve(to: p(0.17, 0.80), control: p(0.27, 0.60))
-        path.move(to: p(0.14, 0.55)); path.addQuadCurve(to: p(0.33, 0.54), control: p(0.24, 0.57))
-        path.move(to: p(0.60, 0.38)); path.addQuadCurve(to: p(0.83, 0.80), control: p(0.73, 0.60))
-        return path
-    }
-}
+    struct Mesh {
+        var positions: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        var indices: [UInt16] = []
 
-/// The airway's branches inside each lung.
-struct BronchialTreeShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        for mirrored in [false, true] {
-            func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: rect.minX + (mirrored ? 1 - x : x) * rect.width, y: rect.minY + y * rect.height)
+        /// The enclosed volume, positive only when every triangle is wound to face outward.
+        var signedVolume: Float {
+            stride(from: 0, to: indices.count - 2, by: 3).reduce(Float(0)) { sum, i in
+                let a = positions[Int(indices[i])], b = positions[Int(indices[i + 1])], c = positions[Int(indices[i + 2])]
+                return sum + simd_dot(a, simd_cross(b, c)) / 6
             }
-            path.move(to: p(0.39, 0.46)); path.addQuadCurve(to: p(0.27, 0.32), control: p(0.33, 0.42))
-            path.move(to: p(0.39, 0.46)); path.addQuadCurve(to: p(0.22, 0.62), control: p(0.31, 0.52))
-            path.move(to: p(0.39, 0.46)); path.addQuadCurve(to: p(0.33, 0.76), control: p(0.38, 0.62))
-            path.move(to: p(0.31, 0.38)); path.addLine(to: p(0.33, 0.30))
-            path.move(to: p(0.28, 0.55)); path.addLine(to: p(0.20, 0.52))
-            path.move(to: p(0.36, 0.64)); path.addLine(to: p(0.27, 0.71))
         }
-        return path
     }
-}
 
-/// Trachea and main bronchi: one centre line, drawn as a soft tube.
-struct TracheaShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height) }
-        var path = Path()
-        path.move(to: p(0.50, 0.03))
-        path.addLine(to: p(0.50, 0.33))
-        path.addQuadCurve(to: p(0.39, 0.46), control: p(0.45, 0.36))
-        path.move(to: p(0.50, 0.33))
-        path.addQuadCurve(to: p(0.61, 0.46), control: p(0.55, 0.36))
-        return path
+    /// One airway tube, from `start` to `end`.
+    struct Segment {
+        let start: SIMD3<Float>
+        let end: SIMD3<Float>
+        let radius: Float
     }
-}
 
-/// The rings of cartilage across the trachea.
-struct TracheaRingsShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        for y in stride(from: 0.07, through: 0.30, by: 0.035) {
-            path.move(to: CGPoint(x: rect.minX + 0.474 * rect.width, y: rect.minY + y * rect.height))
-            path.addQuadCurve(to: CGPoint(x: rect.minX + 0.526 * rect.width, y: rect.minY + y * rect.height),
-                              control: CGPoint(x: rect.midX, y: rect.minY + (y + 0.012) * rect.height))
+    /// Where the trachea splits in two. The lungs grow from here, as the 2D lungs grew from near the top.
+    static let carina                 = SIMD3<Float>(0, 0.42, 0)
+    static let tracheaTop: Float      = 1.0
+    static let tracheaRadius: Float   = 0.085
+    /// Half the height (and width) the camera shows, in scene units.
+    static let viewHalfExtent: Float  = 1.5
+    static let lobeCentreX: Float     = 0.5
+    static let lobeCentreY: Float     = -0.3
+    static let lobeHalfWidth: Float   = 0.44
+    static let lobeHalfHeight: Float  = 0.95
+    static let lobeHalfDepth: Float   = 0.36
+
+    /// The gentle idle turn, this far either way from facing front, this many seconds each way.
+    static let swayDegrees: Double    = 14
+    static let swaySeconds: Double    = 5
+
+    /// The lungs turn gently unless the exercise is paused (they hold still) or Reduce Motion is on.
+    static func sways(reduceMotion: Bool, paused: Bool) -> Bool { !reduceMotion && !paused }
+
+    /// The breath detector's scale (rest 1.0 to full 1.5) as the lobes' 3D scale: the full amount in
+    /// width, half as much in height (as the 2D lungs did), a little in depth. A bad value counts as rest.
+    static func lobeScale(for scale: CGFloat) -> SIMD3<Float> {
+        let rest = LungsMotion.restScale, full = LungsMotion.fullScale
+        let clamped = scale.isNaN ? rest : min(full, max(rest, scale))
+        let grow = Float(clamped - rest)
+        return SIMD3(1 + grow, 1 + grow * 0.5, 1 + grow * 0.6)
+    }
+
+    private static let rows = 48, columns = 64
+
+    /// One lobe: a sphere reshaped into a lung (narrow apex, broad flat base, flatter inner side, a
+    /// shallow fissure, and the cardiac notch on the person's left lung).
+    static func lobeMesh(_ side: Side) -> Mesh {
+        var mesh = Mesh()
+        for i in 0...rows {
+            let theta = Float.pi * Float(i) / Float(rows)
+            for j in 0..<columns {
+                let phi = 2 * Float.pi * Float(j) / Float(columns)
+                mesh.positions.append(lobePoint(ux: sin(theta) * cos(phi), uy: cos(theta), uz: sin(theta) * sin(phi), side: side))
+            }
         }
-        return path
+        for i in 0..<rows {
+            for j in 0..<columns {
+                let a = i * columns + j, b = i * columns + (j + 1) % columns
+                let c = a + columns, d = b + columns
+                mesh.indices += [a, b, c, b, d, c].map { UInt16($0) }
+            }
+        }
+        mesh.normals = vertexNormals(mesh.positions, mesh.indices)
+        // The apex and the base are one point each: give every copy of it the same normal.
+        for range in [0..<columns, (rows * columns)..<((rows + 1) * columns)] {
+            let sum = mesh.normals[range].reduce(SIMD3<Float>.zero, +)
+            let normal = simd_length(sum) > 0 ? simd_normalize(sum) : SIMD3<Float>(0, 1, 0)
+            for k in range { mesh.normals[k] = normal }
+        }
+        return mesh
+    }
+
+    private static func lobePoint(ux rawX: Float, uy: Float, uz rawZ: Float, side: Side) -> SIMD3<Float> {
+        // A tall ellipsoid comes to a point at the top; widen the upper half into a rounded dome.
+        let radial = (1 - uy * uy).squareRoot()
+        let dome: Float = uy > 0 && radial > 0 ? pow(radial, 0.55) / radial : 1
+        let ux = rawX * dome, uz = rawZ * dome
+        let s = side.sign
+        let m = -s * ux                                         // + toward the middle of the chest
+        let t = (1 - uy) / 2                                    // 0 at the apex, 1 at the base
+        let width = 0.64 + 0.36 * sin(min(t * 1.9, 1) * .pi / 2)   // rounded apex, broad base
+        var inward = m > 0 ? m * width * 0.62 : m * width       // the inner side is flatter
+        if side == .viewerRight && m > 0 {                      // the cardiac notch (person's left lung)
+            inward -= 0.30 * m * exp(-pow((t - 0.72) / 0.13, 2))
+        }
+        // The oblique fissure: a shallow groove from high on the inner side to low on the outer side.
+        let fissure = uy - (0.1 + 0.55 * m)
+        let groove = 1 - 0.05 * exp(-pow(fissure / 0.07, 2))
+        let y = uy < -0.5 ? -0.5 + (uy + 0.5) * 0.35 : uy       // a flatter base, on the diaphragm
+        return SIMD3(s * lobeCentreX - s * inward * groove * lobeHalfWidth,
+                     lobeCentreY + y * lobeHalfHeight,
+                     uz * (0.65 + 0.35 * width) * groove * lobeHalfDepth)
+    }
+
+    private static func vertexNormals(_ positions: [SIMD3<Float>], _ indices: [UInt16]) -> [SIMD3<Float>] {
+        var sums = [SIMD3<Float>](repeating: .zero, count: positions.count)
+        for i in stride(from: 0, to: indices.count - 2, by: 3) {
+            let a = Int(indices[i]), b = Int(indices[i + 1]), c = Int(indices[i + 2])
+            let n = simd_cross(positions[b] - positions[a], positions[c] - positions[a])
+            sums[a] += n; sums[b] += n; sums[c] += n
+        }
+        return sums.map { simd_length($0) > 0 ? simd_normalize($0) : SIMD3<Float>(0, 1, 0) }
+    }
+
+    /// The main bronchus from the carina to the lung's root, then three lobar branches that split in two.
+    static func airwaySegments(_ side: Side) -> [Segment] {
+        let s = side.sign
+        let hilum  = SIMD3<Float>(0.27 * s, 0.16, 0)
+        let centre = SIMD3<Float>(s * lobeCentreX, lobeCentreY, 0)
+        var segments = [Segment(start: carina, end: hilum, radius: 0.055)]
+        let lobar: [SIMD3<Float>] = [SIMD3(0.06 * s, 0.55, 0.02), SIMD3(0.14 * s, 0.05, 0.06), SIMD3(0.04 * s, -0.30, -0.04)]
+        for (n, offset) in lobar.enumerated() {
+            let end = centre + offset
+            segments.append(Segment(start: hilum, end: end, radius: 0.034))
+            for turn: Float in [-1, 1] {
+                let lean = SIMD3<Float>(0, 0, 0.05 * turn * (n % 2 == 0 ? 1 : -1))
+                segments.append(Segment(start: end, end: end + turned((end - hilum) * 0.3, degrees: 32 * turn) + lean,
+                                        radius: 0.02))
+            }
+        }
+        return segments
+    }
+
+    /// Turns a vector about the depth axis.
+    private static func turned(_ v: SIMD3<Float>, degrees: Float) -> SIMD3<Float> {
+        let r = degrees * .pi / 180
+        return SIMD3(v.x * cos(r) - v.y * sin(r), v.x * sin(r) + v.y * cos(r), v.z)
     }
 }
 
-/// The breathing visual (round 4, item 9): softly shaded lungs with a natural trachea, all in code.
-/// No text is drawn on it (item 4). The lungs widen with `scale`, which comes from the breath detector.
+/// The SceneKit scene for `Lungs3D`: lit, softly translucent lobes with the airway tree inside, a ringed
+/// trachea, and a gentle idle turn. It keeps the nodes the breath moves.
+final class Lungs3DScene {
+    let scene = SCNScene()
+    let camera = SCNNode()
+    private let turntable = SCNNode()
+    private let lungs = SCNNode()            // both lobes and the bronchi; they grow from the carina
+    private let lobeMaterial = SCNMaterial()
+    private let airwayMaterial = SCNMaterial()
+    private let tracheaMaterial = SCNMaterial()
+    private let ringMaterial = SCNMaterial()
+    private var lastScale: SIMD3<Float>?
+    private static let swayKey = "sway"
+
+    init() {
+        camera.camera = SCNCamera()
+        camera.camera?.fieldOfView = 30
+        camera.camera?.zNear = 0.1
+        // Far enough that the view shows `viewHalfExtent` above and below the centre.
+        camera.simdPosition = SIMD3(0, 0, Lungs3D.viewHalfExtent / Float(tan(15 * Double.pi / 180)))
+        scene.rootNode.addChildNode(camera)
+
+        addLight(.ambient, intensity: 380, angles: SCNVector3Zero)
+        addLight(.directional, intensity: 900, angles: SCNVector3(-0.45, -0.55, 0))   // key, upper left front
+        addLight(.directional, intensity: 450, angles: SCNVector3(0.2, 2.5, 0))       // rim, from behind
+
+        let tilt = SCNNode()
+        tilt.eulerAngles.x = 0.12                                    // seen a little from above
+        scene.rootNode.addChildNode(tilt)
+        tilt.addChildNode(turntable)
+
+        lungs.simdPosition = Lungs3D.carina
+        lungs.simdPivot = simd_float4x4(translation: Lungs3D.carina)
+        turntable.addChildNode(lungs)
+
+        for material in [lobeMaterial, airwayMaterial, tracheaMaterial, ringMaterial] {
+            material.lightingModel = .blinn
+            material.specular.contents = UIColor(white: 1, alpha: 0.55)
+            material.shininess = 0.35
+        }
+        lobeMaterial.transparency = 0.84
+        lobeMaterial.transparencyMode = .dualLayer
+
+        for side in Lungs3D.Side.allCases {
+            for segment in Lungs3D.airwaySegments(side) { lungs.addChildNode(tube(segment, airwayMaterial)) }
+            let lobe = SCNNode(geometry: Self.geometry(Lungs3D.lobeMesh(side), lobeMaterial))
+            lobe.renderingOrder = 1                                  // drawn after the airway inside it
+            lungs.addChildNode(lobe)
+        }
+
+        let trachea = tube(Lungs3D.Segment(start: Lungs3D.carina, end: SIMD3(0, Lungs3D.tracheaTop, 0),
+                                           radius: Lungs3D.tracheaRadius), tracheaMaterial)
+        turntable.addChildNode(trachea)
+        for y in stride(from: Lungs3D.carina.y + 0.06, through: Lungs3D.tracheaTop - 0.04, by: 0.06) {
+            let ring = SCNNode(geometry: SCNTorus(ringRadius: CGFloat(Lungs3D.tracheaRadius) + 0.004, pipeRadius: 0.012))
+            ring.geometry?.firstMaterial = ringMaterial
+            ring.simdPosition = SIMD3(0, y, 0)
+            turntable.addChildNode(ring)
+        }
+    }
+
+    /// Called on every SwiftUI update: the breath scale (eased over 0.12 s, as the 2D lungs were), the
+    /// colours (the 30-day reward theme), and whether the idle turn runs.
+    func update(scale: CGFloat, light: UIColor, deep: UIColor, ring: UIColor, sways: Bool) {
+        let target = Lungs3D.lobeScale(for: scale)
+        if target != lastScale {
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = lastScale == nil ? 0 : 0.12
+            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .linear)
+            lungs.simdScale = target
+            SCNTransaction.commit()
+            lastScale = target
+        }
+        lobeMaterial.diffuse.contents    = Self.mix(light, deep, 0.2)
+        lobeMaterial.emission.contents   = Self.mix(deep, .black, 0.85)
+        airwayMaterial.diffuse.contents  = Self.mix(Self.mix(deep, light, 0.45), .white, 0.15)
+        tracheaMaterial.diffuse.contents = Self.mix(light, .white, 0.35)
+        ringMaterial.diffuse.contents    = Self.mix(ring, .white, 0.55)
+        setSway(sways)
+    }
+
+    /// Paused or Reduce Motion: the turn stops where it is (nothing snaps). Resumed: it carries on.
+    private func setSway(_ on: Bool) {
+        let running = turntable.action(forKey: Self.swayKey) != nil
+        if on && !running {
+            let angle = CGFloat(Lungs3D.swayDegrees * Double.pi / 180)
+            let right = SCNAction.rotateTo(x: 0, y: angle, z: 0, duration: Lungs3D.swaySeconds, usesShortestUnitArc: true)
+            let left  = SCNAction.rotateTo(x: 0, y: -angle, z: 0, duration: Lungs3D.swaySeconds, usesShortestUnitArc: true)
+            right.timingMode = .easeInEaseOut
+            left.timingMode  = .easeInEaseOut
+            turntable.runAction(.repeatForever(.sequence([right, left])), forKey: Self.swayKey)
+        } else if !on && running {
+            turntable.removeAction(forKey: Self.swayKey)
+        }
+    }
+
+    private func addLight(_ type: SCNLight.LightType, intensity: CGFloat, angles: SCNVector3) {
+        let light = SCNLight()
+        light.type = type
+        light.intensity = intensity
+        let node = SCNNode()
+        node.light = light
+        node.eulerAngles = angles
+        scene.rootNode.addChildNode(node)
+    }
+
+    /// A rounded tube along a segment (a cylinder with a ball at the far end, so joints look smooth).
+    private func tube(_ segment: Lungs3D.Segment, _ material: SCNMaterial) -> SCNNode {
+        let length = simd_length(segment.end - segment.start)
+        let cylinder = SCNCylinder(radius: CGFloat(segment.radius), height: CGFloat(length))
+        cylinder.radialSegmentCount = 24
+        cylinder.firstMaterial = material
+        let node = SCNNode(geometry: cylinder)
+        node.simdPosition = (segment.start + segment.end) / 2
+        if length > 0 {
+            node.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(segment.end - segment.start))
+        }
+        let joint = SCNNode(geometry: SCNSphere(radius: CGFloat(segment.radius)))
+        joint.geometry?.firstMaterial = material
+        joint.simdPosition = SIMD3(0, length / 2, 0)
+        node.addChildNode(joint)
+        return node
+    }
+
+    private static func geometry(_ mesh: Lungs3D.Mesh, _ material: SCNMaterial) -> SCNGeometry {
+        let vertices = SCNGeometrySource(vertices: mesh.positions.map { SCNVector3($0.x, $0.y, $0.z) })
+        let normals  = SCNGeometrySource(normals: mesh.normals.map { SCNVector3($0.x, $0.y, $0.z) })
+        let element  = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
+        let geometry = SCNGeometry(sources: [vertices, normals], elements: [element])
+        geometry.firstMaterial = material
+        return geometry
+    }
+
+    private static func mix(_ a: UIColor, _ b: UIColor, _ t: CGFloat) -> UIColor {
+        var (r1, g1, b1, a1): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        var (r2, g2, b2, a2): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        guard a.getRed(&r1, green: &g1, blue: &b1, alpha: &a1), b.getRed(&r2, green: &g2, blue: &b2, alpha: &a2) else { return a }
+        return UIColor(red: r1 + (r2 - r1) * t, green: g1 + (g2 - g1) * t, blue: b1 + (b2 - b1) * t, alpha: a1 + (a2 - a1) * t)
+    }
+}
+
+private extension simd_float4x4 {
+    init(translation t: SIMD3<Float>) {
+        self = matrix_identity_float4x4
+        columns.3 = SIMD4(t.x, t.y, t.z, 1)
+    }
+}
+
+/// Hosts the SceneKit view. It never takes touches, so the screen's gestures and VoiceOver are unchanged.
+struct Lungs3DView: UIViewRepresentable {
+    let scale: CGFloat
+    let light: Color
+    let deep: Color
+    let ring: Color
+    let sways: Bool
+
+    func makeCoordinator() -> Lungs3DScene { Lungs3DScene() }
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView(frame: .zero)
+        view.scene = context.coordinator.scene
+        view.pointOfView = context.coordinator.camera
+        view.backgroundColor = .clear
+        view.antialiasingMode = .multisampling4X
+        view.preferredFramesPerSecond = 30
+        view.isUserInteractionEnabled = false
+        update(context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) { update(context.coordinator) }
+
+    private func update(_ scene: Lungs3DScene) {
+        scene.update(scale: scale, light: UIColor(light), deep: UIColor(deep), ring: UIColor(ring), sways: sways)
+    }
+}
+
+/// The breathing visual: 3D lungs (round 6; they replace the round 4 2D drawing). No text is drawn on
+/// it. The lobes widen with `scale`, which comes only from the breath detector, and the idle turn holds
+/// still while the exercise is paused. It is drawn at the full-size frame (BreathingLayout.visualFrame).
 struct LungsView: View {
     let size: CGFloat
     let scale: CGFloat
     let colors: [Color]
     let ring: Color
+    var paused = false
 
-    private var light: Color { colors.first ?? .teal }
-    private var deep: Color  { colors.last ?? .blue }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            // The airway sits behind the lungs, so the bronchi disappear into them as in a real chest.
-            ZStack {
-                TracheaShape()
-                    .stroke(deep.opacity(0.32), style: StrokeStyle(lineWidth: size * 0.065, lineCap: .round, lineJoin: .round))
-                TracheaShape()
-                    .stroke(light.opacity(0.30), style: StrokeStyle(lineWidth: size * 0.03, lineCap: .round, lineJoin: .round))
-                TracheaRingsShape()
-                    .stroke(Color.white.opacity(0.35), style: StrokeStyle(lineWidth: 1, lineCap: .round))
-            }
-
-            ZStack {
-                lobe(mirrored: false, highlight: UnitPoint(x: 0.27, y: 0.40))
-                lobe(mirrored: true,  highlight: UnitPoint(x: 0.73, y: 0.40))
-                LungFissuresShape()
-                    .stroke(deep.opacity(0.25), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
-                BronchialTreeShape()
-                    .stroke(deep.opacity(0.22), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-            }
-            .scaleEffect(x: scale, y: 1 + (scale - 1) * 0.5, anchor: UnitPoint(x: 0.5, y: 0.2))
-        }
-        .frame(width: size, height: size)
-        .shadow(color: deep.opacity(0.18), radius: 10, y: 6)
-        .animation(.linear(duration: 0.12), value: scale)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Lungs")
-        .accessibilityValue(scale > LungsMotion.restScale + 0.05 ? "breathing in" : "at rest")
-        .accessibilityIdentifier("breathingLungs")
-    }
-
-    private func lobe(mirrored: Bool, highlight: UnitPoint) -> some View {
-        let shape = LungLobeShape(mirrored: mirrored)
-        return ZStack {
-            shape.fill(RadialGradient(colors: [light.opacity(0.55), deep.opacity(0.38), deep.opacity(0.22)],
-                                      center: highlight, startRadius: 0, endRadius: size * 0.42))
-            shape.stroke(deep.opacity(0.35), lineWidth: size * 0.05)          // soft shade along the edges
-                .blur(radius: size * 0.02)
-                .clipShape(shape)
-            Ellipse()
-                .fill(Color.white.opacity(0.28))
-                .frame(width: size * 0.10, height: size * 0.22)
-                .position(x: size * highlight.x, y: size * highlight.y)
-                .blur(radius: size * 0.03)
-                .clipShape(shape)
-            shape.stroke(ring.opacity(0.45), lineWidth: 1.2)
-        }
+        let frame = BreathingLayout.visualFrame(for: size)
+        Lungs3DView(scale: scale, light: colors.first ?? .teal, deep: colors.last ?? .blue, ring: ring,
+                    sways: Lungs3D.sways(reduceMotion: reduceMotion, paused: paused))
+            .frame(width: frame, height: frame)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Lungs")
+            .accessibilityValue(scale > LungsMotion.restScale + 0.05 ? "breathing in" : "at rest")
+            .accessibilityIdentifier("breathingLungs")
     }
 }
 
@@ -3877,22 +4089,25 @@ struct BreathingExerciseView: View {
         .accessibilityIdentifier("breathingRewardCard")
     }
 
-    /// Alex's intro face: a placeholder portrait (a circle with "A") until Joel picks one.
+    /// Alex's picture in a circle (round 6: the AlexPortrait asset, a generated image, not a real person).
+    private func alexPortrait(size: CGFloat) -> some View {
+        Image(BreathingCueScript.portraitImageName)
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(Color.teal.opacity(0.45), lineWidth: max(1, size / 70)))
+    }
+
+    /// Alex's intro face: her portrait, name and words.
     private var introFace: some View {
         VStack(spacing: 18) {
             Spacer()
-            ZStack {
-                Circle()
-                    .fill(LinearGradient(colors: [Color.teal, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing))
-                Text(BreathingCueScript.portraitInitial)
-                    .font(.system(size: 64, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white)
-            }
-            .frame(width: 140, height: 140)
-            .shadow(color: Color.blue.opacity(0.25), radius: 12, y: 6)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Alex, your breathing coach")
-            .accessibilityIdentifier("breathingAlexPortrait")
+            alexPortrait(size: 140)
+                .shadow(color: Color.blue.opacity(0.25), radius: 12, y: 6)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Alex, your breathing coach")
+                .accessibilityIdentifier("breathingAlexPortrait")
             VStack(spacing: 4) {
                 Text(BreathingCueScript.coachName).font(.title2).fontWeight(.semibold)
                 Text("Your breathing coach").font(.subheadline).foregroundColor(.secondary)
@@ -3914,12 +4129,13 @@ struct BreathingExerciseView: View {
             }
             if sessionDone && rewardUnlocked && stage != .running {
                 // Same height as the full-size visual, so nothing below moves.
-                rewardCard(height: size * BreathingLayout.maxScale)
+                rewardCard(height: BreathingLayout.visualFrame(for: size))
             } else {
+                // Drawn at the full-size frame, which is the room the layout reserves for the full-size lungs.
                 LungsView(size: size, scale: motion.lungScale,
                           colors: rewardUnlocked ? BreathingReward.circleColors : [Color.teal, Color.blue],
-                          ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal)
-                    .padding(.vertical, BreathingLayout.overflow(for: size))   // room for the full-size lungs
+                          ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal,
+                          paused: stage == .paused)
             }
             VStack(spacing: 8) {
                 Text("Box Breathing").font(.headline)
@@ -3951,19 +4167,25 @@ struct BreathingExerciseView: View {
     }
 
     /// Alex's words in a small bubble. On the lungs face they show only between breaths (questions,
-    /// pauses, endings) or with the voice off; while she counts, she is only heard.
+    /// pauses, endings) or with the voice off; while she counts, she is only heard. There, a small
+    /// portrait beside the bubble shows the words are hers (the intro face already shows her large).
     @ViewBuilder private func coachBubble(_ text: String, always: Bool) -> some View {
         let quiet = !always && voiceEnabled && (stage == .running || stage == .settling)
         let lines = (quiet || text.isEmpty ? [] : [text])
             + (stage == .paused ? [BreathingCueScript.pauseTip] : [])
             + (listeningNote.isEmpty ? [] : [listeningNote])
         if !lines.isEmpty {
-            Text(lines.joined(separator: "\n"))
-                .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.1)))
-                .accessibilityIdentifier("breathingCaption")
+            HStack(alignment: .center, spacing: 8) {
+                if !always {
+                    alexPortrait(size: 30).accessibilityHidden(true)
+                }
+                Text(lines.joined(separator: "\n"))
+                    .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.1)))
+                    .accessibilityIdentifier("breathingCaption")
+            }
         }
     }
 
