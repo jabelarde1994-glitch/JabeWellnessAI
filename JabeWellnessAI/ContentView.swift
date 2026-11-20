@@ -3856,8 +3856,13 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     private var voice = AVSpeechSynthesisVoice(language: BreathingCueScript.voiceLanguage)
     private var ownsAudioSession = false
     private var releaseWhenIdle  = false
-    private var pending          = 0
+    private var pending          = 0 {
+        didSet { isSpeaking = pending > 0 }
+    }
     private var completions: [ObjectIdentifier: () -> Void] = [:]
+
+    /// True while one of Alex's lines is playing. Drives the portrait glow.
+    @Published private(set) var isSpeaking = false
 
     /// The voice actually in use, for the task log and the simulator check.
     var voiceIdentifier: String { voice?.identifier ?? "system default" }
@@ -3958,6 +3963,66 @@ final class BreathingVoiceGuide: NSObject, ObservableObject, AVSpeechSynthesizer
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in self?.utteranceEnded(id) }
+    }
+}
+
+/// Alex's portrait glow while she speaks. `level` runs from 0 (settled) to 1 (fullest swell); the portrait
+/// reads it for its ring and halo. Pure, so it can be tested.
+nonisolated enum AlexPortraitGlow {
+    /// One full swell and settle, in seconds.
+    static let period: Double = 1.6
+    /// Reduce Motion gets this steady glow while she speaks: lit, but no pulse.
+    static let staticSpeakingLevel: Double = 0.6
+    /// The pulse never dips below this while she speaks, so the glow does not vanish mid-line.
+    static let floorLevel: Double = 0.3
+
+    static func level(speaking: Bool, reduceMotion: Bool, time: Double) -> Double {
+        guard speaking else { return 0 }
+        guard !reduceMotion, time.isFinite else { return staticSpeakingLevel }
+        let wave = (1 - cos(2 * Double.pi * time / period)) / 2   // 0 at the start of a period, 1 at its middle
+        return floorLevel + (1 - floorLevel) * wave
+    }
+}
+
+/// Alex's portrait with a cyan ring and a soft blue halo. While she speaks, the ring and halo swell and
+/// settle back. Both are drawn over or behind the picture and scale in place, so nothing around them moves.
+private struct AlexPortraitView: View {
+    let size: CGFloat
+    let speaking: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(BreathingCueScript.portraitImageName)
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay {
+                glowTimeline { level in
+                    Circle()
+                        .stroke(Color.teal.opacity(0.45 + 0.4 * level), lineWidth: max(1, size / 70))
+                        .scaleEffect(1 + 0.03 * level)
+                }
+            }
+            .background {
+                glowTimeline { level in
+                    Circle()
+                        .fill(Color.blue)
+                        .scaleEffect(1 + 0.12 * level)
+                        .blur(radius: size / 12)
+                        .opacity(0.55 * level)
+                }
+            }
+            .animation(.easeOut(duration: 0.6), value: speaking)
+    }
+
+    /// Redraws about 30 times a second only while she speaks and Reduce Motion is off.
+    private func glowTimeline<Content: View>(@ViewBuilder _ content: @escaping (Double) -> Content) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !speaking || reduceMotion)) { context in
+            content(AlexPortraitGlow.level(speaking: speaking,
+                                           reduceMotion: reduceMotion,
+                                           time: context.date.timeIntervalSinceReferenceDate))
+        }
     }
 }
 
@@ -4090,20 +4155,15 @@ struct BreathingExerciseView: View {
     }
 
     /// Alex's picture in a circle (round 6: the AlexPortrait asset, a generated image, not a real person).
-    private func alexPortrait(size: CGFloat) -> some View {
-        Image(BreathingCueScript.portraitImageName)
-            .resizable()
-            .scaledToFill()
-            .frame(width: size, height: size)
-            .clipShape(Circle())
-            .overlay(Circle().stroke(Color.teal.opacity(0.45), lineWidth: max(1, size / 70)))
+    private func alexPortrait(size: CGFloat, speaking: Bool = false) -> some View {
+        AlexPortraitView(size: size, speaking: speaking)
     }
 
     /// Alex's intro face: her portrait, name and words.
     private var introFace: some View {
         VStack(spacing: 18) {
             Spacer()
-            alexPortrait(size: 140)
+            alexPortrait(size: 140, speaking: guide.isSpeaking)
                 .shadow(color: Color.blue.opacity(0.25), radius: 12, y: 6)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Alex, your breathing coach")

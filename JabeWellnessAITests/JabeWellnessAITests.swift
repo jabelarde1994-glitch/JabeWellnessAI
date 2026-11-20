@@ -2089,3 +2089,53 @@ struct Lungs3DTests {
         #expect(BreathingLayout.visualFrame(for: 120) == 180)
     }
 }
+
+// Alex's portrait glows while she speaks. The glow follows the speaking state the voice guide publishes.
+@MainActor
+struct AlexPortraitGlowTests {
+
+    // Settled when Alex is silent, whatever the time or Reduce Motion.
+    @Test func glowIsSettledWhenAlexIsNotSpeaking() {
+        for time in [0.0, 0.4, 1.3, 97.2] {
+            #expect(AlexPortraitGlow.level(speaking: false, reduceMotion: false, time: time) == 0)
+            #expect(AlexPortraitGlow.level(speaking: false, reduceMotion: true, time: time) == 0)
+        }
+    }
+
+    // Reduce Motion: a steady glow while she speaks, never a pulse.
+    @Test func reduceMotionGivesAStaticGlowWhileSpeaking() {
+        let levels = [0.0, 0.5, 1.7, 42.0].map {
+            AlexPortraitGlow.level(speaking: true, reduceMotion: true, time: $0)
+        }
+        #expect(Set(levels).count == 1)
+        #expect(levels[0] == AlexPortraitGlow.staticSpeakingLevel)
+        #expect(AlexPortraitGlow.staticSpeakingLevel > 0 && AlexPortraitGlow.staticSpeakingLevel <= 1)
+    }
+
+    // Motion on: the glow swells and settles while she speaks, stays visible, and repeats each period.
+    @Test func glowSwellsAndPulsesWhileSpeaking() {
+        let samples = stride(from: 0.0, to: AlexPortraitGlow.period, by: 0.1).map {
+            AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: $0)
+        }
+        #expect(samples.allSatisfy { $0 >= 0.3 && $0 <= 1 })
+        #expect((samples.max() ?? 0) - (samples.min() ?? 0) > 0.5)
+        let again = AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: AlexPortraitGlow.period * 3 + 0.4)
+        #expect(abs(again - AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: 0.4)) < 1e-9)
+    }
+
+    // A broken clock value falls back to the steady glow rather than a bad frame.
+    @Test func brokenTimeFallsBackToTheStaticGlow() {
+        #expect(AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: .nan) == AlexPortraitGlow.staticSpeakingLevel)
+        #expect(AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: .infinity) == AlexPortraitGlow.staticSpeakingLevel)
+    }
+
+    // The voice guide publishes whether a line is playing, and clears it on silence.
+    @Test func voiceGuideReportsSpeakingAndClearsItOnSilence() {
+        let guide = BreathingVoiceGuide()
+        #expect(!guide.isSpeaking)
+        guide.speak("Breathe in with me.")
+        #expect(guide.isSpeaking)
+        guide.silence()
+        #expect(!guide.isSpeaking)
+    }
+}
