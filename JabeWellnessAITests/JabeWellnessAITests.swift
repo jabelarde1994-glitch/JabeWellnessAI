@@ -2138,6 +2138,54 @@ struct Lungs3DTests {
     }
 }
 
+// Item 3: the lungs are red, and air fills each lobe from the bottom up as the breath deepens. Reduce Motion
+// gets a steady look with no animated fill.
+@MainActor
+struct LungsAirFillTests {
+
+    @Test func airLevelFollowsTheBreathFromEmptyToFull() {
+        #expect(Lungs3D.airLevel(for: LungsMotion.restScale, reduceMotion: false) == 0)
+        #expect(Lungs3D.airLevel(for: LungsMotion.fullScale, reduceMotion: false) == 1)
+        #expect(abs(Lungs3D.airLevel(for: (LungsMotion.restScale + LungsMotion.fullScale) / 2, reduceMotion: false) - 0.5) < 1e-9)
+        #expect(Lungs3D.airLevel(for: 9, reduceMotion: false) == 1)
+        #expect(Lungs3D.airLevel(for: .nan, reduceMotion: false) == 0)
+    }
+
+    @Test func reduceMotionKeepsAHalfFullSteadyLook() {
+        for scale in [LungsMotion.restScale, 1.2, LungsMotion.fullScale] {
+            #expect(Lungs3D.airLevel(for: scale, reduceMotion: true) == 0.5)
+        }
+    }
+
+    // The air rises from the bottom of each lobe: at any level, every triangle kept lies below the fill line,
+    // none is missed below it, and more air keeps more triangles.
+    @Test func aLobeFillsFromTheBottomUp() {
+        for side in Lungs3D.Side.allCases {
+            let mesh = Lungs3D.lobeMesh(side)
+            let fill = LobeFill(mesh: mesh)
+            #expect(fill.indices(level: 0).isEmpty)
+            #expect(fill.indices(level: 1).count == mesh.indices.count)
+            let ys = mesh.positions.map { $0.y }
+            let bottom = ys.min() ?? 0, top = ys.max() ?? 0
+            let line = bottom + 0.5 * (top - bottom)
+            let half = fill.indices(level: 0.5)
+            #expect(half.count % 3 == 0)
+            for t in stride(from: 0, to: half.count, by: 3) {
+                let triangleTop = (0..<3).map { mesh.positions[Int(half[t + $0])].y }.max() ?? 0
+                #expect(triangleTop <= line + 1e-5)
+            }
+            #expect(fill.indices(level: 0.3).count <= half.count)
+            #expect(half.count <= fill.indices(level: 0.6).count)
+        }
+    }
+
+    @Test func lungsAreRed() {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        Lungs3D.lobeRed.getRed(&r, green: &g, blue: &b, alpha: &a)
+        #expect(r > 0.5 && g < 0.3 && b < 0.3)
+    }
+}
+
 // Alex's portrait glows while she speaks. The glow follows the speaking state the voice guide publishes.
 @MainActor
 struct AlexPortraitGlowTests {

@@ -3485,6 +3485,17 @@ nonisolated enum Lungs3D {
 
     /// The breath detector's scale (rest 1.0 to full 1.5) as the lobes' 3D scale: the full amount in
     /// width, half as much in height (as the 2D lungs did), a little in depth. A bad value counts as rest.
+    /// The air in the lobes: 0 when breathed out, 1 when full. Reduce Motion gets a steady half-full look.
+    static func airLevel(for scale: CGFloat, reduceMotion: Bool) -> Double {
+        if reduceMotion { return 0.5 }
+        guard !scale.isNaN else { return 0 }
+        let rest = LungsMotion.restScale, full = LungsMotion.fullScale
+        return Double(min(full, max(rest, scale)) - rest) / Double(full - rest)
+    }
+
+    /// The lobes are red, as a real lung is.
+    static let lobeRed = UIColor(red: 0.74, green: 0.18, blue: 0.20, alpha: 1)
+
     static func lobeScale(for scale: CGFloat) -> SIMD3<Float> {
         let rest = LungsMotion.restScale, full = LungsMotion.fullScale
         let clamped = scale.isNaN ? rest : min(full, max(rest, scale))
@@ -3580,6 +3591,48 @@ nonisolated enum Lungs3D {
     }
 }
 
+/// The air in one lobe. Its triangles are sorted from the bottom up, so a fill level keeps the lower part of
+/// the lobe: at level 0 none, at level 1 all, and more air keeps more triangles.
+nonisolated struct LobeFill {
+    private let order: [UInt16]          // three indices per triangle, lowest triangles first
+    private let tops: [Float]            // each triangle's highest point, in the same order
+    private let bottom: Float
+    private let top: Float
+
+    init(mesh: Lungs3D.Mesh) {
+        let triangles: [(UInt16, UInt16, UInt16, Float)] = stride(from: 0, to: mesh.indices.count - 2, by: 3).map { i in
+            let a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2]
+            let highest = [a, b, c].map { mesh.positions[Int($0)].y }.max() ?? 0
+            return (a, b, c, highest)
+        }.sorted { $0.3 < $1.3 }
+        order = triangles.flatMap { [$0.0, $0.1, $0.2] }
+        tops = triangles.map { $0.3 }
+        let ys = mesh.positions.map { $0.y }
+        bottom = ys.min() ?? 0
+        top = ys.max() ?? 0
+    }
+
+    /// How many triangles lie below the fill line for `level`.
+    func triangleCount(level: Double) -> Int {
+        guard level.isFinite, level > 0 else { return 0 }
+        let line = bottom + Float(min(1, level)) * (top - bottom)
+        return tops.firstIndex { $0 > line + 1e-6 } ?? tops.count
+    }
+
+    /// The indices of the triangles below the fill line for `level`.
+    func indices(level: Double) -> [UInt16] {
+        Array(order[0..<(triangleCount(level: level) * 3)])
+    }
+}
+
+/// One lobe's air: the lobe's own triangles, drawn as a pale layer over it, rising from the bottom.
+private struct AirLayer {
+    let node: SCNNode
+    let sources: [SCNGeometrySource]
+    let fill: LobeFill
+    var count = -1
+}
+
 /// The SceneKit scene for `Lungs3D`: lit, softly translucent lobes with the airway tree inside, a ringed
 /// trachea, and a gentle idle turn. It keeps the nodes the breath moves.
 final class Lungs3DScene {
@@ -3591,6 +3644,8 @@ final class Lungs3DScene {
     private let airwayMaterial = SCNMaterial()
     private let tracheaMaterial = SCNMaterial()
     private let ringMaterial = SCNMaterial()
+    private let airMaterial = SCNMaterial()
+    private var airLayers: [AirLayer] = []
     private var lastScale: SIMD3<Float>?
     private static let swayKey = "sway"
 
@@ -3615,19 +3670,35 @@ final class Lungs3DScene {
         lungs.simdPivot = simd_float4x4(translation: Lungs3D.carina)
         turntable.addChildNode(lungs)
 
-        for material in [lobeMaterial, airwayMaterial, tracheaMaterial, ringMaterial] {
+        for material in [lobeMaterial, airwayMaterial, tracheaMaterial, ringMaterial, airMaterial] {
             material.lightingModel = .blinn
             material.specular.contents = UIColor(white: 1, alpha: 0.55)
             material.shininess = 0.35
         }
-        lobeMaterial.transparency = 0.84
+        lobeMaterial.diffuse.contents    = Lungs3D.lobeRed
+        lobeMaterial.emission.contents   = UIColor(red: 0.16, green: 0.02, blue: 0.03, alpha: 1)
+        lobeMaterial.transparency = 0.9
         lobeMaterial.transparencyMode = .dualLayer
+        airwayMaterial.diffuse.contents  = UIColor(red: 0.86, green: 0.56, blue: 0.58, alpha: 1)
+        tracheaMaterial.diffuse.contents = UIColor(red: 0.93, green: 0.80, blue: 0.80, alpha: 1)
+        airMaterial.diffuse.contents     = UIColor(red: 1.00, green: 0.92, blue: 0.93, alpha: 1)
+        airMaterial.emission.contents    = UIColor(red: 0.30, green: 0.22, blue: 0.23, alpha: 1)
+        airMaterial.transparency = 0.4
+        airMaterial.transparencyMode = .dualLayer
 
         for side in Lungs3D.Side.allCases {
             for segment in Lungs3D.airwaySegments(side) { lungs.addChildNode(tube(segment, airwayMaterial)) }
-            let lobe = SCNNode(geometry: Self.geometry(Lungs3D.lobeMesh(side), lobeMaterial))
+            let mesh = Lungs3D.lobeMesh(side)
+            let lobe = SCNNode(geometry: Self.geometry(mesh, lobeMaterial))
             lobe.renderingOrder = 1                                  // drawn after the airway inside it
             lungs.addChildNode(lobe)
+            // The air sits just outside the lobe and starts hidden (no air at rest).
+            let air = SCNNode()
+            air.simdScale = SIMD3(repeating: 1.012)
+            air.renderingOrder = 2
+            air.isHidden = true
+            lungs.addChildNode(air)
+            airLayers.append(AirLayer(node: air, sources: Self.sources(mesh), fill: LobeFill(mesh: mesh)))
         }
 
         let trachea = tube(Lungs3D.Segment(start: Lungs3D.carina, end: SIMD3(0, Lungs3D.tracheaTop, 0),
@@ -3643,7 +3714,7 @@ final class Lungs3DScene {
 
     /// Called on every SwiftUI update: the breath scale (eased over 0.12 s, as the 2D lungs were), the
     /// colours (the 30-day reward theme), and whether the idle turn runs.
-    func update(scale: CGFloat, light: UIColor, deep: UIColor, ring: UIColor, sways: Bool) {
+    func update(scale: CGFloat, air: Double, ring: UIColor, sways: Bool) {
         let target = Lungs3D.lobeScale(for: scale)
         if target != lastScale {
             SCNTransaction.begin()
@@ -3653,11 +3724,18 @@ final class Lungs3DScene {
             SCNTransaction.commit()
             lastScale = target
         }
-        lobeMaterial.diffuse.contents    = Self.mix(light, deep, 0.2)
-        lobeMaterial.emission.contents   = Self.mix(deep, .black, 0.85)
-        airwayMaterial.diffuse.contents  = Self.mix(Self.mix(deep, light, 0.45), .white, 0.15)
-        tracheaMaterial.diffuse.contents = Self.mix(light, .white, 0.35)
         ringMaterial.diffuse.contents    = Self.mix(ring, .white, 0.55)
+        for i in airLayers.indices {
+            let count = airLayers[i].fill.triangleCount(level: air)
+            guard count != airLayers[i].count else { continue }
+            airLayers[i].count = count
+            airLayers[i].node.isHidden = count == 0
+            guard count > 0 else { continue }
+            let element = SCNGeometryElement(indices: airLayers[i].fill.indices(level: air), primitiveType: .triangles)
+            let geometry = SCNGeometry(sources: airLayers[i].sources, elements: [element])
+            geometry.firstMaterial = airMaterial
+            airLayers[i].node.geometry = geometry
+        }
         setSway(sways)
     }
 
@@ -3704,11 +3782,14 @@ final class Lungs3DScene {
         return node
     }
 
+    private static func sources(_ mesh: Lungs3D.Mesh) -> [SCNGeometrySource] {
+        [SCNGeometrySource(vertices: mesh.positions.map { SCNVector3($0.x, $0.y, $0.z) }),
+         SCNGeometrySource(normals: mesh.normals.map { SCNVector3($0.x, $0.y, $0.z) })]
+    }
+
     private static func geometry(_ mesh: Lungs3D.Mesh, _ material: SCNMaterial) -> SCNGeometry {
-        let vertices = SCNGeometrySource(vertices: mesh.positions.map { SCNVector3($0.x, $0.y, $0.z) })
-        let normals  = SCNGeometrySource(normals: mesh.normals.map { SCNVector3($0.x, $0.y, $0.z) })
         let element  = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
-        let geometry = SCNGeometry(sources: [vertices, normals], elements: [element])
+        let geometry = SCNGeometry(sources: sources(mesh), elements: [element])
         geometry.firstMaterial = material
         return geometry
     }
@@ -3731,8 +3812,7 @@ private extension simd_float4x4 {
 /// Hosts the SceneKit view. It never takes touches, so the screen's gestures and VoiceOver are unchanged.
 struct Lungs3DView: UIViewRepresentable {
     let scale: CGFloat
-    let light: Color
-    let deep: Color
+    let air: Double
     let ring: Color
     let sways: Bool
 
@@ -3753,7 +3833,7 @@ struct Lungs3DView: UIViewRepresentable {
     func updateUIView(_ view: SCNView, context: Context) { update(context.coordinator) }
 
     private func update(_ scene: Lungs3DScene) {
-        scene.update(scale: scale, light: UIColor(light), deep: UIColor(deep), ring: UIColor(ring), sways: sways)
+        scene.update(scale: scale, air: air, ring: UIColor(ring), sways: sways)
     }
 }
 
@@ -3763,7 +3843,6 @@ struct Lungs3DView: UIViewRepresentable {
 struct LungsView: View {
     let size: CGFloat
     let scale: CGFloat
-    let colors: [Color]
     let ring: Color
     var paused = false
 
@@ -3771,7 +3850,7 @@ struct LungsView: View {
 
     var body: some View {
         let frame = BreathingLayout.visualFrame(for: size)
-        Lungs3DView(scale: scale, light: colors.first ?? .teal, deep: colors.last ?? .blue, ring: ring,
+        Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion), ring: ring,
                     sways: Lungs3D.sways(reduceMotion: reduceMotion, paused: paused))
             .frame(width: frame, height: frame)
             .accessibilityElement(children: .ignore)
@@ -4253,7 +4332,6 @@ struct BreathingExerciseView: View {
             } else {
                 // Drawn at the full-size frame, which is the room the layout reserves for the full-size lungs.
                 LungsView(size: size, scale: motion.lungScale,
-                          colors: rewardUnlocked ? BreathingReward.circleColors : [Color.teal, Color.blue],
                           ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal,
                           paused: stage == .paused)
             }
