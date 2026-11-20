@@ -2686,7 +2686,7 @@ nonisolated enum BreathingCueScript {
     static let calibrate         = "Now breathe in and out naturally, and I'll follow along with you."
     static let calibrateAgain    = "I couldn't quite feel your breathing yet, and that's okay. Let's try once more. Hold your phone gently and still, and breathe in and out naturally."
     static let letsBegin         = "Lovely, I can feel your breathing. Let's take a slow breath in together."
-    static let pause             = "Let's rest for a moment. Breathe in with me whenever you're ready, and we'll continue from here."
+    static let pause             = "Whenever you're ready, breathe in with me."
     static let congratulations   = "Wonderful, you've completed your breathing for today. Thank you for taking this time for yourself."
     static let anotherRound      = "Would you like to do another round?"
     static let anotherRoundAgain = "Just say yes if you'd like another round, or no if you're all done."
@@ -2736,6 +2736,8 @@ nonisolated enum BreathingCueScript {
     static func pitch(for choice: BreathingVoiceChoice?) -> Float {
         choice == .jabe ? 0.9 : 1.0
     }
+    /// After a pause Alex waits one full breathing phase before she speaks, so she does not talk over the user's breath.
+    static let pauseSpeechDelaySeconds = Double(BreathingPhase.inhale.seconds)
     /// A short breath before each line and a short pause after it, so lines do not run together.
     static let preLineDelay:  TimeInterval = 0.05
     static let postLineDelay: TimeInterval = 0.25
@@ -2837,7 +2839,7 @@ nonisolated enum ReadyAnswer: Equatable {
 }
 
 /// The exercise, phase by phase (round 4, item 6: never skip the breathing). A breathing phase with no
-/// breath detected pauses the session; it never ends it. Only Done or a spoken "no" ends a session.
+/// breath detected twice in a row pauses the session; it never ends it. Only Done or a spoken "no" ends a session.
 /// After a pause the same cycle runs again. A cycle counts only when both its breaths were detected,
 /// so finishing all cycles is the only way the streak counts.
 nonisolated struct BreathingCoach {
@@ -2846,16 +2848,32 @@ nonisolated struct BreathingCoach {
 
     private(set) var completedCycles = 0
     private(set) var pauses          = 0
+    /// Breathing phases in a row with no breath detected. Holds neither add to it nor clear it.
+    private(set) var emptyPhasesInARow = 0
+
+    static let emptyPhasesBeforePause = 2
 
     mutating func phaseEnded(_ phase: BreathingPhase, breathDetected: Bool) -> Action {
-        if phase.expectedBreath != nil && !breathDetected {
-            pauses += 1
-            return .pause
+        if phase.expectedBreath != nil {
+            if breathDetected {
+                emptyPhasesInARow = 0
+            } else {
+                emptyPhasesInARow += 1
+                if emptyPhasesInARow >= Self.emptyPhasesBeforePause {
+                    emptyPhasesInARow = 0
+                    pauses += 1
+                    return .pause
+                }
+            }
         }
         guard phase == .holdAfterExhale else { return .nextPhase }
+        emptyPhasesInARow = 0                       // a new cycle starts clean
         completedCycles += 1
         return completedCycles >= BreathingCueScript.cycles ? .finished : .nextCycle
     }
+
+    /// The user breathed in again after a pause: start counting empty phases from zero.
+    mutating func resumed() { emptyPhasesInARow = 0 }
 
     var countsForStreak: Bool { completedCycles >= BreathingCueScript.cycles }
 }
@@ -4726,16 +4744,21 @@ struct BreathingExerciseView: View {
         motion.fakeChest = .hold
         after(BreathingDebug.resumeAfterSeconds, thisRun) { motion.fakeChest = .breatheIn }
         #endif
-        say([BreathingCueScript.pause], thisRun) {
+        // The caption shows at once; the voice waits one full phase so Alex does not talk over the breath.
+        after(BreathingCueScript.pauseSpeechDelaySeconds, thisRun) {
             guard stage == .paused else { return }
-            awaitingResume = true
-            if motion.breath == .inhaling { resume(thisRun) }
+            say([BreathingCueScript.pause], thisRun) {
+                guard stage == .paused else { return }
+                awaitingResume = true
+                if motion.breath == .inhaling { resume(thisRun) }
+            }
         }
     }
 
     private func resume(_ thisRun: Int) {
         guard run == thisRun, stage == .paused, awaitingResume else { return }
         awaitingResume = false
+        coach.resumed()
         stage          = .running
         caption        = ""
         runPhase(0, thisRun)                          // the same cycle, starting on the user's own inhale

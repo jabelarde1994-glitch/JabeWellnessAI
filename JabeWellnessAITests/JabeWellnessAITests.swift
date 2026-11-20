@@ -1253,7 +1253,7 @@ struct BreathingCueScriptTests {
 
     // Round 4, item 6: the pause line Joel asked for, and no "three misses" ending any more.
     @Test func pauseLineAndEndings() {
-        #expect(BreathingCueScript.pause == "Let's rest for a moment. Breathe in with me whenever you're ready, and we'll continue from here.")
+        #expect(BreathingCueScript.pause == "Whenever you're ready, breathe in with me.")
         #expect(BreathingCueScript.congratulations
                 == "Wonderful, you've completed your breathing for today. Thank you for taking this time for yourself.")
         #expect(BreathingCueScript.anotherRound      == "Would you like to do another round?")
@@ -1791,24 +1791,71 @@ struct BreathingCoachTests {
         #expect(coach.countsForStreak)
     }
 
-    @Test func noBreathPausesAndNeverEnds() {
+    // Joel's change: one quiet phase carries on silently; two empty breathing phases in a row pause.
+    @Test func oneEmptyPhaseCarriesOnSilently() {
         var coach = BreathingCoach()
-        for _ in 0..<20 { #expect(coach.phaseEnded(.inhale, breathDetected: false) == .pause) }
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
+        #expect(coach.pauses == 0)
+    }
+
+    @Test func twoEmptyPhasesInARowPause() {
+        var coach = BreathingCoach()
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
+        #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)   // a hold neither counts nor resets
         #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)
+        #expect(coach.pauses == 1)
         #expect(coach.completedCycles == 0)
-        #expect(coach.pauses == 21)
+    }
+
+    @Test func aDetectedBreathResetsTheCount() {
+        var coach = BreathingCoach()
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
+        #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)
+        #expect(coach.phaseEnded(.exhale, breathDetected: true) == .nextPhase)             // reset
+        #expect(coach.phaseEnded(.holdAfterExhale, breathDetected: false) == .nextCycle)
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)            // counts as the first again
+        #expect(coach.pauses == 0)
+    }
+
+    @Test func holdPhasesAreIgnored() {
+        var coach = BreathingCoach()
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
+        for _ in 0..<5 { #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase) }
+        #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)
+    }
+
+    @Test func noBreathPausesEveryTwoPhasesAndNeverEnds() {
+        var coach = BreathingCoach()
+        for _ in 0..<10 {
+            #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
+            #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)             // the count reset on the pause
+        }
+        #expect(coach.completedCycles == 0)
+        #expect(coach.pauses == 10)
         #expect(coach.countsForStreak == false)
+    }
+
+    @Test func resumingStartsTheCountAgain() {
+        var coach = BreathingCoach()
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
+        coach.resumed()
+        #expect(coach.phaseEnded(.exhale, breathDetected: false) == .nextPhase)             // only one empty since the resume
     }
 
     @Test func afterAPauseTheSameCycleContinues() {
         var coach = BreathingCoach()
         #expect(breatheThroughOneCycle(&coach) == .nextCycle)
-        #expect(coach.phaseEnded(.inhale, breathDetected: true) == .nextPhase)
+        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
         #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)
         #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)
         #expect(coach.completedCycles == 1)                       // the paused cycle isn't counted
+        coach.resumed()
         #expect(breatheThroughOneCycle(&coach) == .nextCycle)
         #expect(coach.completedCycles == 2)
+    }
+
+    @Test func alexWaitsOnePhaseBeforeSpeakingAfterAPause() {
+        #expect(BreathingCueScript.pauseSpeechDelaySeconds == Double(BreathingPhase.inhale.seconds))
     }
 
     // The whole chain on synthetic motion: calibrate, then breathing → stopped → breathing → stopped →
@@ -1835,7 +1882,12 @@ struct BreathingCoachTests {
             _ = phase(.inhale, to: 1); _ = phase(.holdAfterInhale, to: 1)
             _ = phase(.exhale, to: 0); return phase(.holdAfterExhale, to: 0)
         }
-        func stoppedInhale() -> BreathingCoach.Action { phase(.inhale, to: 0) }
+        func stoppedInhale() -> BreathingCoach.Action {       // two empty breathing phases in a row
+            _ = phase(.inhale, to: 0); _ = phase(.holdAfterInhale, to: 0)
+            let action = phase(.exhale, to: 0)
+            if action == .pause { coach.resumed() }
+            return action
+        }
 
         actions.append(breathingCycle())
         actions.append(stoppedInhale())
