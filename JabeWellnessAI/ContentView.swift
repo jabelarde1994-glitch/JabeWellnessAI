@@ -2780,6 +2780,17 @@ nonisolated enum BreathingConversation {
     static let afterSession = Step.askAnotherRound(attempt: 1)
     static let maximumAttempts = 2
 
+    /// The step an answer moves the talk to, or nil when the answer is not asked for at this step. A transcript
+    /// can arrive more than once, and a listening timer can fire after an answer was taken; those repeats
+    /// are ignored, so Alex never says the same line twice.
+    static func answer(_ event: Event, at step: Step) -> Step? {
+        switch (step, event) {
+        case (.askFeeling, .feelingHeard), (.askFeeling, .feelingSilent): return next(after: step, event)
+        case (.askReady, .ready), (.askAnotherRound, .ready):              return next(after: step, event)
+        default:                                                           return nil
+        }
+    }
+
     static func next(after step: Step, _ event: Event) -> Step {
         if case .crisis = event { return .crisis }
         switch (step, event) {
@@ -3982,6 +3993,12 @@ nonisolated enum AlexPortraitGlow {
         let wave = (1 - cos(2 * Double.pi * time / period)) / 2   // 0 at the start of a period, 1 at its middle
         return floorLevel + (1 - floorLevel) * wave
     }
+
+    /// The ring: its resting strength at level 0, brighter as the level rises.
+    static func ringOpacity(_ level: Double) -> Double { 0.45 + 0.5 * level }
+
+    /// The halo: absent at level 0, clearly visible while she speaks.
+    static func haloOpacity(_ level: Double) -> Double { 0.9 * level }
 }
 
 /// Alex's portrait with a cyan ring and a soft blue halo. While she speaks, the ring and halo swell and
@@ -3992,37 +4009,29 @@ private struct AlexPortraitView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Image(BreathingCueScript.portraitImageName)
-            .resizable()
-            .scaledToFill()
-            .frame(width: size, height: size)
-            .clipShape(Circle())
-            .overlay {
-                glowTimeline { level in
-                    Circle()
-                        .stroke(Color.teal.opacity(0.45 + 0.4 * level), lineWidth: max(1, size / 70))
-                        .scaleEffect(1 + 0.03 * level)
-                }
-            }
-            .background {
-                glowTimeline { level in
-                    Circle()
-                        .fill(Color.blue)
-                        .scaleEffect(1 + 0.12 * level)
-                        .blur(radius: size / 12)
-                        .opacity(0.55 * level)
-                }
-            }
-            .animation(.easeOut(duration: 0.6), value: speaking)
-    }
-
-    /// Redraws about 30 times a second only while she speaks and Reduce Motion is off.
-    private func glowTimeline<Content: View>(@ViewBuilder _ content: @escaping (Double) -> Content) -> some View {
+        // One timeline drives the halo, the picture and the ring, so both glow shapes share one level.
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !speaking || reduceMotion)) { context in
-            content(AlexPortraitGlow.level(speaking: speaking,
-                                           reduceMotion: reduceMotion,
-                                           time: context.date.timeIntervalSinceReferenceDate))
+            let level = AlexPortraitGlow.level(speaking: speaking,
+                                               reduceMotion: reduceMotion,
+                                               time: context.date.timeIntervalSinceReferenceDate)
+            ZStack {
+                Circle()
+                    .fill(Color.blue)
+                    .scaleEffect(1 + 0.08 * level)
+                    .blur(radius: size / 16)
+                    .opacity(AlexPortraitGlow.haloOpacity(level))
+                Image(BreathingCueScript.portraitImageName)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+                Circle()
+                    .stroke(Color.teal.opacity(AlexPortraitGlow.ringOpacity(level)), lineWidth: max(1, size / 70))
+                    .scaleEffect(1 + 0.03 * level)
+            }
+            .frame(width: size, height: size)
         }
+        .animation(.easeOut(duration: 0.6), value: speaking)
     }
 }
 
@@ -4449,7 +4458,8 @@ struct BreathingExerciseView: View {
 
     private func answered(_ event: BreathingConversation.Event, _ thisRun: Int) {
         guard run == thisRun, isActive else { return }
-        perform(BreathingConversation.next(after: step, event), thisRun)
+        guard let next = BreathingConversation.answer(event, at: step) else { return }
+        perform(next, thisRun)
     }
 
     /// Round 5, item 1: every answer (the feelings answer and every yes/no) goes through SafetyChecker

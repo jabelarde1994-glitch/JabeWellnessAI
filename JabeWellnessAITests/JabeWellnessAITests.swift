@@ -2129,6 +2129,17 @@ struct AlexPortraitGlowTests {
         #expect(AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: .infinity) == AlexPortraitGlow.staticSpeakingLevel)
     }
 
+    // The ring and the halo are driven by the same level, so they swell and fade together. The halo is
+    // visible while she speaks and absent when she is silent; the ring keeps its resting strength.
+    @Test func ringAndHaloShareOneLevelAndAreVisibleWhileSpeaking() {
+        #expect(AlexPortraitGlow.ringOpacity(0) == 0.45)
+        #expect(AlexPortraitGlow.haloOpacity(0) == 0)
+        #expect(AlexPortraitGlow.ringOpacity(1) > AlexPortraitGlow.ringOpacity(0.3))
+        #expect(AlexPortraitGlow.haloOpacity(1) > AlexPortraitGlow.haloOpacity(AlexPortraitGlow.floorLevel))
+        #expect(AlexPortraitGlow.haloOpacity(AlexPortraitGlow.floorLevel) >= 0.25)
+        #expect(AlexPortraitGlow.haloOpacity(AlexPortraitGlow.staticSpeakingLevel) >= 0.5)
+    }
+
     // The voice guide publishes whether a line is playing, and clears it on silence.
     @Test func voiceGuideReportsSpeakingAndClearsItOnSilence() {
         let guide = BreathingVoiceGuide()
@@ -2137,5 +2148,39 @@ struct AlexPortraitGlowTests {
         #expect(guide.isSpeaking)
         guide.silence()
         #expect(!guide.isSpeaking)
+    }
+}
+
+// A transcript can arrive more than once, and a listening timer can fire after an answer was already taken.
+// Each repeat must not move the talk on again, or Alex repeats herself (the no-motion line was said twice).
+@MainActor
+struct BreathingAnswerGateTests {
+
+    // One start on a phone with no motion sensor: the yes answer arrives as several partial transcripts.
+    // Only the first moves the talk to the exercise; the repeats are ignored, so the start runs once.
+    @Test func repeatedYesAnswersStartTheExerciseOnlyOnce() {
+        var step = BreathingConversation.firstStep
+        var starts = 0
+        let events: [BreathingConversation.Event] = [
+            .feelingHeard, .ready(.some(.yes)), .ready(.some(.yes)), .ready(.some(.yes)), .ready(nil)
+        ]
+        for event in events {
+            guard let next = BreathingConversation.answer(event, at: step) else { continue }
+            step = next
+            if step == .begin { starts += 1 }
+        }
+        #expect(starts == 1)
+        #expect(step == .begin)
+    }
+
+    // Each kind of answer is only taken where it is asked.
+    @Test func answersAreAcceptedOnlyAtTheStepThatAsksForThem() {
+        #expect(BreathingConversation.answer(.feelingHeard, at: .askFeeling) == .askReady(attempt: 1, thankFirst: true))
+        #expect(BreathingConversation.answer(.feelingHeard, at: .askReady(attempt: 1, thankFirst: true)) == nil)
+        #expect(BreathingConversation.answer(.ready(.some(.yes)), at: .askReady(attempt: 1, thankFirst: false)) == .begin)
+        #expect(BreathingConversation.answer(.ready(.some(.yes)), at: .begin) == nil)
+        #expect(BreathingConversation.answer(.ready(nil), at: .askAnotherRound(attempt: 1)) == .askAnotherRound(attempt: 2))
+        #expect(BreathingConversation.answer(.ready(nil), at: .goAgain) == nil)
+        #expect(BreathingConversation.answer(.crisis, at: .askReady(attempt: 1, thankFirst: false)) == nil)
     }
 }
