@@ -3130,6 +3130,8 @@ nonisolated struct BreathTracker {
     static let accelerationSmoothingSeconds = 0.3
 
     let profile: BreathProfile
+    /// The direction that means "in": +1 when the tilt rises, -1 when it falls. Set once, when the guided
+    /// inhale window closes, from the largest move across the whole window (see `add`).
     private(set) var inhaleSign: Int?
     private(set) var movement = BreathMovement.still
 
@@ -3142,6 +3144,8 @@ nonisolated struct BreathTracker {
     private var lastProgress: TimeInterval = 0
     private var low = 0.0
     private var high = 0.0
+    private var learnStart: Double?          // the tilt where the guided inhale window began
+    private var learnFar = 0.0               // the largest signed move from learnStart so far
 
     init(profile: BreathProfile, inhaleSign: Int? = nil) {
         self.profile = profile
@@ -3153,12 +3157,21 @@ nonisolated struct BreathTracker {
         case .still:   return .still
         case .handled: return .unknown
         case .rising, .falling:
-            guard let inhaleSign else { return .unknown }
-            return (movement == .rising ? 1 : -1) == inhaleSign ? .inhaling : .exhaling
+            guard let sign = knownInhaleSign else { return .unknown }
+            return (movement == .rising ? 1 : -1) == sign ? .inhaling : .exhaling
         }
     }
 
-    /// `learnInhale`: true during a guided inhale; the first clear movement then defines "in".
+    /// The inhale direction as far as it is known: the committed one, or while the guided window is still
+    /// open, the direction of its largest clear move so far.
+    private var knownInhaleSign: Int? {
+        if let inhaleSign { return inhaleSign }
+        guard learnStart != nil, abs(learnFar) >= profile.threshold else { return nil }
+        return learnFar > 0 ? 1 : -1
+    }
+
+    /// `learnInhale`: true during a guided inhale. The direction is taken from the largest move across that
+    /// whole window, not the first clear move, so a short exhale at its start cannot set it the wrong way.
     mutating func add(_ sample: BreathMotionSample, learnInhale: Bool) {
         let dt = lastTime.map { max(0, sample.time - $0) } ?? 0
         lastTime = sample.time
@@ -3197,7 +3210,20 @@ nonisolated struct BreathTracker {
             else if high - current >= threshold { turn(-1, at: current, time: sample.time) }
         }
         movement = direction == 1 ? .rising : direction == -1 ? .falling : .still
-        if learnInhale, inhaleSign == nil, direction != 0 { inhaleSign = direction }
+        updateInhaleLearning(current, learnInhale: learnInhale)
+    }
+
+    /// Tracks the guided window. When it closes, the direction is committed if the move was clear.
+    private mutating func updateInhaleLearning(_ current: Double, learnInhale: Bool) {
+        if learnInhale {
+            if learnStart == nil { learnStart = current; learnFar = 0 }
+            let moved = current - (learnStart ?? current)
+            if abs(moved) > abs(learnFar) { learnFar = moved }
+        } else if learnStart != nil {
+            if inhaleSign == nil, abs(learnFar) >= profile.threshold { inhaleSign = learnFar > 0 ? 1 : -1 }
+            learnStart = nil
+            learnFar = 0
+        }
     }
 
     private mutating func turn(_ newDirection: Int, at x: Double, time: TimeInterval) {

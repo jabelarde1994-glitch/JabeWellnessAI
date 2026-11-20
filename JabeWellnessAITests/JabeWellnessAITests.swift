@@ -1612,10 +1612,10 @@ struct BreathTrackerTests {
     @Test func aGuidedBreathIsInThenStillThenOut() throws {
         var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
         let inhale = feed(&tracker, SyntheticChest.ramp(start: 0, from: 0, to: 1), learnInhale: true)
-        #expect(tracker.inhaleSign != nil)
         #expect(inhale.contains(.inhaling))
         #expect(!inhale.contains(.exhaling))
         let hold = feed(&tracker, SyntheticChest.still(start: 3, at: 1))
+        #expect(tracker.inhaleSign != nil)            // committed when the guided window closes (the hold)
         #expect(hold.last == .still)
         #expect(!hold.contains(.exhaling))
         let exhale = feed(&tracker, SyntheticChest.ramp(start: 6, from: 1, to: 0))
@@ -1640,6 +1640,21 @@ struct BreathTrackerTests {
         #expect(inhale.contains(.inhaling))
         let exhale = feed(&tracker, SyntheticChest.ramp(start: 3, from: -1, to: 0))
         #expect(exhale.contains(.exhaling))
+    }
+
+    // Device bug (item 1): the lungs shrank on inhale and grew on exhale. The inhale direction was taken from the
+    // first clear move in the guided window, so a short exhale still ending as the inhale started set it the
+    // wrong way for the whole session. The direction must follow the bigger move across the whole inhale.
+    @Test func aShortExhaleAtTheStartOfTheInhaleDoesNotSetTheWrongWay() throws {
+        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
+        let tail = SyntheticChest.ramp(start: 0, seconds: 1, from: 0, to: -0.3)
+        let inhale = SyntheticChest.ramp(start: 1, seconds: 3, from: -0.3, to: 0.6)
+        _ = feed(&tracker, tail + inhale, learnInhale: true)
+        _ = feed(&tracker, SyntheticChest.still(start: 4, at: 0.6))
+        #expect(tracker.inhaleSign == 1)
+        let rise = feed(&tracker, SyntheticChest.ramp(start: 7, from: 0.6, to: 1.2))
+        #expect(rise.contains(.inhaling))
+        #expect(!rise.contains(.exhaling))
     }
 
     @Test func movementBeforeTheDirectionIsKnownIsNotYetABreath() throws {
