@@ -2704,13 +2704,17 @@ nonisolated enum BreathingCueScript {
 
     static func coachTitle(for coach: BreathingVoiceChoice) -> String { "\(coach.coachName), your breathing coach" }
 
+    /// How to get a better voice. 2026-11-21: Joel could not find "Spoken Content" on iOS 27.2.1, so the tip
+    /// names no menu path (Apple moves and renames them); searching Settings works whatever it is called.
+    /// The app re-reads the installed voices each time a coach is picked.
+    static let betterVoiceSteps = "For a more natural voice, open Settings and type \"Voices\" or \"Spoken\" in the "
+        + "search field at the top. Choose English voices and download one marked Enhanced or Premium, such as "
+        + "Ava (female) or Evan or Nathan (male). The app will use the best one installed when you open Breathing again."
+
     /// Shown on the intro when the phone only has a basic voice for the chosen coach. The app can only use
-    /// voices installed on the phone, so it names where to download a better one.
+    /// voices installed on the phone.
     static func betterVoiceTip(for coach: BreathingVoiceChoice) -> String {
-        let example = coach == .alex ? "a female voice such as Ava" : "a male voice such as Evan or Nathan"
-        return "This phone only has a basic voice for \(coach.coachName). For a more natural one, download "
-            + "\(example) (Enhanced or Premium) in Settings > Accessibility > Spoken Content > Voices > English, "
-            + "then open Breathing again."
+        "This phone only has a basic voice for \(coach.coachName). " + betterVoiceSteps
     }
 
     static let thanks            = "Thank you for sharing that with me."
@@ -2998,14 +3002,17 @@ nonisolated extension BreathingVoiceCandidate {
 /// Alex: a female English voice; Jabe: a male one. Never a novelty voice, the user's Personal Voice, or the
 /// child voice "Junior". In order:
 ///   1. Apple's current voices before the old robotic ones (MacinTalk: Fred, Ralph…; Eloquence: Eddy, Reed…)
-///   2. a US voice before another English accent (so the coach keeps a US accent whenever a current US
-///      voice is installed; on a phone with no downloads Jabe gets the British Daniel instead of Fred)
+///   2. Alex: a US voice before another English accent (she keeps a US accent whenever a current US voice
+///      is installed). Jabe: the best quality first (2026-11-21, Joel: "for Jabe, enhance it more"), so a
+///      Premium or Enhanced voice wins whatever its English accent; the US accent only breaks a tie.
 ///   3. the best quality: Premium, Enhanced, compact, then the super-compact voice a phone ships with
-///   4. the calmer-sounding names, then Aaron for Jabe, then the name.
+///   4. the preferred names, then the name. On a phone with no downloads Jabe gets the British Daniel.
 /// nil = no voice of that kind: the system default en-US voice is used.
 nonisolated enum BreathingVoicePicker {
     static let calmFemaleNames = ["Ava", "Zoe", "Samantha", "Allison", "Susan", "Nicky"]
-    static let preferredMaleNames = ["Aaron"]
+    /// Evan and Nathan are Apple's most natural downloadable US male voices; Aaron is the old Siri voice;
+    /// Daniel is the British voice every phone has.
+    static let preferredMaleNames = ["Evan", "Nathan", "Aaron", "Tom", "Daniel"]
 
     static func pick(_ choice: BreathingVoiceChoice, from all: [BreathingVoiceCandidate],
                      language: String = BreathingCueScript.voiceLanguage) -> BreathingVoiceCandidate? {
@@ -3013,11 +3020,13 @@ nonisolated enum BreathingVoicePicker {
         let gender: AVSpeechSynthesisVoiceGender = choice == .alex ? .female : .male
         let names = choice == .alex ? calmFemaleNames : preferredMaleNames
         func nameRank(_ c: BreathingVoiceCandidate) -> Int { names.firstIndex(of: c.baseName) ?? names.count }
+        let qualityFirst = choice == .jabe
         return all.filter {
             ($0.language == family || $0.language.hasPrefix(family + "-")) && $0.gender == gender
                 && !$0.isNovelty && !$0.isPersonal && $0.baseName != "Junior"
         }.min { a, b in
             if a.isRobotic != b.isRobotic { return !a.isRobotic }
+            if qualityFirst && a.qualityTier != b.qualityTier { return a.qualityTier > b.qualityTier }
             if (a.language == language) != (b.language == language) { return a.language == language }
             if a.qualityTier != b.qualityTier { return a.qualityTier > b.qualityTier }
             if nameRank(a) != nameRank(b) { return nameRank(a) < nameRank(b) }
@@ -3724,46 +3733,119 @@ nonisolated enum Lungs3D {
     }
 }
 
-/// The air in one lobe. Its triangles are sorted from the bottom up, so a fill level keeps the lower part of
-/// the lobe: at level 0 none, at level 1 all, and more air keeps more triangles.
-nonisolated struct LobeFill {
-    private let order: [UInt16]          // three indices per triangle, lowest triangles first
-    private let tops: [Float]            // each triangle's highest point, in the same order
-    private let bottom: Float
-    private let top: Float
+/// The air inside the lobes. Joel, 2026-11-21: "The air fills not smooth and the air wasn't quality. Can you
+/// make it 3D animated air inside the lungs?" Before, the air was the lobe's own triangles shown below a
+/// line, so it rose one mesh row at a time with jagged edges. Now a shader on the lobe draws it: a soft
+/// surface at an exact height (with a slow wave), a paler, lit-from-inside red below it that is brightest
+/// just under the surface, a glowing rim where the lobe curves away, a highlight drifting up through the
+/// air, and small bubbles rising. Built in code (SceneKit's own shader hook), no image or model file.
+/// The shown level glides toward the breath every frame, so it no longer jumps 20 times a second.
+/// The breath still drives it: rest = no air, full breath = full, a hold holds, Reduce Motion = a steady
+/// half-full with nothing moving, paused = everything holds still.
+nonisolated enum LungsAir {
+    /// Half the height of the soft surface, in scene units (the lobes are about 1.6 tall).
+    static let edgeWidth: Float = 0.03
+    /// How quickly the shown level catches up with the breath: the same 0.12 s as the lungs' own easing.
+    static let easeSeconds = 0.12
+    /// The bubbles' clock never jumps more than this in one frame (for example after the app was away).
+    static let maximumStep = 0.1
 
-    init(mesh: Lungs3D.Mesh) {
-        let triangles: [(UInt16, UInt16, UInt16, Float)] = stride(from: 0, to: mesh.indices.count - 2, by: 3).map { i in
-            let a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2]
-            let highest = [a, b, c].map { mesh.positions[Int($0)].y }.max() ?? 0
-            return (a, b, c, highest)
-        }.sorted { $0.3 < $1.3 }
-        order = triangles.flatMap { [$0.0, $0.1, $0.2] }
-        tops = triangles.map { $0.3 }
+    /// The lowest and highest point of a lobe, where the air starts and where it is full.
+    static func heightRange(of mesh: Lungs3D.Mesh) -> (bottom: Float, top: Float) {
         let ys = mesh.positions.map { $0.y }
-        bottom = ys.min() ?? 0
-        top = ys.max() ?? 0
+        return (ys.min() ?? 0, ys.max() ?? 0)
     }
 
-    /// How many triangles lie below the fill line for `level`.
-    func triangleCount(level: Double) -> Int {
-        guard level.isFinite, level > 0 else { return 0 }
-        let line = bottom + Float(min(1, level)) * (top - bottom)
-        return tops.firstIndex { $0 > line + 1e-6 } ?? tops.count
+    /// The height of the air's surface for a level from 0 (breathed out) to 1 (full). The surface starts
+    /// two edge-widths below the lobe and ends two above it, so no air shows at rest and none is missing
+    /// at the top. A bad level counts as no air.
+    static func surfaceHeight(level: Double, bottom: Float, top: Float) -> Float {
+        let margin = 2 * edgeWidth
+        let clamped = level.isNaN ? 0 : min(1, max(0, level))
+        return bottom - margin + Float(clamped) * (top - bottom + 2 * margin)
     }
 
-    /// The indices of the triangles below the fill line for `level`.
-    func indices(level: Double) -> [UInt16] {
-        Array(order[0..<(triangleCount(level: level) * 3)])
+    /// The level shown this frame: a glide toward the breath's level over `dt` seconds. Reduce Motion
+    /// shows the level as it is. The first frame starts at the target; a bad time step changes nothing.
+    static func shown(previous: Double?, target: Double, dt: Double, reduceMotion: Bool) -> Double {
+        guard target.isFinite else { return previous ?? 0 }
+        guard let previous, !reduceMotion else { return target }
+        guard dt.isFinite, dt > 0 else { return previous }
+        return previous + (target - previous) * BreathMath.alpha(dt: dt, tau: easeSeconds)
     }
-}
 
-/// One lobe's air: the lobe's own triangles, drawn as a pale layer over it, rising from the bottom.
-private struct AirLayer {
-    let node: SCNNode
-    let sources: [SCNGeometrySource]
-    let fill: LobeFill
-    var count = -1
+    /// 1 when the wave, the drifting highlight and the bubbles show; 0 under Reduce Motion.
+    static func liveliness(reduceMotion: Bool) -> Float { reduceMotion ? 0 : 1 }
+
+    /// The clock the wave, highlight and bubbles run on. It stands still unless the air is moving, which is
+    /// exactly when the lungs turn (`Lungs3D.sways`): not while paused, not under Reduce Motion.
+    static func advance(clock: Double, dt: Double, moving: Bool) -> Double {
+        guard moving, dt.isFinite, dt > 0 else { return clock }
+        return clock + min(dt, maximumStep)
+    }
+
+    /// The values the app sets on the shader each frame (`Lungs3DScene.update`).
+    static let shaderKeys = ["airSurface", "airBottom", "airEdge", "airClock", "airLively"]
+
+    /// SceneKit surface shader (Metal) for the lobe material. Works in the lobe's own coordinates, so the
+    /// air stays inside the lobe as it grows and turns. No `pow` on values that can be negative (undefined
+    /// in Metal): squares are written out.
+    static let surfaceShader = """
+    #pragma arguments
+    float airSurface;
+    float airBottom;
+    float airEdge;
+    float airClock;
+    float airLively;
+
+    #pragma body
+    float3 p = (scn_node.inverseModelViewTransform * float4(_surface.position, 1.0)).xyz;
+    float edge = max(airEdge, 0.001);
+
+    // The air's surface, with a slow, shallow wave.
+    float wave = airLively * 0.012 * (sin(p.x * 9.0 + airClock * 1.6) + sin(p.z * 11.0 - airClock * 1.2));
+    float surfaceY = airSurface + wave;
+    float inAir = 1.0 - smoothstep(surfaceY - edge, surfaceY + edge, p.y);
+
+    // 0 just under the surface, 1 at the base of the lobe.
+    float depth = saturate((surfaceY - p.y) / max(surfaceY - airBottom, 0.05));
+
+    // Air makes the lobe a lighter red, lit from inside: brightest under the surface, deeper at the base.
+    // It stays red (Joel: the lungs are red); only the empty part above the air is a little darker.
+    // SceneKit shades in LINEAR colour, so every colour here is linear: screen red (0.92, 0.30, 0.30) is
+    // (0.83, 0.07, 0.07). Screen values written here directly turned the air pink (seen on the simulator).
+    float3 airColour = mix(float3(0.83, 0.07, 0.07), float3(0.48, 0.018, 0.022), depth);
+    _surface.diffuse.rgb = mix(_surface.diffuse.rgb * 0.8, airColour, inAir * 0.75);
+    float3 glow = float3(0.17, 0.007, 0.007) * (1.0 - 0.6 * depth) * inAir;
+
+    // A rim of light where the lobe curves away from the viewer gives the air its rounded, 3D look.
+    float facing = saturate(dot(normalize(_surface.normal), normalize(_surface.view)));
+    float rim = (1.0 - facing) * (1.0 - facing);
+    glow += float3(0.22, 0.018, 0.018) * rim * inAir;
+
+    // The bright line where the air meets the rest of the lobe.
+    float b = (p.y - surfaceY) / edge;
+    glow += float3(0.39, 0.10, 0.10) * exp(-b * b);
+
+    // A soft highlight drifting up through the air, about every five and a half seconds.
+    float sheenY = mix(airBottom, surfaceY, fract(airClock * 0.18));
+    float s = (p.y + 0.2 * p.z - sheenY) / 0.09;
+    glow += float3(0.17, 0.03, 0.03) * exp(-s * s) * inAir * airLively;
+
+    // Small bubbles rising inside the air, fading out just before the surface.
+    float2 grid = float2(abs(p.x) * 13.0 + p.z * 7.0, (p.y - airClock * 0.22) * 11.0);
+    float2 cell = floor(grid);
+    float2 local = fract(grid) - 0.5;
+    float h = fract(sin(dot(cell, float2(12.9898, 78.233))) * 43758.5453);
+    float2 offset = (float2(fract(h * 7.13), fract(h * 3.71)) - 0.5) * 0.5;
+    float r = 0.11 + 0.09 * fract(h * 5.3);
+    float d = length(local - offset);
+    float bubble = (0.35 * (1.0 - smoothstep(r * 0.55, r, d)) + 0.65 * smoothstep(r * 0.55, r * 0.8, d) * (1.0 - smoothstep(r * 0.8, r, d)));
+    bubble *= step(0.6, h) * inAir * smoothstep(0.0, 0.1, surfaceY - p.y) * airLively;
+    glow += float3(0.61, 0.22, 0.22) * bubble * 0.45;
+
+    _surface.emission.rgb += glow;
+    """
 }
 
 /// The SceneKit scene for `Lungs3D`: lit, softly translucent lobes with the airway tree inside, a ringed
@@ -3777,12 +3859,16 @@ final class Lungs3DScene {
     private let airwayMaterial = SCNMaterial()
     private let tracheaMaterial = SCNMaterial()
     private let ringMaterial = SCNMaterial()
-    private let airMaterial = SCNMaterial()
-    private var airLayers: [AirLayer] = []
     private var lastScale: SIMD3<Float>?
     private static let swayKey = "sway"
+    /// The lobes' height range (both lobes share it), the air level shown now, and the air's clock.
+    private let lobeHeights: (bottom: Float, top: Float)
+    private var shownAir: Double?
+    private var airClock = 0.0
+    private var lastFrame: TimeInterval?
 
     init() {
+        lobeHeights = LungsAir.heightRange(of: Lungs3D.lobeMesh(.viewerLeft))
         camera.camera = SCNCamera()
         camera.camera?.fieldOfView = 30
         camera.camera?.zNear = 0.1
@@ -3803,7 +3889,7 @@ final class Lungs3DScene {
         lungs.simdPivot = simd_float4x4(translation: Lungs3D.carina)
         turntable.addChildNode(lungs)
 
-        for material in [lobeMaterial, airwayMaterial, tracheaMaterial, ringMaterial, airMaterial] {
+        for material in [lobeMaterial, airwayMaterial, tracheaMaterial, ringMaterial] {
             material.lightingModel = .blinn
             material.specular.contents = UIColor(white: 1, alpha: 0.55)
             material.shininess = 0.35
@@ -3814,24 +3900,15 @@ final class Lungs3DScene {
         lobeMaterial.transparencyMode = .dualLayer
         airwayMaterial.diffuse.contents  = UIColor(red: 0.86, green: 0.56, blue: 0.58, alpha: 1)
         tracheaMaterial.diffuse.contents = UIColor(red: 0.93, green: 0.80, blue: 0.80, alpha: 1)
-        airMaterial.diffuse.contents     = UIColor(red: 1.00, green: 0.92, blue: 0.93, alpha: 1)
-        airMaterial.emission.contents    = UIColor(red: 0.30, green: 0.22, blue: 0.23, alpha: 1)
-        airMaterial.transparency = 0.4
-        airMaterial.transparencyMode = .dualLayer
+        // The air is drawn inside the lobe's own surface by a shader (LungsAir); it starts empty.
+        lobeMaterial.shaderModifiers = [.surface: LungsAir.surfaceShader]
+        setAir(level: 0, lively: 0)
 
         for side in Lungs3D.Side.allCases {
             for segment in Lungs3D.airwaySegments(side) { lungs.addChildNode(tube(segment, airwayMaterial)) }
-            let mesh = Lungs3D.lobeMesh(side)
-            let lobe = SCNNode(geometry: Self.geometry(mesh, lobeMaterial))
+            let lobe = SCNNode(geometry: Self.geometry(Lungs3D.lobeMesh(side), lobeMaterial))
             lobe.renderingOrder = 1                                  // drawn after the airway inside it
             lungs.addChildNode(lobe)
-            // The air sits just outside the lobe and starts hidden (no air at rest).
-            let air = SCNNode()
-            air.simdScale = SIMD3(repeating: 1.012)
-            air.renderingOrder = 2
-            air.isHidden = true
-            lungs.addChildNode(air)
-            airLayers.append(AirLayer(node: air, sources: Self.sources(mesh), fill: LobeFill(mesh: mesh)))
         }
 
         let trachea = tube(Lungs3D.Segment(start: Lungs3D.carina, end: SIMD3(0, Lungs3D.tracheaTop, 0),
@@ -3845,9 +3922,10 @@ final class Lungs3DScene {
         }
     }
 
-    /// Called on every SwiftUI update: the breath scale (eased over 0.12 s, as the 2D lungs were), the
-    /// colours (the 30-day reward theme), and whether the idle turn runs.
-    func update(scale: CGFloat, air: Double, ring: UIColor, sways: Bool) {
+    /// Called on every SwiftUI update and every animation frame (`time`): the breath scale (eased over
+    /// 0.12 s, as the 2D lungs were), the air (gliding toward the breath's level), the colours (the 30-day
+    /// reward theme), and whether the idle turn runs.
+    func update(scale: CGFloat, air: Double, ring: UIColor, sways: Bool, time: TimeInterval, reduceMotion: Bool) {
         let target = Lungs3D.lobeScale(for: scale)
         if target != lastScale {
             SCNTransaction.begin()
@@ -3858,18 +3936,21 @@ final class Lungs3DScene {
             lastScale = target
         }
         ringMaterial.diffuse.contents    = Self.mix(ring, .white, 0.55)
-        for i in airLayers.indices {
-            let count = airLayers[i].fill.triangleCount(level: air)
-            guard count != airLayers[i].count else { continue }
-            airLayers[i].count = count
-            airLayers[i].node.isHidden = count == 0
-            guard count > 0 else { continue }
-            let element = SCNGeometryElement(indices: airLayers[i].fill.indices(level: air), primitiveType: .triangles)
-            let geometry = SCNGeometry(sources: airLayers[i].sources, elements: [element])
-            geometry.firstMaterial = airMaterial
-            airLayers[i].node.geometry = geometry
-        }
+        let dt = lastFrame.map { time - $0 } ?? 0
+        lastFrame = time
+        let level = LungsAir.shown(previous: shownAir, target: air, dt: dt, reduceMotion: reduceMotion)
+        shownAir = level
+        // The air moves exactly when the lungs turn: not while paused, not under Reduce Motion.
+        airClock = LungsAir.advance(clock: airClock, dt: dt, moving: sways)
+        setAir(level: level, lively: LungsAir.liveliness(reduceMotion: reduceMotion))
         setSway(sways)
+    }
+
+    private func setAir(level: Double, lively: Float) {
+        let surface = LungsAir.surfaceHeight(level: level, bottom: lobeHeights.bottom, top: lobeHeights.top)
+        let values: [String: Float] = ["airSurface": surface, "airBottom": lobeHeights.bottom,
+                                       "airEdge": LungsAir.edgeWidth, "airClock": Float(airClock), "airLively": lively]
+        for (key, value) in values { lobeMaterial.setValue(NSNumber(value: value), forKey: key) }
     }
 
     /// Paused or Reduce Motion: the turn stops where it is (nothing snaps). Resumed: it carries on.
@@ -3948,6 +4029,8 @@ struct Lungs3DView: UIViewRepresentable {
     let air: Double
     let ring: Color
     let sways: Bool
+    let time: TimeInterval
+    let reduceMotion: Bool
 
     func makeCoordinator() -> Lungs3DScene { Lungs3DScene() }
 
@@ -3966,7 +4049,7 @@ struct Lungs3DView: UIViewRepresentable {
     func updateUIView(_ view: SCNView, context: Context) { update(context.coordinator) }
 
     private func update(_ scene: Lungs3DScene) {
-        scene.update(scale: scale, air: air, ring: UIColor(ring), sways: sways)
+        scene.update(scale: scale, air: air, ring: UIColor(ring), sways: sways, time: time, reduceMotion: reduceMotion)
     }
 }
 
@@ -3983,8 +4066,13 @@ struct LungsView: View {
 
     var body: some View {
         let frame = BreathingLayout.visualFrame(for: size)
-        Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion), ring: ring,
-                    sways: Lungs3D.sways(reduceMotion: reduceMotion, paused: paused))
+        // 2026-11-21: redrawn up to 30 times a second so the air glides and its bubbles rise; not under
+        // Reduce Motion, where the air is a steady half-full and nothing moves.
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+            Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion), ring: ring,
+                        sways: Lungs3D.sways(reduceMotion: reduceMotion, paused: paused),
+                        time: context.date.timeIntervalSinceReferenceDate, reduceMotion: reduceMotion)
+        }
             .frame(width: frame, height: frame)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Lungs")

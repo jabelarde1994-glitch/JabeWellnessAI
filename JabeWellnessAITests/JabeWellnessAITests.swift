@@ -1403,8 +1403,9 @@ struct ReadyAnswerTests {
 }
 
 // Voice: Alex is the best installed US-English female voice (Premium, then Enhanced, then standard).
-// Men: Aaron when installed, otherwise the best other male en-US voice, current voices before the old
-// MacinTalk ones. Never a novelty voice, the user's Personal Voice, or the child voice "Junior".
+// Jabe (2026-11-21): the highest-quality male English voice installed, any accent (US breaks a tie), then
+// Evan, Nathan, Aaron, Tom, Daniel. Current voices always before the old robotic ones. Never a novelty
+// voice, the user's Personal Voice, or the child voice "Junior".
 struct BreathingVoicePickerTests {
 
     private func voice(_ name: String, gender: AVSpeechSynthesisVoiceGender, quality: AVSpeechSynthesisVoiceQuality = .default,
@@ -1452,8 +1453,8 @@ struct BreathingVoicePickerTests {
         #expect(BreathingVoicePicker.pick(.alex, from: [flo, samantha])?.name == "Samantha")
     }
 
-    // The coach keeps a US accent whenever a current US voice is installed; another English accent is
-    // only used instead of an old robotic voice.
+    // Alex (Joel is happy with her): she keeps a US accent whenever a current US voice is installed; another
+    // English accent is only used instead of an old robotic voice.
     @Test func aCurrentUSVoiceIsKeptBeforeAnotherAccent() {
         let samantha = voice("Samantha", gender: .female, superCompact: true)
         let kate     = voice("Kate (Premium)", gender: .female, quality: .premium, language: "en-GB")
@@ -1481,15 +1482,22 @@ struct BreathingVoicePickerTests {
         #expect(!BreathingVoicePicker.isBasic(voice("Zoe (Premium)", gender: .female, quality: .premium)))
     }
 
-    @Test func theTipNamesWhereToDownloadABetterVoice() {
+    // Joel, 2026-11-21: he could not find "Spoken Content" on his iPhone (iOS 27.2.1). The tip no longer
+    // names a menu path; it says to search Settings, which works whatever the menu is called. Pinned word
+    // for word so it cannot drift back to a path.
+    @Test func theTipSaysToSearchSettingsAndNamesNoMenuPath() {
+        #expect(BreathingCueScript.betterVoiceSteps
+                == "For a more natural voice, open Settings and type \"Voices\" or \"Spoken\" in the search field "
+                + "at the top. Choose English voices and download one marked Enhanced or Premium, such as Ava "
+                + "(female) or Evan or Nathan (male). The app will use the best one installed when you open "
+                + "Breathing again.")
         for choice in BreathingVoiceChoice.allCases {
             let tip = BreathingCueScript.betterVoiceTip(for: choice)
-            #expect(tip.contains("Settings > Accessibility > Spoken Content > Voices"))
-            #expect(tip.contains("Enhanced"))
-            #expect(tip.contains(choice.coachName))
+            #expect(tip == "This phone only has a basic voice for \(choice.coachName). " + BreathingCueScript.betterVoiceSteps)
+            #expect(!tip.contains(">"))
+            #expect(!tip.contains("Accessibility"))
+            #expect(!tip.contains("Spoken Content"))
         }
-        #expect(BreathingCueScript.betterVoiceTip(for: .alex).contains("Ava"))
-        #expect(BreathingCueScript.betterVoiceTip(for: .jabe).contains("Evan"))
     }
 
     private var simulatorSet: [BreathingVoiceCandidate] {
@@ -1542,6 +1550,64 @@ struct BreathingVoicePickerTests {
 
     @Test func menOnTheSimulatorSetGetsFred() {
         #expect(BreathingVoicePicker.pick(.jabe, from: simulatorSet)?.name == "Fred")
+    }
+
+    // Joel, 2026-11-21: "For Jabe, maybe let's enhance it more a bit." Jabe takes the highest-quality voice
+    // installed first, whatever the English accent: a Premium or Enhanced British voice beats a basic US one.
+    @Test func jabeTakesTheHighestQualityVoiceBeforeAUSAccent() {
+        let aaron  = voice("Aaron", gender: .male)
+        let jamie  = voice("Jamie (Premium)", gender: .male, quality: .premium, language: "en-GB")
+        let daniel = voice("Daniel (Enhanced)", gender: .male, quality: .enhanced, language: "en-GB")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [aaron, jamie])?.name == "Jamie (Premium)")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [aaron, daniel])?.name == "Daniel (Enhanced)")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [aaron, daniel, jamie])?.name == "Jamie (Premium)")
+        // Same quality: the US voice still comes first.
+        let evan = voice("Evan (Enhanced)", gender: .male, quality: .enhanced)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [daniel, evan])?.name == "Evan (Enhanced)")
+        // An old robotic voice still never wins over a current one.
+        let fred = voice("Fred", gender: .male, quality: .premium, legacy: true)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [fred, daniel])?.name == "Daniel (Enhanced)")
+    }
+
+    // Among voices of the same quality, the ones Apple ships as its most natural male voices come first.
+    @Test func jabePrefersTheMostNaturalMaleNamesAtTheSameQuality() {
+        let tom    = voice("Tom (Enhanced)", gender: .male, quality: .enhanced)
+        let nathan = voice("Nathan (Enhanced)", gender: .male, quality: .enhanced)
+        let evan   = voice("Evan (Enhanced)", gender: .male, quality: .enhanced)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [tom, nathan, evan])?.name == "Evan (Enhanced)")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [tom, nathan])?.name == "Nathan (Enhanced)")
+        #expect(BreathingVoicePicker.preferredMaleNames.prefix(2) == ["Evan", "Nathan"])
+        // A stock phone: Daniel (British) before Rishi (Indian English), both basic.
+        #expect(BreathingVoicePicker.pick(.jabe, from: stockSet)?.name == "Daniel")
+    }
+
+    // The engine's limits: pitch 0.5 to 2.0 (1.0 = the voice's own pitch, no extra processing), rate between
+    // AVSpeechUtteranceMinimumSpeechRate and AVSpeechUtteranceMaximumSpeechRate.
+    @Test func jabesPitchAndRateAreWithinWhatTheEngineSupports() {
+        #expect(BreathingCueScript.pitch(for: .jabe) == 1.0)
+        #expect((0.5...2.0).contains(BreathingCueScript.pitch(for: .jabe)))
+        #expect(BreathingCueScript.voiceRate >= AVSpeechUtteranceMinimumSpeechRate)
+        #expect(BreathingCueScript.voiceRate <= AVSpeechUtteranceMaximumSpeechRate)
+        let u = BreathingCueScript.utterance(BreathingCueScript.opening(name: nil, coach: .jabe), voice: nil,
+                                             pitch: BreathingCueScript.pitch(for: .jabe))
+        #expect(u.pitchMultiplier == 1.0)
+        #expect(u.rate == BreathingCueScript.voiceRate)
+    }
+
+    // Joel wants the literal word "Jabe": said and shown as "Jabe", with no pronunciation tricks (no
+    // phonetic spelling, no IPA markup on the spoken line).
+    @Test func jabeIsSaidAndShownAsTheWordJabe() {
+        let line = BreathingCueScript.opening(name: nil, coach: .jabe)
+        #expect(line.contains("I'm Jabe."))
+        #expect(BreathingVoiceChoice.jabe.coachName == "Jabe")
+        let u = BreathingCueScript.utterance(line, voice: nil)
+        #expect(u.speechString == line)
+        let ipa = NSAttributedString.Key(AVSpeechSynthesisIPANotationAttribute)
+        var marked = false
+        u.attributedSpeechString.enumerateAttribute(ipa, in: NSRange(location: 0, length: u.attributedSpeechString.length)) { value, _, _ in
+            if value != nil { marked = true }
+        }
+        #expect(!marked)
     }
 }
 
@@ -2382,26 +2448,89 @@ struct LungsAirFillTests {
         }
     }
 
-    // The air rises from the bottom of each lobe: at any level, every triangle kept lies below the fill line,
-    // none is missed below it, and more air keeps more triangles.
-    @Test func aLobeFillsFromTheBottomUp() {
-        for side in Lungs3D.Side.allCases {
-            let mesh = Lungs3D.lobeMesh(side)
-            let fill = LobeFill(mesh: mesh)
-            #expect(fill.indices(level: 0).isEmpty)
-            #expect(fill.indices(level: 1).count == mesh.indices.count)
-            let ys = mesh.positions.map { $0.y }
-            let bottom = ys.min() ?? 0, top = ys.max() ?? 0
-            let line = bottom + 0.5 * (top - bottom)
-            let half = fill.indices(level: 0.5)
-            #expect(half.count % 3 == 0)
-            for t in stride(from: 0, to: half.count, by: 3) {
-                let triangleTop = (0..<3).map { mesh.positions[Int(half[t + $0])].y }.max() ?? 0
-                #expect(triangleTop <= line + 1e-5)
-            }
-            #expect(fill.indices(level: 0.3).count <= half.count)
-            #expect(half.count <= fill.indices(level: 0.6).count)
+    // Joel, 2026-11-21: "The air fills not smooth." The old fill showed whole triangles below the line, so it
+    // rose in jagged steps (one mesh row at a time). The air is now drawn by a shader with a soft surface at
+    // an exact height, so these checks are on that height, not on triangles.
+    @Test func bothLobesShareOneHeightRange() {
+        let left  = LungsAir.heightRange(of: Lungs3D.lobeMesh(.viewerLeft))
+        let right = LungsAir.heightRange(of: Lungs3D.lobeMesh(.viewerRight))
+        #expect(left.bottom < left.top)
+        #expect(abs(left.bottom - right.bottom) < 1e-5 && abs(left.top - right.top) < 1e-5)
+        let ys = Lungs3D.lobeMesh(.viewerLeft).positions.map { $0.y }
+        #expect(left.bottom == ys.min() && left.top == ys.max())
+    }
+
+    // No air shows when breathed out (the soft edge sits below the lobe), the whole lobe is full at the top
+    // of the breath, half a breath is half way up, and more air is always higher.
+    @Test func theAirSurfaceRisesSmoothlyFromTheBottomToTheTop() {
+        let bottom: Float = -0.94, top: Float = 0.65, edge = LungsAir.edgeWidth
+        #expect(LungsAir.surfaceHeight(level: 0, bottom: bottom, top: top) + edge <= bottom)
+        #expect(LungsAir.surfaceHeight(level: 1, bottom: bottom, top: top) - edge >= top)
+        let half = LungsAir.surfaceHeight(level: 0.5, bottom: bottom, top: top)
+        #expect(abs(half - (bottom + top) / 2) < 1e-5)
+        let levels = stride(from: 0.0, through: 1.0, by: 0.01).map { LungsAir.surfaceHeight(level: $0, bottom: bottom, top: top) }
+        for (a, b) in zip(levels, levels.dropFirst()) {
+            #expect(b > a)
+            #expect(b - a < 0.03)                 // every 1% of breath moves it a tiny amount: no steps
         }
+        #expect(LungsAir.surfaceHeight(level: .nan, bottom: bottom, top: top) == LungsAir.surfaceHeight(level: 0, bottom: bottom, top: top))
+        #expect(LungsAir.surfaceHeight(level: -2, bottom: bottom, top: top) == LungsAir.surfaceHeight(level: 0, bottom: bottom, top: top))
+        #expect(LungsAir.surfaceHeight(level: 7, bottom: bottom, top: top) == LungsAir.surfaceHeight(level: 1, bottom: bottom, top: top))
+    }
+
+    // Between two breath readings (20 a second) the shown level glides toward the breath every frame
+    // instead of jumping, quickly enough that it does not lag (the same 0.12 s as the lungs' own easing),
+    // never overshoots, and holds exactly still when the breath holds.
+    @Test func theShownLevelGlidesTowardTheBreathWithoutLagOrOvershoot() {
+        #expect(LungsAir.easeSeconds <= 0.15)
+        var shown = 0.0
+        var frames = 0
+        while shown < 0.95 && frames < 100 {
+            let next = LungsAir.shown(previous: shown, target: 1, dt: 1.0 / 30, reduceMotion: false)
+            #expect(next > shown && next <= 1)
+            shown = next
+            frames += 1
+        }
+        #expect(frames <= 12)                       // 95% of the way in under 0.4 s
+        #expect(LungsAir.shown(previous: 0.4, target: 0.4, dt: 1.0 / 30, reduceMotion: false) == 0.4)   // a hold is steady
+        let down = LungsAir.shown(previous: 0.8, target: 0.2, dt: 1.0 / 30, reduceMotion: false)
+        #expect(down < 0.8 && down > 0.2)
+        #expect(LungsAir.shown(previous: nil, target: 0.6, dt: 1.0 / 30, reduceMotion: false) == 0.6)    // first frame
+        #expect(LungsAir.shown(previous: 0.3, target: 0.6, dt: 0, reduceMotion: false) == 0.3)
+        #expect(LungsAir.shown(previous: 0.3, target: 0.6, dt: -1, reduceMotion: false) == 0.3)
+        #expect(LungsAir.shown(previous: 0.3, target: 0.6, dt: .nan, reduceMotion: false) == 0.3)
+        #expect(LungsAir.shown(previous: 0.3, target: 0.6, dt: 60, reduceMotion: false) == 0.6)          // back from background
+        #expect(LungsAir.shown(previous: 0.3, target: .nan, dt: 1.0 / 30, reduceMotion: false) == 0.3)
+    }
+
+    // Reduce Motion: the level is shown as it is (the steady half-full), with no glide, no moving bubbles,
+    // no moving highlight and no wave on the surface.
+    @Test func reduceMotionShowsASteadyAirWithNothingMoving() {
+        #expect(LungsAir.shown(previous: 0.1, target: 0.5, dt: 1.0 / 30, reduceMotion: true) == 0.5)
+        #expect(LungsAir.liveliness(reduceMotion: true) == 0)
+        #expect(LungsAir.liveliness(reduceMotion: false) == 1)
+        #expect(LungsAir.advance(clock: 4, dt: 1.0 / 30, moving: false) == 4)
+    }
+
+    // The bubbles and highlight move only while the exercise runs; paused, they hold still with the lungs.
+    @Test func theAirsClockRunsOnlyWhileTheLungsMayMove() {
+        #expect(abs(LungsAir.advance(clock: 4, dt: 1.0 / 30, moving: true) - (4 + 1.0 / 30)) < 1e-12)   // one frame
+        #expect(LungsAir.advance(clock: 4, dt: -1, moving: true) == 4)
+        #expect(LungsAir.advance(clock: 4, dt: .nan, moving: true) == 4)
+        #expect(LungsAir.advance(clock: 4, dt: 60, moving: true) <= 4 + LungsAir.maximumStep)
+        // The scene advances the clock with the same rule as the idle turn (Lungs3D.sways).
+        #expect(Lungs3D.sways(reduceMotion: false, paused: false))
+        #expect(!Lungs3D.sways(reduceMotion: false, paused: true))
+        #expect(!Lungs3D.sways(reduceMotion: true, paused: false))
+    }
+
+    // The values the app hands the shader must be the names the shader declares, or the air never shows.
+    @Test func theShaderDeclaresEveryValueTheAppSets() {
+        for key in LungsAir.shaderKeys {
+            #expect(LungsAir.surfaceShader.contains("float \(key);"))
+        }
+        #expect(LungsAir.surfaceShader.contains("#pragma arguments"))
+        #expect(LungsAir.surfaceShader.contains("#pragma body"))
     }
 
     @Test func lungsAreRed() {
