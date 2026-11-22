@@ -3444,13 +3444,12 @@ nonisolated enum LungsMotion {
 }
 
 /// 2026-11-22 (Joel's screen recording): during the 8-second check that learns the user's natural
-/// breathing, the lungs sat empty and still, which looked like a stall. While the app listens they now
-/// show this steady half fill, with the air's wave and bubbles moving, beside a "Breathe naturally" card
-/// and a progress bar. The level is fixed on purpose: nothing is known about the breath yet, so the
-/// lungs do not pretend to follow it. The hold is the one Joel chose (2026-11-22): both hands, elbows on
-/// the ribs; the phone is never placed on the body (2026-11-17).
+/// breathing, nothing said what was happening, which looked like a stall. A "Breathe naturally" card
+/// with a progress bar now shows. The lungs start empty and show only what the breath detector gives
+/// them (a first version showed a fixed half fill with moving bubbles, which looked like breathing when
+/// Joel held his breath). The hold is the one Joel chose (2026-11-22): both hands, elbows on the ribs;
+/// the phone is never placed on the body (2026-11-17).
 nonisolated enum BreathingListening {
-    static let airLevel = 0.5
     static let seconds  = BreathCalibration.seconds
     static let title    = "Breathe naturally"
     static let detail   = "I'm feeling your breathing. Hold your phone in both hands, elbows resting on your ribs."
@@ -3602,8 +3601,11 @@ nonisolated enum BreathingDebugLog {
                    + [f(Double(lungScale)), f(air), "", ""], calendar: calendar)
     }
 
-    static func frameLine(at date: Date, since: Double, target: Double, shown: Double, calendar: Calendar = .current) -> String {
-        row(date, since, "frame", Array(repeating: "", count: 9) + [f(target), f(shown), ""], calendar: calendar)
+    /// `airClock` (in the note) only advances while the air's wave and bubbles move.
+    static func frameLine(at date: Date, since: Double, target: Double, shown: Double, airClock: Double,
+                          calendar: Calendar = .current) -> String {
+        row(date, since, "frame", Array(repeating: "", count: 9) + [f(target), f(shown), "airClock=" + f(airClock, 3)],
+            calendar: calendar)
     }
 
     static func eventLine(at date: Date, since: Double, _ note: String, calendar: Calendar = .current) -> String {
@@ -3659,10 +3661,11 @@ final class BreathingDebugRecorder {
                                            tracker: tracker, lungScale: lungScale))
     }
 
-    func frame(target: Double, shown: Double) {
+    func frame(target: Double, shown: Double, airClock: Double) {
         guard isRecording else { return }
         let now = Date()
-        write(BreathingDebugLog.frameLine(at: now, since: now.timeIntervalSince(started), target: target, shown: shown))
+        write(BreathingDebugLog.frameLine(at: now, since: now.timeIntervalSince(started), target: target, shown: shown,
+                                          airClock: airClock))
     }
 
     func event(_ note: String) {
@@ -3759,12 +3762,7 @@ nonisolated enum Lungs3D {
     /// The breath detector's scale (rest 1.0 to full 1.5) as the lobes' 3D scale: the full amount in
     /// width, half as much in height (as the 2D lungs did), a little in depth. A bad value counts as rest.
     /// The air in the lobes: 0 when breathed out, 1 when full. Reduce Motion gets a steady half-full look.
-    /// While the app listens to the user's natural breathing (calibration) the lungs show the steady
-    /// listening level instead of sitting empty (BreathingListening).
-    static func airLevel(for scale: CGFloat, reduceMotion: Bool, listening: Bool) -> Double {
-        listening ? BreathingListening.airLevel : airLevel(for: scale, reduceMotion: reduceMotion)
-    }
-
+    /// The same while the app listens to the user's natural breathing: only the detector moves it.
     static func airLevel(for scale: CGFloat, reduceMotion: Bool) -> Double {
         if reduceMotion { return 0.5 }
         guard !scale.isNaN else { return 0 }
@@ -3883,7 +3881,7 @@ nonisolated enum Lungs3D {
 /// just under the surface, a glowing rim where the lobe curves away, a highlight drifting up through the
 /// air, and small bubbles rising. Built in code (SceneKit's own shader hook), no image or model file.
 /// The shown level glides toward the breath every frame, so it no longer jumps 20 times a second.
-/// The breath still drives it: rest = no air, full breath = full, a hold holds, Reduce Motion = a steady
+/// The breath still drives it: rest = no air, full breath = full, a hold holds (wave and bubbles stop too), Reduce Motion = a steady
 /// half-full with nothing moving, paused = everything holds still.
 nonisolated enum LungsAir {
     /// Half the height of the soft surface, in scene units (the lobes are about 1.6 tall).
@@ -3892,6 +3890,15 @@ nonisolated enum LungsAir {
     static let easeSeconds = 0.12
     /// The bubbles' clock never jumps more than this in one frame (for example after the app was away).
     static let maximumStep = 0.1
+    /// A frame-to-frame change in the shown level smaller than this counts as still (the glide settling).
+    static let stillChange = 0.001
+
+    /// Joel, 2026-11-22: the wave and bubbles kept moving while he held his breath, which looked like
+    /// breathing. They now move only while the shown air rises or falls.
+    static func airMoves(previous: Double?, shown: Double) -> Bool {
+        guard let previous, previous.isFinite, shown.isFinite else { return false }
+        return abs(shown - previous) >= stillChange
+    }
 
     /// The lowest and highest point of a lobe, where the air starts and where it is full.
     static func heightRange(of mesh: Lungs3D.Mesh) -> (bottom: Float, top: Float) {
@@ -3920,8 +3927,9 @@ nonisolated enum LungsAir {
     /// 1 when the wave, the drifting highlight and the bubbles show; 0 under Reduce Motion.
     static func liveliness(reduceMotion: Bool) -> Float { reduceMotion ? 0 : 1 }
 
-    /// The clock the wave, highlight and bubbles run on. It stands still unless the air is moving, which is
-    /// exactly when the lungs turn (`Lungs3D.sways`): not while paused, not under Reduce Motion.
+    /// The clock the wave, highlight and bubbles run on. It stands still unless the air is moving: the
+    /// scene passes `moving` only while the shown level rises or falls (`airMoves`) and the lungs may move
+    /// (`Lungs3D.sways`: not while paused, not under Reduce Motion).
     static func advance(clock: Double, dt: Double, moving: Bool) -> Double {
         guard moving, dt.isFinite, dt > 0 else { return clock }
         return clock + min(dt, maximumStep)
@@ -4007,7 +4015,7 @@ final class Lungs3DScene {
     /// The lobes' height range (both lobes share it), the air level shown now, and the air's clock.
     private let lobeHeights: (bottom: Float, top: Float)
     private var shownAir: Double?
-    private var airClock = 0.0
+    private(set) var airClock = 0.0
     private var lastFrame: TimeInterval?
 
     init() {
@@ -4082,12 +4090,14 @@ final class Lungs3DScene {
         let dt = lastFrame.map { time - $0 } ?? 0
         lastFrame = time
         let level = LungsAir.shown(previous: shownAir, target: air, dt: dt, reduceMotion: reduceMotion)
+        // 2026-11-22: the wave, highlight and bubbles move only while the shown air rises or falls (and
+        // never while paused or under Reduce Motion), so a held breath looks held.
+        let airMoving = sways && !reduceMotion && LungsAir.airMoves(previous: shownAir, shown: level)
         shownAir = level
+        airClock = LungsAir.advance(clock: airClock, dt: dt, moving: airMoving)
         #if DEBUG
-        BreathingDebugRecorder.shared.frame(target: air, shown: level)
+        BreathingDebugRecorder.shared.frame(target: air, shown: level, airClock: airClock)
         #endif
-        // The air moves exactly when the lungs turn: not while paused, not under Reduce Motion.
-        airClock = LungsAir.advance(clock: airClock, dt: dt, moving: sways)
         setAir(level: level, lively: LungsAir.liveliness(reduceMotion: reduceMotion))
         setSway(sways)
     }
@@ -4207,7 +4217,7 @@ struct LungsView: View {
     let scale: CGFloat
     let ring: Color
     var paused = false
-    /// True while the app learns the user's natural breathing: a steady listening fill (BreathingListening).
+    /// True while the app learns the user's natural breathing (only VoiceOver's wording changes).
     var listening = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -4217,7 +4227,7 @@ struct LungsView: View {
         // 2026-11-21: redrawn up to 30 times a second so the air glides and its bubbles rise; not under
         // Reduce Motion, where the air is a steady half-full and nothing moves.
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
-            Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion, listening: listening), ring: ring,
+            Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion), ring: ring,
                         sways: Lungs3D.sways(reduceMotion: reduceMotion, paused: paused),
                         time: context.date.timeIntervalSinceReferenceDate, reduceMotion: reduceMotion)
         }
@@ -4273,9 +4283,11 @@ final class BreathMotionMonitor: ObservableObject {
         }
     }
 
+    /// The lungs start empty when the app starts listening (Joel, 2026-11-22: never full before a breath).
     func beginCalibration() {
         calibrationSamples.removeAll()
         isCalibrating = true
+        lungScale = LungsMotion.restScale
         #if DEBUG
         BreathingDebugRecorder.shared.event("calibration start")
         #endif

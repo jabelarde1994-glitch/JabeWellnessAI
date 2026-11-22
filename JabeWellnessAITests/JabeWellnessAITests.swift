@@ -2828,31 +2828,72 @@ struct BreathingCoachIdentityTests {
 }
 
 // Joel, 2026-11-22 (screen recording 14:32): while the app learned his natural breathing (the 8-second
-// "Feeling your breathing…" check) the lungs sat empty and still, which looked like the exercise had
-// stalled. While listening they now show a steady, softly moving half fill (the shader's wave and
-// bubbles keep running) and a "Breathe naturally" card with the hold Joel chose (elbows on the ribs).
-// The fill does not pretend to follow the breath: it is the same level whatever the sensor says.
+// "Feeling your breathing…" check) the lungs sat empty with nothing to say what was happening. A
+// "Breathe naturally" card with a progress bar and the hold Joel chose (elbows on the ribs) now shows.
+// Joel, 2026-11-22 (iPhone, 5:05): the first version also showed a fixed half fill with the air's wave and
+// bubbles running, which looked like breathing when he held his breath. The lungs now start empty, show
+// only what the breath detector gives them (as in the guided breathing), and the air moves only when the
+// shown level moves.
 @MainActor
 struct BreathingListeningTests {
 
-    @Test func theLungsAreNotEmptyWhileTheAppListens() {
-        #expect(BreathingListening.airLevel > 0.2 && BreathingListening.airLevel < 0.8)
-        for scale in [LungsMotion.restScale, 1.2, LungsMotion.fullScale, .nan] {
-            #expect(Lungs3D.airLevel(for: scale, reduceMotion: false, listening: true) == BreathingListening.airLevel)
-            #expect(Lungs3D.airLevel(for: scale, reduceMotion: true, listening: true) == BreathingListening.airLevel)
+    @Test func theLungsStartEmptyWhenTheAppStartsListening() throws {
+        let fresh = BreathMotionMonitor()
+        fresh.beginCalibration()
+        #expect(fresh.lungScale == LungsMotion.restScale)
+
+        // Even when an earlier breath on this screen left air in them.
+        let used = BreathMotionMonitor()
+        used.beginCalibration()
+        SyntheticChest.natural().forEach(used.handle)
+        try #require(used.finishCalibration())
+        used.learnsInhale = true
+        SyntheticChest.ramp(start: 8.05, from: 0, to: 1).forEach(used.handle)
+        try #require(used.lungScale > LungsMotion.restScale + 0.1)
+        used.beginCalibration()
+        #expect(used.lungScale == LungsMotion.restScale)
+        #expect(Lungs3D.airLevel(for: used.lungScale, reduceMotion: false) == 0)
+    }
+
+    // No fake fill: before the detector exists, natural breathing during the listen does not move the lungs.
+    @Test func withoutADetectorTheLungsDoNotPretendToBreathe() {
+        let monitor = BreathMotionMonitor()
+        monitor.beginCalibration()
+        let sizes = SyntheticChest.natural().map { monitor.handle($0); return monitor.lungScale }
+        #expect(sizes.allSatisfy { $0 == LungsMotion.restScale })
+    }
+
+    @Test func theAirMovesOnlyWhenTheShownLevelMoves() {
+        #expect(!LungsAir.airMoves(previous: nil, shown: 0.4))
+        #expect(!LungsAir.airMoves(previous: 0.4, shown: 0.4))
+        #expect(!LungsAir.airMoves(previous: 0.4, shown: 0.4 + LungsAir.stillChange / 2))
+        #expect(LungsAir.airMoves(previous: 0.4, shown: 0.45))
+        #expect(LungsAir.airMoves(previous: 0.45, shown: 0.4))
+        #expect(!LungsAir.airMoves(previous: .nan, shown: 0.4))
+        #expect(!LungsAir.airMoves(previous: 0.4, shown: .nan))
+    }
+
+    // The scene itself: empty and still, the wave, highlight and bubbles do not move; breathing in, they do;
+    // in a hold they stop again once the air has settled; under Reduce Motion they never move.
+    @Test func theAirsWaveAndBubblesHoldStillWhenTheBreathHolds() {
+        let scene = Lungs3DScene()
+        var time = 100.0
+        func frame(_ air: Double, _ s: Lungs3DScene, reduceMotion: Bool = false) {
+            s.update(scale: 1, air: air, ring: .systemTeal, sways: true, time: time, reduceMotion: reduceMotion)
+            time += 1.0 / 30
         }
-    }
+        for _ in 0..<60 { frame(0, scene) }                       // two seconds empty and still
+        #expect(scene.airClock == 0)
+        for i in 1...30 { frame(Double(i) / 30, scene) }          // one second breathing in
+        #expect(scene.airClock > 0.5)
+        for _ in 0..<30 { frame(1, scene) }                       // the glide settles
+        let settled = scene.airClock
+        for _ in 0..<90 { frame(1, scene) }                       // a three-second hold
+        #expect(scene.airClock == settled)
 
-    @Test func outsideTheListeningWindowTheAirStillFollowsTheBreath() {
-        #expect(Lungs3D.airLevel(for: LungsMotion.restScale, reduceMotion: false, listening: false) == 0)
-        #expect(Lungs3D.airLevel(for: LungsMotion.fullScale, reduceMotion: false, listening: false) == 1)
-        #expect(Lungs3D.airLevel(for: LungsMotion.fullScale, reduceMotion: true, listening: false) == 0.5)
-    }
-
-    // The bubbles and wave keep moving while listening (the screen is not paused), so the lungs are not still.
-    @Test func theAirKeepsMovingWhileTheAppListens() {
-        #expect(Lungs3D.sways(reduceMotion: false, paused: false))
-        #expect(LungsAir.liveliness(reduceMotion: false) == 1)
+        let calm = Lungs3DScene()
+        for i in 0..<60 { frame(Double(i % 30) / 30, calm, reduceMotion: true) }
+        #expect(calm.airClock == 0)
     }
 
     @Test func theCardSaysWhatToDoAndHowToHoldThePhone() {
@@ -2895,7 +2936,7 @@ struct BreathingDebugLogTests {
         let lines = [
             BreathingDebugLog.sensorLine(at: Date(), since: 0.5, sample: sample, tracker: tracker, lungScale: 1.2, calendar: utc),
             BreathingDebugLog.sensorLine(at: Date(), since: 0.5, sample: sample, tracker: nil, lungScale: 1, calendar: utc),
-            BreathingDebugLog.frameLine(at: Date(), since: 0.5, target: 0.4, shown: 0.35, calendar: utc),
+            BreathingDebugLog.frameLine(at: Date(), since: 0.5, target: 0.4, shown: 0.35, airClock: 1.5, calendar: utc),
             BreathingDebugLog.eventLine(at: Date(), since: 0.5, "phase Inhale", calendar: utc),
         ]
         for line in lines {
@@ -2903,6 +2944,9 @@ struct BreathingDebugLogTests {
             #expect(!line.contains("\n"))
         }
         #expect(BreathingDebugLog.header.hasPrefix("clock,t,kind,"))
+        // The air's clock (wave, highlight, bubbles) is in the frame note, so a hold can be checked as still.
+        #expect(BreathingDebugLog.frameLine(at: Date(), since: 0, target: 1, shown: 1, airClock: 1.5, calendar: utc)
+                    .hasSuffix(",airClock=1.500"))
         #expect(BreathingDebugLog.eventLine(at: Date(), since: 0, "a, b", calendar: utc).contains("a; b"))   // no stray commas
     }
 
@@ -2945,7 +2989,7 @@ struct BreathingDebugLogTests {
         recorder.begin()
         #expect(recorder.isRecording)
         recorder.event("calibration start")
-        recorder.frame(target: 0.5, shown: 0.4)
+        recorder.frame(target: 0.5, shown: 0.4, airClock: 0)
         recorder.end()
         #expect(!recorder.isRecording)
         let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
