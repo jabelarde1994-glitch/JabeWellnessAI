@@ -4751,14 +4751,8 @@ struct BreathingExerciseView: View {
         }
     }
 
-    /// The coach picked on this visit (nothing until the pick); a change is saved and switches at once.
-    private var voiceChoice: Binding<BreathingVoiceChoice?> {
-        Binding(get: { gate.coach },
-                set: { if let coach = $0 { savedVoice = coach.rawValue } })
-    }
-
-    /// The Voice switch and, once a coach is picked, the Alex/Jabe switch. There is no start button
-    /// (round 4, item 2): picking a coach starts the talk.
+    /// The Voice on/off switch. The coach is chosen once, on the pick card (Box Breathing "Who would you
+    /// like to breathe with?"); there is no Alex/Jabe switch after the pick (Joel, 2026-11-22).
     private var controls: some View {
         HStack(spacing: 12) {
             Toggle(isOn: $voiceEnabled) {
@@ -4768,15 +4762,6 @@ struct BreathingExerciseView: View {
             .fixedSize()
             .tint(.teal)
             .accessibilityIdentifier("breathingVoiceToggle")
-            if gate.isOpen {
-                Picker("Voice", selection: voiceChoice) {
-                    ForEach(BreathingVoiceChoice.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 150)
-                .disabled(!voiceEnabled)
-                .accessibilityIdentifier("breathingVoiceChoice")
-            }
         }
     }
 
