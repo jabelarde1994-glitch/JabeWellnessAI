@@ -3085,3 +3085,76 @@ struct BreathingTimeRingTests {
         #expect(BreathingListening.timeLeftLabel(secondsLeft: 0) == "Done")
     }
 }
+
+// Joel, 2026-11-22 (phone test): tilting the phone pumped the air with no breath, so the tilt sensing cheats.
+// It is switched off behind one constant (the code stays). With it off, the lungs follow the coach's timer:
+// fill on "Breathe in", stay full on the hold, empty on "Breathe out", stay empty on the hold.
+struct BreathSensingOffTests {
+
+    @Test func tiltSensingIsOffInTheApp() {
+        #expect(BreathSensing.tiltEnabled == false)
+        #expect(!BreathSensing.showsBetaChip)
+        #expect(!BreathSensing.listensFirst)          // no 8-second listen when nothing is sensed
+    }
+
+    // With sensing off nothing can be "not detected", so the session never pauses for a missing breath.
+    @Test func withSensingOffEveryPhaseCountsAsBreathed() {
+        #expect(BreathSensing.breathDetected(watched: false, tiltEnabled: false))
+        #expect(BreathSensing.breathDetected(watched: true, tiltEnabled: false))
+        #expect(!BreathSensing.breathDetected(watched: false, tiltEnabled: true))   // the old path is unchanged
+        #expect(BreathSensing.breathDetected(watched: true, tiltEnabled: true))
+    }
+
+    @Test func aTimerSessionRunsEveryCycleWithoutPausing() {
+        var coach = BreathingCoach()
+        var finished = false
+        for _ in 0..<(BreathingCueScript.cycles * 4) {
+            for phase in BreathingPhase.allCases {
+                let action = coach.phaseEnded(phase, breathDetected: BreathSensing.breathDetected(watched: false, tiltEnabled: false))
+                #expect(action != .pause)
+                if action == .finished { finished = true; break }
+            }
+            if finished { break }
+        }
+        #expect(finished)
+        #expect(coach.pauses == 0)
+        #expect(coach.countsForStreak)
+    }
+
+    @Test func theLungsFollowTheTimerThroughABox() {
+        let rest = LungsMotion.restScale, full = LungsMotion.fullScale, d = Double(BreathingPhase.inhale.seconds)
+        #expect(TimerLungs.scale(phase: nil, elapsed: 1) == rest)
+        #expect(TimerLungs.scale(phase: .inhale, elapsed: 0) == rest)
+        #expect(abs(TimerLungs.scale(phase: .inhale, elapsed: d / 2) - (rest + full) / 2) < 1e-9)
+        #expect(TimerLungs.scale(phase: .inhale, elapsed: d) == full)
+        #expect(TimerLungs.scale(phase: .inhale, elapsed: d + 5) == full)
+        #expect(TimerLungs.scale(phase: .holdAfterInhale, elapsed: 1) == full)
+        #expect(TimerLungs.scale(phase: .exhale, elapsed: 0) == full)
+        #expect(TimerLungs.scale(phase: .exhale, elapsed: d) == rest)
+        #expect(TimerLungs.scale(phase: .holdAfterExhale, elapsed: 1) == rest)
+        #expect(TimerLungs.scale(phase: .inhale, elapsed: -1) == rest)
+        #expect(TimerLungs.scale(phase: .inhale, elapsed: .nan) == rest)
+        #expect(TimerLungs.scale(phase: .exhale, elapsed: .nan) == full)
+    }
+
+    // 30 frames a second through one whole box: smooth, never outside rest...full, no jump between phases.
+    @Test func theTimerLungsMoveSmoothly() {
+        var previous = TimerLungs.scale(phase: .inhale, elapsed: 0)
+        for phase in BreathingPhase.allCases {
+            for frame in 0...(phase.seconds * 30) {
+                let value = TimerLungs.scale(phase: phase, elapsed: Double(frame) / 30)
+                #expect(abs(value - previous) < 0.03)
+                #expect(value >= LungsMotion.restScale && value <= LungsMotion.fullScale)
+                previous = value
+            }
+        }
+    }
+
+    // The coach must not claim to feel the breath when nothing is sensed.
+    @Test func theOpeningLineMakesNoSensingClaim() {
+        let line = BreathingCueScript.timerBegin.lowercased()
+        #expect(line == "let's take a slow breath in together.")
+        for claim in ["feel", "follow", "sense", "detect"] { #expect(!line.contains(claim)) }
+        #expect(BreathingCueScript.allSpokenLines(name: nil).contains(BreathingCueScript.timerBegin))
+    }
+}

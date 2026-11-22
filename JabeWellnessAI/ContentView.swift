@@ -2725,6 +2725,8 @@ nonisolated enum BreathingCueScript {
     static let calibrate         = "Now breathe in and out naturally, and I'll follow along with you."
     static let calibrateAgain    = "I couldn't quite feel your breathing yet, and that's okay. Let's try once more. Hold your phone gently and still, and breathe in and out naturally."
     static let letsBegin         = "Lovely, I can feel your breathing. Let's take a slow breath in together."
+    /// 2026-11-22, sensing off (BreathSensing): the opening line makes no claim to feel the breath.
+    static let timerBegin        = "Let's take a slow breath in together."
     static let pause             = "Whenever you're ready, breathe in with me."
     static let congratulations   = "Wonderful, you've completed your breathing for today. Thank you for taking this time for yourself."
     static let anotherRound      = "Would you like to do another round?"
@@ -2765,7 +2767,7 @@ nonisolated enum BreathingCueScript {
     /// Every line Alex can say, for the tests and the task log.
     static func allSpokenLines(name: String?) -> [String] {
         [opening(name: name), opening(name: nil), opening(name: name, coach: .jabe), thanks, readyQuestion, readyAgain, declined, settle, calibrate,
-         calibrateAgain, letsBegin, pause, congratulations, anotherRound, anotherRoundAgain, goAgain, goodbye,
+         calibrateAgain, letsBegin, timerBegin, pause, congratulations, anotherRound, anotherRoundAgain, goAgain, goodbye,
          noMotionSensor, cannotHear(permissionRefused: true), cannotHear(permissionRefused: false)]
             + BreathingPhase.allCases.map(cue(for:))
     }
@@ -3425,6 +3427,42 @@ nonisolated struct BreathPhaseWatch {
 
     mutating func observe(_ breath: Breath) {
         if let expected = phase.expectedBreath, breath == expected { detected = true }
+    }
+}
+
+/// Joel, 2026-11-22 (phone test): tilting the phone pumped the air with no breath, so the tilt sensing
+/// cheats. It is switched off here, in one place, until a real method is proven (the camera and
+/// ultrasonic spikes). The detector code is kept, not deleted: set `tiltEnabled` to true to bring the old
+/// path back (the 8-second listen, the BETA chip, pauses when no breath is seen, lungs driven by the tilt).
+/// With it off, Breathing is timer-guided: the lungs follow the coach's count (TimerLungs), nothing is
+/// sensed, and the motion sensor is never started.
+nonisolated enum BreathSensing {
+    static let tiltEnabled = false
+
+    static var showsBetaChip: Bool { tiltEnabled }
+    static var listensFirst: Bool { tiltEnabled }
+
+    /// What the coach is told at the end of a breathing phase. With sensing off nothing can be missed, so
+    /// every phase counts and the session never pauses.
+    static func breathDetected(watched: Bool, tiltEnabled: Bool = BreathSensing.tiltEnabled) -> Bool {
+        tiltEnabled ? watched : true
+    }
+}
+
+/// With sensing off, the lungs follow the coach's timer: they fill over "Breathe in", stay full on the
+/// hold, empty over "Breathe out", stay empty on the hold, easing in and out of each move.
+nonisolated enum TimerLungs {
+    static func scale(phase: BreathingPhase?, elapsed: Double) -> CGFloat {
+        let rest = LungsMotion.restScale, full = LungsMotion.fullScale
+        guard let phase else { return rest }
+        let x = elapsed.isFinite ? min(1, max(0, elapsed / Double(phase.seconds))) : 0
+        let eased = CGFloat(x * x * (3 - 2 * x))
+        switch phase {
+        case .inhale:          return rest + (full - rest) * eased
+        case .holdAfterInhale: return full
+        case .exhale:          return full - (full - rest) * eased
+        case .holdAfterExhale: return rest
+        }
     }
 }
 
@@ -4746,6 +4784,7 @@ struct BreathingExerciseView: View {
     @State private var isActive       = true
     @State private var phaseStep      = 0      // bumps on every phase change; drives the haptic pulse
     @State private var currentPhase: BreathingPhase?
+    @State private var phaseStartedAt = Date()   // when currentPhase began (the timer-guided lungs)
     @State private var phaseWatch: BreathPhaseWatch?
     @State private var awaitingResume = false
     @State private var coach          = BreathingCoach()
@@ -4914,7 +4953,7 @@ struct BreathingExerciseView: View {
         VStack(spacing: BreathingLayout.columnSpacing) {
             Spacer()
             VStack(spacing: 8) {
-                betaChip
+                if BreathSensing.showsBetaChip { betaChip }
                 if let since = calibratingSince {
                     listeningCard(since: since)
                 } else {
@@ -4926,9 +4965,19 @@ struct BreathingExerciseView: View {
                 rewardCard(height: BreathingLayout.visualFrame(for: size))
             } else {
                 // Drawn at the full-size frame, which is the room the layout reserves for the full-size lungs.
-                LungsView(size: size, scale: motion.lungScale,
-                          ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal,
-                          paused: stage == .paused, listening: calibratingSince != nil)
+                if BreathSensing.tiltEnabled {
+                    LungsView(size: size, scale: motion.lungScale,
+                              ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal,
+                              paused: stage == .paused, listening: calibratingSince != nil)
+                } else {
+                    // Sensing off: the lungs follow the coach's count.
+                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                        LungsView(size: size,
+                                  scale: TimerLungs.scale(phase: stage == .running ? currentPhase : nil,
+                                                          elapsed: context.date.timeIntervalSince(phaseStartedAt)),
+                                  ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal)
+                    }
+                }
             }
             VStack(spacing: 8) {
                 Text("Box Breathing").font(.headline)
@@ -5276,6 +5325,18 @@ struct BreathingExerciseView: View {
     private func startExercise(_ thisRun: Int) {
         guard run == thisRun, isActive else { return }
         stopListening()                                  // the mic is never open during the exercise
+        guard BreathSensing.listensFirst else {
+            // Sensing off: no listen, no motion sensor; straight into the timer-guided breaths.
+            stage   = .settling
+            caption = quoted([BreathingCueScript.timerBegin])
+            say([BreathingCueScript.timerBegin], thisRun) {
+                guard stage == .settling else { return }
+                stage   = .running
+                caption = ""
+                runPhase(0, thisRun)
+            }
+            return
+        }
         guard motion.isAvailable else { endGently(BreathingCueScript.noMotionSensor); return }
         stage = .settling
         motion.start()
@@ -5318,6 +5379,7 @@ struct BreathingExerciseView: View {
         guard run == thisRun, isActive, stage == .running, index < phases.count else { return }
         let current = phases[index]
         currentPhase        = current
+        phaseStartedAt      = Date()
         phaseStep          += 1
         motion.isPaused     = false
         motion.learnsInhale = current == .inhale
@@ -5337,7 +5399,7 @@ struct BreathingExerciseView: View {
         if voiceEnabled { guide.speakOnBeat(BreathingCueScript.cue(for: current)) }
         after(Double(current.seconds), thisRun) {
             guard stage == .running else { return }
-            switch coach.phaseEnded(current, breathDetected: phaseWatch?.detected ?? false) {
+            switch coach.phaseEnded(current, breathDetected: BreathSensing.breathDetected(watched: phaseWatch?.detected ?? false)) {
             case .nextPhase: runPhase(index + 1, thisRun)
             case .nextCycle: runPhase(0, thisRun)
             case .finished:  finish()
@@ -5416,7 +5478,7 @@ struct BreathingExerciseView: View {
         sessionDone = false
         newBadge    = nil
         stage       = .settling
-        motion.start()
+        if BreathSensing.tiltEnabled { motion.start() }
         caption = quoted([BreathingCueScript.goAgain])
         say([BreathingCueScript.goAgain], thisRun) {
             guard stage == .settling else { return }
