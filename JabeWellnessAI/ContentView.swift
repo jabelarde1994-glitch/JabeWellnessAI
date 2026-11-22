@@ -3453,6 +3453,27 @@ nonisolated enum BreathingListening {
     static let seconds  = BreathCalibration.seconds
     static let title    = "Breathe naturally"
     static let detail   = "I'm feeling your breathing. Hold your phone in both hands, elbows resting on your ribs. The lungs follow you from your first breath in."
+
+    // The time ring (Joel, 2026-11-22): our own design in the app's teal, counting down the listen.
+    static let majorTicks     = 8           // one per second
+    static let ticksPerSecond = 5
+    static var tickCount: Int { majorTicks * ticksPerSecond }
+    static func isMajorTick(_ index: Int) -> Bool { index % ticksPerSecond == 0 }
+
+    /// Whole seconds left, rounded up (7.8 s left reads 8). Never below 0 or above the full time.
+    static func secondsLeft(elapsed: Double) -> Int {
+        Int((seconds * fractionLeft(elapsed: elapsed)).rounded(.up))
+    }
+
+    /// The share of the listen still to go, from 1 (just started) to 0 (done).
+    static func fractionLeft(elapsed: Double) -> Double {
+        guard elapsed.isFinite else { return 1 }
+        return min(1, max(0, (seconds - elapsed) / seconds))
+    }
+
+    static func timeLeftLabel(secondsLeft: Int) -> String {
+        secondsLeft <= 0 ? "Done" : "\(secondsLeft) \(secondsLeft == 1 ? "second" : "seconds") left"
+    }
 }
 
 /// Round 5, item 1: every spoken answer in Breathing goes through the chat's SafetyChecker before
@@ -4243,6 +4264,48 @@ struct LungsView: View {
     }
 }
 
+/// The listening countdown (Joel, 2026-11-22): a teal ring that empties over the 8 seconds, stopwatch-style
+/// tick marks around it (a long one per second), and the whole seconds left in the middle. Drawn in SwiftUI.
+struct BreathingTimeRing: View {
+    let start: Date
+    var size: CGFloat = 64
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+            let elapsed = context.date.timeIntervalSince(start)
+            let left = BreathingListening.fractionLeft(elapsed: elapsed)
+            let seconds = BreathingListening.secondsLeft(elapsed: elapsed)
+            ZStack {
+                ForEach(0..<BreathingListening.tickCount, id: \.self) { index in
+                    let major = BreathingListening.isMajorTick(index)
+                    Capsule()
+                        .fill(Color.secondary.opacity(major ? 0.7 : 0.35))
+                        .frame(width: major ? 2 : 1, height: major ? 6 : 3)
+                        .offset(y: -size / 2 + (major ? 3 : 1.5))
+                        .rotationEffect(.degrees(Double(index) / Double(BreathingListening.tickCount) * 360))
+                }
+                Circle()
+                    .stroke(Color.teal.opacity(0.18), lineWidth: 5)
+                    .padding(10)
+                Circle()
+                    .trim(from: 0, to: left)
+                    .stroke(Color.teal, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .padding(10)
+                Text("\(seconds)")
+                    .font(.system(size: size * 0.3, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.teal)
+            }
+            .frame(width: size, height: size)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Time left")
+            .accessibilityValue(BreathingListening.timeLeftLabel(secondsLeft: seconds))
+            .accessibilityIdentifier("breathingTimeRing")
+        }
+    }
+}
+
 /// Reads the phone's tilt 20 times a second during the exercise. CoreMotion device motion needs no
 /// permission prompt; readings stay in memory for the session and are never stored or sent.
 /// Calibration samples one natural cycle; after that every reading feeds the BreathTracker, whose
@@ -4882,23 +4945,19 @@ struct BreathingExerciseView: View {
     /// 2026-11-22: shown while the app learns the user's natural breathing (it replaced the bare "Feeling
     /// your breathing…" line), with a bar that fills over the listening seconds.
     private func listeningCard(since start: Date) -> some View {
-        VStack(spacing: 6) {
-            Text(BreathingListening.title).font(.subheadline).fontWeight(.semibold)
-            Text(BreathingListening.detail)
-                .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            ProgressView(timerInterval: start...start.addingTimeInterval(BreathingListening.seconds), countsDown: false) {
-                EmptyView()
-            } currentValueLabel: {
-                EmptyView()
+        HStack(alignment: .center, spacing: 14) {
+            BreathingTimeRing(start: start)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(BreathingListening.title).font(.subheadline).fontWeight(.semibold)
+                Text(BreathingListening.detail)
+                    .font(.footnote).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .tint(.teal)
-            .frame(maxWidth: 200)
-            .accessibilityHidden(true)
+            .accessibilityElement(children: .combine)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.1)))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("breathingListening")
     }
 

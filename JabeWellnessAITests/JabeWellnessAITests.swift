@@ -3037,3 +3037,51 @@ struct BreathingDebugLogTests {
     }
 }
 #endif
+
+// Joel, 2026-11-22: the listening bar becomes a time ring (our own design, the app's teal) with tick marks,
+// counting down the 8 seconds and showing the time left.
+struct BreathingTimeRingTests {
+
+    @Test func showsWholeSecondsLeftCountingDownFromEight() {
+        #expect(BreathingListening.seconds == 8)
+        #expect(BreathingListening.secondsLeft(elapsed: 0) == 8)
+        #expect(BreathingListening.secondsLeft(elapsed: 0.2) == 8)        // 7.8 s left still reads 8
+        #expect(BreathingListening.secondsLeft(elapsed: 1) == 7)
+        #expect(BreathingListening.secondsLeft(elapsed: 4.5) == 4)
+        #expect(BreathingListening.secondsLeft(elapsed: 7.99) == 1)
+        #expect(BreathingListening.secondsLeft(elapsed: 8) == 0)
+        #expect(BreathingListening.secondsLeft(elapsed: 30) == 0)          // never negative
+        #expect(BreathingListening.secondsLeft(elapsed: -2) == 8)          // a clock step back never adds time
+        #expect(BreathingListening.secondsLeft(elapsed: .nan) == 8)
+    }
+
+    @Test func theRingEmptiesSmoothlyAsTimeRunsOut() {
+        #expect(BreathingListening.fractionLeft(elapsed: 0) == 1)
+        #expect(BreathingListening.fractionLeft(elapsed: 2) == 0.75)
+        #expect(BreathingListening.fractionLeft(elapsed: 4) == 0.5)
+        #expect(BreathingListening.fractionLeft(elapsed: 8) == 0)
+        #expect(BreathingListening.fractionLeft(elapsed: 9) == 0)
+        #expect(BreathingListening.fractionLeft(elapsed: -1) == 1)
+        #expect(BreathingListening.fractionLeft(elapsed: .nan) == 1)
+        var previous = 1.0
+        for step in 1...80 {
+            let value = BreathingListening.fractionLeft(elapsed: Double(step) / 10)
+            #expect(value <= previous && previous - value <= 0.0126)
+            previous = value
+        }
+    }
+
+    // One tick per second plus minor ticks between, like a stopwatch face.
+    @Test func theRingHasATickForEverySecond() {
+        #expect(BreathingListening.majorTicks == 8)
+        #expect(BreathingListening.ticksPerSecond == 5)
+        #expect(BreathingListening.tickCount == 40)
+        #expect(BreathingListening.isMajorTick(0) && BreathingListening.isMajorTick(5) && !BreathingListening.isMajorTick(3))
+    }
+
+    @Test func voiceOverHearsTheTimeLeft() {
+        #expect(BreathingListening.timeLeftLabel(secondsLeft: 8) == "8 seconds left")
+        #expect(BreathingListening.timeLeftLabel(secondsLeft: 1) == "1 second left")
+        #expect(BreathingListening.timeLeftLabel(secondsLeft: 0) == "Done")
+    }
+}
