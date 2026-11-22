@@ -3452,7 +3452,7 @@ nonisolated enum LungsMotion {
 nonisolated enum BreathingListening {
     static let seconds  = BreathCalibration.seconds
     static let title    = "Breathe naturally"
-    static let detail   = "I'm feeling your breathing. Hold your phone in both hands, elbows resting on your ribs."
+    static let detail   = "I'm feeling your breathing. Hold your phone in both hands, elbows resting on your ribs. The lungs follow you from your first breath in."
 }
 
 /// Round 5, item 1: every spoken answer in Breathing goes through the chat's SafetyChecker before
@@ -3756,7 +3756,8 @@ nonisolated enum Lungs3D {
     static let swayDegrees: Double    = 14
     static let swaySeconds: Double    = 5
 
-    /// The lungs turn gently unless the exercise is paused (they hold still) or Reduce Motion is on.
+    /// The lungs may turn unless the exercise is paused (they hold still) or Reduce Motion is on. Since
+    /// 2026-11-22 the scene turns them only while the air also moves (`Lungs3DScene.update`).
     static func sways(reduceMotion: Bool, paused: Bool) -> Bool { !reduceMotion && !paused }
 
     /// The breath detector's scale (rest 1.0 to full 1.5) as the lobes' 3D scale: the full amount in
@@ -4017,6 +4018,8 @@ final class Lungs3DScene {
     private var shownAir: Double?
     private(set) var airClock = 0.0
     private var lastFrame: TimeInterval?
+    /// Whether the slow turn is running now.
+    var isTurning: Bool { turntable.action(forKey: Self.swayKey) != nil }
 
     init() {
         lobeHeights = LungsAir.heightRange(of: Lungs3D.lobeMesh(.viewerLeft))
@@ -4075,7 +4078,7 @@ final class Lungs3DScene {
 
     /// Called on every SwiftUI update and every animation frame (`time`): the breath scale (eased over
     /// 0.12 s, as the 2D lungs were), the air (gliding toward the breath's level), the colours (the 30-day
-    /// reward theme), and whether the idle turn runs.
+    /// reward theme), and whether the slow turn runs (only while the air moves).
     func update(scale: CGFloat, air: Double, ring: UIColor, sways: Bool, time: TimeInterval, reduceMotion: Bool) {
         let target = Lungs3D.lobeScale(for: scale)
         if target != lastScale {
@@ -4099,7 +4102,8 @@ final class Lungs3DScene {
         BreathingDebugRecorder.shared.frame(target: air, shown: level, airClock: airClock)
         #endif
         setAir(level: level, lively: LungsAir.liveliness(reduceMotion: reduceMotion))
-        setSway(sways)
+        // Joel, 2026-11-22: the slow turn also runs only while the air moves, so still lungs look still.
+        setSway(airMoving)
     }
 
     private func setAir(level: Double, lively: Float) {
@@ -4109,7 +4113,7 @@ final class Lungs3DScene {
         for (key, value) in values { lobeMaterial.setValue(NSNumber(value: value), forKey: key) }
     }
 
-    /// Paused or Reduce Motion: the turn stops where it is (nothing snaps). Resumed: it carries on.
+    /// Air still, paused or Reduce Motion: the turn stops where it is (nothing snaps). Air moving: it carries on.
     private func setSway(_ on: Bool) {
         let running = turntable.action(forKey: Self.swayKey) != nil
         if on && !running {

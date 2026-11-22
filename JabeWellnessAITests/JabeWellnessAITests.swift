@@ -2896,6 +2896,39 @@ struct BreathingListeningTests {
         #expect(calm.airClock == 0)
     }
 
+    // Joel, 2026-11-22 (option C): the slow turn of the 3D lungs also read as movement while he held still.
+    // It now runs only while the air rises or falls: never during the listen (empty and still), never in a
+    // hold once the air has settled, never under Reduce Motion or while paused.
+    @Test func theLungsTurnOnlyWhileTheAirMoves() {
+        var time = 200.0
+        func frame(_ air: Double, _ s: Lungs3DScene, sways: Bool = true, reduceMotion: Bool = false) {
+            s.update(scale: 1, air: air, ring: .systemTeal, sways: sways, time: time, reduceMotion: reduceMotion)
+            time += 1.0 / 30
+        }
+        let scene = Lungs3DScene()
+        for _ in 0..<240 { frame(0, scene) }                       // the 8-second listen: empty and still
+        #expect(!scene.isTurning)
+        for i in 1...30 { frame(Double(i) / 30, scene) }          // breathing in
+        #expect(scene.isTurning)
+        for _ in 0..<30 { frame(1, scene) }                       // the air settles, then a hold
+        #expect(!scene.isTurning)
+        for _ in 0..<60 { frame(1, scene) }
+        #expect(!scene.isTurning)
+
+        let calm = Lungs3DScene()
+        for i in 0..<60 { frame(Double(i % 30) / 30, calm, sways: false, reduceMotion: true) }
+        #expect(!calm.isTurning)
+        let paused = Lungs3DScene()
+        for i in 0..<60 { frame(Double(i % 30) / 30, paused, sways: false) }
+        #expect(!paused.isTurning)
+    }
+
+    // Option C: no fill from a guessed direction during the listen, and the card says when the lungs start.
+    @Test func theCardSaysTheLungsFollowFromTheFirstBreathIn() {
+        #expect(BreathingListening.detail.contains("elbows resting on your ribs"))
+        #expect(BreathingListening.detail.contains("first breath in"))
+    }
+
     @Test func theCardSaysWhatToDoAndHowToHoldThePhone() {
         #expect(BreathingListening.title == "Breathe naturally")
         #expect(BreathingListening.detail.contains("both hands"))
