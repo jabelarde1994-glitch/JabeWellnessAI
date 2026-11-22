@@ -2826,3 +2826,137 @@ struct BreathingCoachIdentityTests {
         }
     }
 }
+
+// Joel, 2026-11-22 (screen recording 14:32): while the app learned his natural breathing (the 8-second
+// "Feeling your breathing…" check) the lungs sat empty and still, which looked like the exercise had
+// stalled. While listening they now show a steady, softly moving half fill (the shader's wave and
+// bubbles keep running) and a "Breathe naturally" card with the hold Joel chose (elbows on the ribs).
+// The fill does not pretend to follow the breath: it is the same level whatever the sensor says.
+@MainActor
+struct BreathingListeningTests {
+
+    @Test func theLungsAreNotEmptyWhileTheAppListens() {
+        #expect(BreathingListening.airLevel > 0.2 && BreathingListening.airLevel < 0.8)
+        for scale in [LungsMotion.restScale, 1.2, LungsMotion.fullScale, .nan] {
+            #expect(Lungs3D.airLevel(for: scale, reduceMotion: false, listening: true) == BreathingListening.airLevel)
+            #expect(Lungs3D.airLevel(for: scale, reduceMotion: true, listening: true) == BreathingListening.airLevel)
+        }
+    }
+
+    @Test func outsideTheListeningWindowTheAirStillFollowsTheBreath() {
+        #expect(Lungs3D.airLevel(for: LungsMotion.restScale, reduceMotion: false, listening: false) == 0)
+        #expect(Lungs3D.airLevel(for: LungsMotion.fullScale, reduceMotion: false, listening: false) == 1)
+        #expect(Lungs3D.airLevel(for: LungsMotion.fullScale, reduceMotion: true, listening: false) == 0.5)
+    }
+
+    // The bubbles and wave keep moving while listening (the screen is not paused), so the lungs are not still.
+    @Test func theAirKeepsMovingWhileTheAppListens() {
+        #expect(Lungs3D.sways(reduceMotion: false, paused: false))
+        #expect(LungsAir.liveliness(reduceMotion: false) == 1)
+    }
+
+    @Test func theCardSaysWhatToDoAndHowToHoldThePhone() {
+        #expect(BreathingListening.title == "Breathe naturally")
+        #expect(BreathingListening.detail.contains("both hands"))
+        #expect(BreathingListening.detail.contains("elbows"))
+        #expect(!BreathingListening.detail.contains("chest"))       // 2026-11-17: never on the body
+        #expect(BreathingListening.seconds == BreathCalibration.seconds)
+    }
+
+    @Test func voiceOverHearsThatTheAppIsListening() {
+        #expect(Lungs3D.accessibilityValue(for: LungsMotion.restScale, listening: true) == "listening to your breathing")
+        #expect(Lungs3D.accessibilityValue(for: LungsMotion.restScale, listening: false) == "at rest")
+        #expect(Lungs3D.accessibilityValue(for: LungsMotion.fullScale, listening: false) == "breathing in")
+    }
+}
+
+#if DEBUG
+// Test builds only (compiled out of Release): a timestamped log of what the sensor saw and what the lungs
+// showed, so Joel can line it up against his own breaths on a real iPhone.
+@MainActor
+struct BreathingDebugLogTests {
+
+    private var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
+        return calendar
+    }
+
+    @Test func timestampsAreClockTimeToTheMillisecond() {
+        let date = Date(timeIntervalSince1970: 3_723.456)          // 01:02:03.456 UTC
+        #expect(BreathingDebugLog.clock(date, calendar: utc) == "01:02:03.456")
+    }
+
+    @Test func everyLineHasTheHeadersColumns() throws {
+        let columns = BreathingDebugLog.header.split(separator: ",", omittingEmptySubsequences: false).count
+        let sample = BreathMotionSample(time: 1, gravity: SIMD3(0, 0.01, -1), userAcceleration: 0.004)
+        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
+        tracker.add(sample, learnInhale: false)
+        let lines = [
+            BreathingDebugLog.sensorLine(at: Date(), since: 0.5, sample: sample, tracker: tracker, lungScale: 1.2, calendar: utc),
+            BreathingDebugLog.sensorLine(at: Date(), since: 0.5, sample: sample, tracker: nil, lungScale: 1, calendar: utc),
+            BreathingDebugLog.frameLine(at: Date(), since: 0.5, target: 0.4, shown: 0.35, calendar: utc),
+            BreathingDebugLog.eventLine(at: Date(), since: 0.5, "phase Inhale", calendar: utc),
+        ]
+        for line in lines {
+            #expect(line.split(separator: ",", omittingEmptySubsequences: false).count == columns)
+            #expect(!line.contains("\n"))
+        }
+        #expect(BreathingDebugLog.header.hasPrefix("clock,t,kind,"))
+        #expect(BreathingDebugLog.eventLine(at: Date(), since: 0, "a, b", calendar: utc).contains("a; b"))   // no stray commas
+    }
+
+    // The raw tilt and the smoothed level come straight from the tracker, in degrees, beside its lungStep
+    // and the lungs' size and air; during calibration (no tracker yet) those fields are blank.
+    @Test func sensorLinesCarryTheTrackersValues() throws {
+        let profile = try #require(SyntheticChest.profile)
+        var tracker = BreathTracker(profile: profile)
+        let r = 0.5 * Double.pi / 180
+        let sample = BreathMotionSample(time: 1, gravity: SIMD3(0, sin(r), -cos(r)), userAcceleration: 0.004)
+        tracker.add(sample, learnInhale: false)
+        #expect(abs(tracker.tilt - (sample.gravity * profile.axis).sum()) < 1e-12)
+        #expect(tracker.smoothedLevel == tracker.tilt)                  // the first reading starts the smoothing
+        let line = BreathingDebugLog.sensorLine(at: Date(timeIntervalSince1970: 0), since: 2.25, sample: sample,
+                                                tracker: tracker, lungScale: 1.25, calendar: utc)
+        let fields = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        let header = BreathingDebugLog.header.split(separator: ",").map(String.init)
+        func field(_ name: String) -> String { header.firstIndex(of: name).map { fields[$0] } ?? "missing" }
+        #expect(field("clock") == "00:00:00.000")
+        #expect(field("t") == "2.250")
+        #expect(field("kind") == "sensor")
+        #expect(abs((Double(field("tilt_deg")) ?? 0) - tracker.tilt * 180 / .pi) < 1e-4)
+        #expect(field("lungStep") == String(format: "%.4f", tracker.lungStep))
+        #expect(field("lungScale") == "1.2500")
+        #expect(field("air") == "0.5000")
+
+        let calibrating = BreathingDebugLog.sensorLine(at: Date(), since: 0, sample: sample, tracker: nil, lungScale: 1, calendar: utc)
+        let blank = calibrating.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        #expect(blank[header.firstIndex(of: "tilt_deg") ?? 0] == "")
+        #expect(blank[header.firstIndex(of: "gy") ?? 0] != "")
+    }
+
+    @Test func theRecorderWritesOneFilePerSession() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = BreathingDebugRecorder(directory: folder, echo: false)
+        #expect(!recorder.isRecording)
+        recorder.event("ignored before begin")
+        recorder.begin()
+        #expect(recorder.isRecording)
+        recorder.event("calibration start")
+        recorder.frame(target: 0.5, shown: 0.4)
+        recorder.end()
+        #expect(!recorder.isRecording)
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(files.count == 1)
+        let name = try #require(files.first)
+        #expect(name.hasPrefix("breathing-") && name.hasSuffix(".csv"))
+        let text = try String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
+        let lines = text.split(separator: "\n")
+        #expect(lines.first.map(String.init) == BreathingDebugLog.header)
+        #expect(lines.count == 5)                                       // header, begin, event, frame, end
+        #expect(!text.contains("ignored before begin"))
+    }
+}
+#endif

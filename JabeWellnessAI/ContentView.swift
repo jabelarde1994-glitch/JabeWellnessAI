@@ -3278,6 +3278,10 @@ nonisolated struct BreathTracker {
     /// How far the latest reading moved the lungs, as a share of a full breath: positive is in, negative
     /// is out, 0 when they hold (no movement yet, the direction of "in" unknown, or the phone handled).
     private(set) var lungStep = 0.0
+    /// The latest raw reading along the breathing axis (before smoothing). Read only by the DEBUG breath log.
+    private(set) var tilt = 0.0
+    /// The smoothed tilt the detector works on (nil before the first reading). Read only by the DEBUG breath log.
+    var smoothedLevel: Double? { level }
     private var anchor = 0.0                 // where the current breath began (its turning point)
     private var shown: Double?               // the tilt the lungs show now; nil = not following yet
 
@@ -3323,6 +3327,7 @@ nonisolated struct BreathTracker {
         let dt = lastTime.map { max(0, sample.time - $0) } ?? 0
         lastTime = sample.time
         let x = (sample.gravity * profile.axis).sum()
+        tilt = x
         let current = level.map { $0 + (x - $0) * BreathMath.alpha(dt: dt, tau: Self.smoothingSeconds) } ?? x
         let isFirst = level == nil
         level = current
@@ -3438,6 +3443,19 @@ nonisolated enum LungsMotion {
     }
 }
 
+/// 2026-11-22 (Joel's screen recording): during the 8-second check that learns the user's natural
+/// breathing, the lungs sat empty and still, which looked like a stall. While the app listens they now
+/// show this steady half fill, with the air's wave and bubbles moving, beside a "Breathe naturally" card
+/// and a progress bar. The level is fixed on purpose: nothing is known about the breath yet, so the
+/// lungs do not pretend to follow it. The hold is the one Joel chose (2026-11-22): both hands, elbows on
+/// the ribs; the phone is never placed on the body (2026-11-17).
+nonisolated enum BreathingListening {
+    static let airLevel = 0.5
+    static let seconds  = BreathCalibration.seconds
+    static let title    = "Breathe naturally"
+    static let detail   = "I'm feeling your breathing. Hold your phone in both hands, elbows resting on your ribs."
+}
+
 /// Round 5, item 1: every spoken answer in Breathing goes through the chat's SafetyChecker before
 /// anything else. The text is only held in memory for this check and never stored. A match returns the
 /// chat's own crisis response with the help lines for the user's region (988 only for the US, Canada
@@ -3545,6 +3563,119 @@ nonisolated enum BreathingDebug {
         answers(from: raw).map { $0 == "follow" }
     }
 }
+
+/// TEST BUILDS ONLY, compiled out of Release (2026-11-22). A timestamped record of what the motion
+/// sensor saw and what the lungs showed, so Joel can line it up against his own breaths on a real
+/// iPhone. One CSV file per session in the app's Documents folder (Xcode → Devices and Simulators →
+/// the app → Download Container), and every line also printed to the Xcode console after `prefix`.
+/// Rows: `sensor` (20 a second: raw gravity, the tracker's raw tilt and smoothed level in degrees along
+/// the breathing axis, its lungStep, its verdict, the lungs' size and air), `frame` (each drawn frame:
+/// the air the breath asks for and the air actually shown after the glide), and `event` (calibration,
+/// phases, pauses). Nothing leaves the device.
+nonisolated enum BreathingDebugLog {
+    static let prefix = "[JabeBreath]"
+    static let header = "clock,t,kind,gx,gy,gz,accel,tilt_deg,level_deg,lungStep,breath,lungScale,air,shownAir,note"
+
+    /// Local clock time, HH:mm:ss.SSS, to compare with a stopwatch or a screen recording.
+    static func clock(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.hour, .minute, .second, .nanosecond], from: date)
+        let ms = min(999, Int((Double(c.nanosecond ?? 0) / 1_000_000).rounded()))
+        return String(format: "%02d:%02d:%02d.%03d", c.hour ?? 0, c.minute ?? 0, c.second ?? 0, ms)
+    }
+
+    private static func row(_ date: Date, _ since: Double, _ kind: String, _ fields: [String], calendar: Calendar) -> String {
+        ([clock(date, calendar: calendar), String(format: "%.3f", since), kind] + fields).joined(separator: ",")
+    }
+
+    private static func f(_ value: Double, _ digits: Int = 4) -> String { String(format: "%.\(digits)f", value) }
+    private static func degrees(_ radians: Double) -> String { f(radians * 180 / .pi, 5) }
+
+    static func sensorLine(at date: Date, since: Double, sample: BreathMotionSample, tracker: BreathTracker?,
+                           lungScale: CGFloat, calendar: Calendar = .current) -> String {
+        let g = sample.gravity
+        let trackerFields: [String] = tracker.map { t in
+            [degrees(t.tilt), t.smoothedLevel.map(degrees) ?? "", f(t.lungStep), "\(t.breath)"]
+        } ?? ["", "", "", ""]
+        let air = Lungs3D.airLevel(for: lungScale, reduceMotion: false)
+        return row(date, since, "sensor",
+                   [f(g.x, 6), f(g.y, 6), f(g.z, 6), f(sample.userAcceleration)] + trackerFields
+                   + [f(Double(lungScale)), f(air), "", ""], calendar: calendar)
+    }
+
+    static func frameLine(at date: Date, since: Double, target: Double, shown: Double, calendar: Calendar = .current) -> String {
+        row(date, since, "frame", Array(repeating: "", count: 9) + [f(target), f(shown), ""], calendar: calendar)
+    }
+
+    static func eventLine(at date: Date, since: Double, _ note: String, calendar: Calendar = .current) -> String {
+        let clean = note.replacingOccurrences(of: ",", with: ";").replacingOccurrences(of: "\n", with: " ")
+        return row(date, since, "event", Array(repeating: "", count: 11) + [clean], calendar: calendar)
+    }
+}
+
+/// Writes BreathingDebugLog lines while a breathing session runs (begin on the sensor's start, end on
+/// its stop). Off between sessions; lines sent then are dropped.
+final class BreathingDebugRecorder {
+    static let shared = BreathingDebugRecorder(
+        directory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first, echo: true)
+
+    private let directory: URL?
+    private let echo: Bool
+    private var handle: FileHandle?
+    private var started = Date()
+
+    init(directory: URL?, echo: Bool) {
+        self.directory = directory
+        self.echo = echo
+    }
+
+    var isRecording: Bool { handle != nil }
+
+    func begin() {
+        guard handle == nil, let directory else { return }
+        started = Date()
+        let stamp = BreathingDebugLog.clock(started).replacingOccurrences(of: ":", with: "")
+            .replacingOccurrences(of: ".", with: "-")
+        let d = Calendar.current.dateComponents([.year, .month, .day], from: started)
+        let day = String(format: "%04d%02d%02d", d.year ?? 0, d.month ?? 0, d.day ?? 0)
+        let url = directory.appendingPathComponent("breathing-\(day)-\(stamp).csv")
+        guard FileManager.default.createFile(atPath: url.path, contents: nil),
+              let opened = try? FileHandle(forWritingTo: url) else { return }
+        handle = opened
+        write(BreathingDebugLog.header)
+        event("session begin; file \(url.lastPathComponent)")
+    }
+
+    func end() {
+        guard let handle else { return }
+        event("session end")
+        try? handle.close()
+        self.handle = nil
+    }
+
+    func sensor(_ sample: BreathMotionSample, tracker: BreathTracker?, lungScale: CGFloat) {
+        guard isRecording else { return }
+        let now = Date()
+        write(BreathingDebugLog.sensorLine(at: now, since: now.timeIntervalSince(started), sample: sample,
+                                           tracker: tracker, lungScale: lungScale))
+    }
+
+    func frame(target: Double, shown: Double) {
+        guard isRecording else { return }
+        let now = Date()
+        write(BreathingDebugLog.frameLine(at: now, since: now.timeIntervalSince(started), target: target, shown: shown))
+    }
+
+    func event(_ note: String) {
+        guard isRecording else { return }
+        let now = Date()
+        write(BreathingDebugLog.eventLine(at: now, since: now.timeIntervalSince(started), note))
+    }
+
+    private func write(_ line: String) {
+        if echo { print(BreathingDebugLog.prefix, line) }
+        try? handle?.write(contentsOf: Data((line + "\n").utf8))
+    }
+}
 #endif
 
 /// The lungs keep the old circle's size rules. At full size they are drawn 1.5x their frame, so they
@@ -3628,11 +3759,23 @@ nonisolated enum Lungs3D {
     /// The breath detector's scale (rest 1.0 to full 1.5) as the lobes' 3D scale: the full amount in
     /// width, half as much in height (as the 2D lungs did), a little in depth. A bad value counts as rest.
     /// The air in the lobes: 0 when breathed out, 1 when full. Reduce Motion gets a steady half-full look.
+    /// While the app listens to the user's natural breathing (calibration) the lungs show the steady
+    /// listening level instead of sitting empty (BreathingListening).
+    static func airLevel(for scale: CGFloat, reduceMotion: Bool, listening: Bool) -> Double {
+        listening ? BreathingListening.airLevel : airLevel(for: scale, reduceMotion: reduceMotion)
+    }
+
     static func airLevel(for scale: CGFloat, reduceMotion: Bool) -> Double {
         if reduceMotion { return 0.5 }
         guard !scale.isNaN else { return 0 }
         let rest = LungsMotion.restScale, full = LungsMotion.fullScale
         return Double(min(full, max(rest, scale)) - rest) / Double(full - rest)
+    }
+
+    /// What VoiceOver hears for the lungs.
+    static func accessibilityValue(for scale: CGFloat, listening: Bool) -> String {
+        if listening { return "listening to your breathing" }
+        return scale > LungsMotion.restScale + 0.05 ? "breathing in" : "at rest"
     }
 
     /// The lobes are red, as a real lung is.
@@ -3940,6 +4083,9 @@ final class Lungs3DScene {
         lastFrame = time
         let level = LungsAir.shown(previous: shownAir, target: air, dt: dt, reduceMotion: reduceMotion)
         shownAir = level
+        #if DEBUG
+        BreathingDebugRecorder.shared.frame(target: air, shown: level)
+        #endif
         // The air moves exactly when the lungs turn: not while paused, not under Reduce Motion.
         airClock = LungsAir.advance(clock: airClock, dt: dt, moving: sways)
         setAir(level: level, lively: LungsAir.liveliness(reduceMotion: reduceMotion))
@@ -4061,6 +4207,8 @@ struct LungsView: View {
     let scale: CGFloat
     let ring: Color
     var paused = false
+    /// True while the app learns the user's natural breathing: a steady listening fill (BreathingListening).
+    var listening = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -4069,14 +4217,14 @@ struct LungsView: View {
         // 2026-11-21: redrawn up to 30 times a second so the air glides and its bubbles rise; not under
         // Reduce Motion, where the air is a steady half-full and nothing moves.
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
-            Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion), ring: ring,
+            Lungs3DView(scale: scale, air: Lungs3D.airLevel(for: scale, reduceMotion: reduceMotion, listening: listening), ring: ring,
                         sways: Lungs3D.sways(reduceMotion: reduceMotion, paused: paused),
                         time: context.date.timeIntervalSinceReferenceDate, reduceMotion: reduceMotion)
         }
             .frame(width: frame, height: frame)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Lungs")
-            .accessibilityValue(scale > LungsMotion.restScale + 0.05 ? "breathing in" : "at rest")
+            .accessibilityValue(Lungs3D.accessibilityValue(for: scale, listening: listening))
             .accessibilityIdentifier("breathingLungs")
     }
 }
@@ -4111,6 +4259,7 @@ final class BreathMotionMonitor: ObservableObject {
     func start() {
         guard isAvailable else { return }
         #if DEBUG
+        BreathingDebugRecorder.shared.begin()
         if usesFakeChest { startFakeChest(); return }
         #endif
         guard !manager.isDeviceMotionActive else { return }
@@ -4127,14 +4276,28 @@ final class BreathMotionMonitor: ObservableObject {
     func beginCalibration() {
         calibrationSamples.removeAll()
         isCalibrating = true
+        #if DEBUG
+        BreathingDebugRecorder.shared.event("calibration start")
+        #endif
     }
 
     /// True if one natural cycle was clear enough to set the thresholds.
     func finishCalibration() -> Bool {
         isCalibrating = false
         defer { calibrationSamples.removeAll() }
-        guard let profile = BreathCalibration.profile(from: calibrationSamples) else { return false }
+        guard let profile = BreathCalibration.profile(from: calibrationSamples) else {
+            #if DEBUG
+            BreathingDebugRecorder.shared.event("calibration unclear (\(calibrationSamples.count) readings)")
+            #endif
+            return false
+        }
         tracker = BreathTracker(profile: profile, inhaleSign: tracker?.inhaleSign)
+        #if DEBUG
+        let deg = 180 / Double.pi
+        BreathingDebugRecorder.shared.event(String(format: "calibration done: natural breath %.4f deg; threshold %.4f deg; axis (%.3f %.3f %.3f)",
+                                                   profile.amplitude * deg, profile.threshold * deg,
+                                                   profile.axis.x, profile.axis.y, profile.axis.z))
+        #endif
         return true
     }
 
@@ -4144,6 +4307,7 @@ final class BreathMotionMonitor: ObservableObject {
         #if DEBUG
         fakeTimer?.invalidate()
         fakeTimer = nil
+        BreathingDebugRecorder.shared.end()
         #endif
         isCalibrating = false
         calibrationSamples.removeAll()
@@ -4164,12 +4328,20 @@ final class BreathMotionMonitor: ObservableObject {
             calibrationSamples.append(sample)
             if calibrationSamples.count > 400 { calibrationSamples.removeFirst(calibrationSamples.count - 400) }
         }
-        guard var current = tracker else { return }
+        guard var current = tracker else {
+            #if DEBUG
+            BreathingDebugRecorder.shared.sensor(sample, tracker: nil, lungScale: lungScale)
+            #endif
+            return
+        }
         current.add(sample, learnInhale: learnsInhale)
         tracker = current
         if current.breath != breath { breath = current.breath }
         let next = LungsMotion.next(lungScale, step: current.lungStep, paused: isPaused)
         if next != lungScale { lungScale = next }
+        #if DEBUG
+        BreathingDebugRecorder.shared.sensor(sample, tracker: current, lungScale: lungScale)
+        #endif
     }
 
     #if DEBUG
@@ -4507,6 +4679,7 @@ struct BreathingExerciseView: View {
     @State private var face           = BreathingFace.first
     @State private var crisisText     = ""
     @State private var gate           = BreathingCoachGate(saved: nil)   // reset in appeared(); pick first
+    @State private var calibratingSince: Date?   // set while the app learns the user's natural breathing
     #if DEBUG
     @State private var debugAnswers: [String] = []
     @State private var debugInhalePlan: [Bool] = []
@@ -4663,7 +4836,11 @@ struct BreathingExerciseView: View {
             Spacer()
             VStack(spacing: 8) {
                 betaChip
-                coachBubble(caption, always: false)
+                if let since = calibratingSince {
+                    listeningCard(since: since)
+                } else {
+                    coachBubble(caption, always: false)
+                }
             }
             if sessionDone && rewardUnlocked && stage != .running {
                 // Same height as the full-size visual, so nothing below moves.
@@ -4672,7 +4849,7 @@ struct BreathingExerciseView: View {
                 // Drawn at the full-size frame, which is the room the layout reserves for the full-size lungs.
                 LungsView(size: size, scale: motion.lungScale,
                           ring: rewardUnlocked ? BreathingReward.ringColor : Color.teal,
-                          paused: stage == .paused)
+                          paused: stage == .paused, listening: calibratingSince != nil)
             }
             VStack(spacing: 8) {
                 Text("Box Breathing").font(.headline)
@@ -4684,6 +4861,29 @@ struct BreathingExerciseView: View {
             controls
             Spacer()
         }
+    }
+
+    /// 2026-11-22: shown while the app learns the user's natural breathing (it replaced the bare "Feeling
+    /// your breathing…" line), with a bar that fills over the listening seconds.
+    private func listeningCard(since start: Date) -> some View {
+        VStack(spacing: 6) {
+            Text(BreathingListening.title).font(.subheadline).fontWeight(.semibold)
+            Text(BreathingListening.detail)
+                .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            ProgressView(timerInterval: start...start.addingTimeInterval(BreathingListening.seconds), countsDown: false) {
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
+            .tint(.teal)
+            .frame(maxWidth: 200)
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.1)))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("breathingListening")
     }
 
     /// Round 5, item 4: breath detection is approximate.
@@ -5012,14 +5212,14 @@ struct BreathingExerciseView: View {
     /// again after that: the exercise never starts without it (Done always works).
     private func calibrate(_ thisRun: Int) {
         guard stage == .settling else { return }
-        listeningNote = "Feeling your breathing…"
+        calibratingSince = Date()
         motion.beginCalibration()
         #if DEBUG
         motion.fakeChest = .natural
         #endif
         after(BreathCalibration.seconds, thisRun) {
             guard stage == .settling else { return }
-            listeningNote = ""
+            calibratingSince = nil
             #if DEBUG
             motion.fakeChest = .hold
             #endif
@@ -5048,6 +5248,7 @@ struct BreathingExerciseView: View {
         motion.learnsInhale = current == .inhale
         phaseWatch          = BreathPhaseWatch(phase: current, current: motion.breath)
         #if DEBUG
+        BreathingDebugRecorder.shared.event("phase \(current.label) (\(current))")
         switch current {
         case .inhale:
             let follows = debugInhalePlan.isEmpty ? true : debugInhalePlan.removeFirst()
@@ -5084,6 +5285,7 @@ struct BreathingExerciseView: View {
         motion.learnsInhale = true
         caption             = BreathingCueScript.pause
         #if DEBUG
+        BreathingDebugRecorder.shared.event("paused: no breath seen")
         motion.fakeChest = .hold
         after(BreathingDebug.resumeAfterSeconds, thisRun) { motion.fakeChest = .breatheIn }
         #endif
@@ -5101,6 +5303,9 @@ struct BreathingExerciseView: View {
     private func resume(_ thisRun: Int) {
         guard run == thisRun, stage == .paused, awaitingResume else { return }
         awaitingResume = false
+        #if DEBUG
+        BreathingDebugRecorder.shared.event("resumed on the user's inhale")
+        #endif
         coach.resumed()
         stage          = .running
         caption        = ""
@@ -5148,6 +5353,7 @@ struct BreathingExerciseView: View {
 
     private func endGently(_ line: String) {
         stage         = .ended
+        calibratingSince = nil
         motion.stop()
         motion.settleLungs()
         stopListening()
@@ -5174,6 +5380,7 @@ struct BreathingExerciseView: View {
 
     private func endSession() {
         isActive = false
+        calibratingSince = nil
         run += 1
         stopListening()
         guide.stop()
