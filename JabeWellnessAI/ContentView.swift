@@ -3514,6 +3514,136 @@ nonisolated enum BreathingListening {
     }
 }
 
+/// Joel, 2026-11-22: a short "How it works" guide for Breathing, shown as a looping 3D figure. It shows on
+/// the first open of Breathing (before the pick card) and again from the "How it works" button; Skip is always
+/// there. The words match the app: breathing is read from the phone's tilt by its motion sensors (never from
+/// sound); the phone is held in both hands, never on the body (2026-11-17); the hold is "elbows resting on
+/// your ribs" (2026-11-22). Reduce Motion and VoiceOver get the same four steps as still panels.
+nonisolated enum BreathingGuide {
+    struct Step: Equatable {
+        let title: String
+        let sentence: String
+        /// What VoiceOver reads for the step: one sentence-like line.
+        var spoken: String { title + ". " + sentence }
+    }
+
+    /// The figure's pose: elbows 0 = away from the ribs, 1 = resting on them; chest 0 = breathed out,
+    /// 1 = widened; air 0 = lungs empty, 1 = full.
+    struct Pose: Equatable {
+        var elbows: Double
+        var chest: Double
+        var air: Double
+    }
+
+    enum Presentation: Equatable { case animated, still }
+
+    /// The only thing saved: whether the guide has been seen (one Bool).
+    static let seenKey = "breathingGuideSeen"
+
+    static let heading = "How breathing works"
+    static let intro   = "Jabe feels your breathing through the phone's tilt, read by its motion sensors. The readings stay on your phone."
+    static let steps: [Step] = [
+        Step(title: "Hold the phone",
+             sentence: "Hold your phone in both hands, in front of you, never on your body."),
+        Step(title: "Elbows rest on your ribs",
+             sentence: "Bring your arms in, with your elbows resting on your ribs, and keep the phone as still as you can."),
+        Step(title: "Breathe in, lungs fill",
+             sentence: "Breathe in slowly. Your chest widens, the phone tilts a little with it, and the lungs fill from the bottom up."),
+        Step(title: "Breathe out, lungs empty",
+             sentence: "Breathe out slowly. The phone tilts back, and the lungs empty."),
+    ]
+
+    static func showsOnOpen(in defaults: UserDefaults = .standard) -> Bool { !defaults.bool(forKey: seenKey) }
+    static func markSeen(in defaults: UserDefaults = .standard) { defaults.set(true, forKey: seenKey) }
+
+    /// Reduce Motion: nothing moves. VoiceOver: all four steps can be read in turn instead of one changing line.
+    static func presentation(reduceMotion: Bool, voiceOver: Bool) -> Presentation {
+        reduceMotion || voiceOver ? .still : .animated
+    }
+
+    // MARK: The looping animation
+
+    static let stepSeconds = 3.0
+    static var loopSeconds: Double { stepSeconds * Double(steps.count) }
+    /// When the loop starts again, the elbows move away from the ribs over this long (no jump).
+    static let elbowsOutSeconds = 0.8
+
+    static func step(at time: Double) -> Int {
+        guard time.isFinite, time >= 0 else { return 0 }
+        return Int(time.truncatingRemainder(dividingBy: loopSeconds) / stepSeconds) % steps.count
+    }
+
+    static func pose(at time: Double) -> Pose {
+        guard time.isFinite, time >= 0 else { return Pose(elbows: 0, chest: 0, air: 0) }
+        let local = time.truncatingRemainder(dividingBy: loopSeconds)
+        let index = step(at: time)
+        let progress = (local - Double(index) * stepSeconds) / stepSeconds
+        switch index {
+        case 0:
+            let back = time >= loopSeconds ? 1 - ease(local / elbowsOutSeconds) : 0
+            return Pose(elbows: back, chest: 0, air: 0)
+        case 1:
+            return Pose(elbows: ease(progress), chest: 0, air: 0)
+        case 2:
+            let breath = ease(progress)
+            return Pose(elbows: 1, chest: breath, air: breath)
+        default:
+            let breath = 1 - ease(progress)
+            return Pose(elbows: 1, chest: breath, air: breath)
+        }
+    }
+
+    /// The still panel for each step (Reduce Motion, VoiceOver).
+    static func stillPose(_ index: Int) -> Pose {
+        switch index {
+        case 1:  return Pose(elbows: 1, chest: 0, air: 0)
+        case 2:  return Pose(elbows: 1, chest: 1, air: 1)
+        case 3:  return Pose(elbows: 1, chest: 0, air: 0)
+        default: return Pose(elbows: 0, chest: 0, air: 0)
+        }
+    }
+
+    /// Smooth start and stop (smoothstep), clamped to 0...1.
+    static func ease(_ x: Double) -> Double {
+        let c = x.isFinite ? min(1, max(0, x)) : 0
+        return c * c * (3 - 2 * c)
+    }
+}
+
+/// The guide's 3D figure, in scene units: a translucent chest (an ellipsoid) with the app's red lungs inside,
+/// arms from the shoulders to the elbows and on to the hands, and a phone held in both hands in front of the
+/// body. "Elbows resting on your ribs" puts each elbow against the side of the chest, also as it widens.
+nonisolated enum BreathingGuideFigure {
+    static let torsoRadii   = SIMD3<Double>(0.5, 0.78, 0.3)
+    static let chestWiden   = 0.08          // the chest is this much wider (and 0.75 of it deeper) at a full breath
+    static let armRadius    = 0.06
+    static let elbowHeight  = -0.38
+    static let shoulder     = SIMD3<Double>(0.36, 0.5, 0)
+    static let hand         = SIMD3<Double>(0.14, -0.5, 0.56)
+    static let phoneCentre  = SIMD3<Double>(0, -0.47, 0.6)
+    static let phoneSize    = SIMD3<Double>(0.3, 0.56, 0.035)
+    static let phoneTilt    = 0.7           // radians; the top leans away from the body, the screen faces the eyes
+    static let lungsScale   = 0.37
+    static let lungsCentreY = 0.18
+    static let headCentre   = SIMD3<Double>(0, 1.0, 0)
+    static let headRadius   = 0.2
+
+    /// Half the chest's width at a height, for a chest `chest` of the way to a full breath.
+    static func ribSide(atHeight y: Double, chest: Double) -> Double {
+        let k = 1 - (y / torsoRadii.y) * (y / torsoRadii.y)
+        return torsoRadii.x * (1 + chestWiden * min(1, max(0, chest))) * max(0, k).squareRoot()
+    }
+
+    /// Where an elbow is (the viewer's right side; mirror x for the other). Resting: touching the side of
+    /// the ribs. Out: further out, a little higher and forward.
+    static func elbow(elbows: Double, chest: Double) -> SIMD3<Double> {
+        let e = min(1, max(0, elbows))
+        let resting = ribSide(atHeight: elbowHeight, chest: chest) + armRadius
+        let out = resting + 0.38
+        return SIMD3(out + (resting - out) * e, elbowHeight + 0.08 * (1 - e), 0.22 - 0.2 * e)
+    }
+}
+
 /// Round 5, item 1: every spoken answer in Breathing goes through the chat's SafetyChecker before
 /// anything else. The text is only held in memory for this check and never stored. A match returns the
 /// chat's own crisis response with the help lines for the user's region (988 only for the US, Canada
@@ -4220,7 +4350,7 @@ final class Lungs3DScene {
          SCNGeometrySource(normals: mesh.normals.map { SCNVector3($0.x, $0.y, $0.z) })]
     }
 
-    private static func geometry(_ mesh: Lungs3D.Mesh, _ material: SCNMaterial) -> SCNGeometry {
+    static func geometry(_ mesh: Lungs3D.Mesh, _ material: SCNMaterial) -> SCNGeometry {
         let element  = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
         let geometry = SCNGeometry(sources: sources(mesh), elements: [element])
         geometry.firstMaterial = material
@@ -4340,6 +4470,296 @@ struct BreathingTimeRing: View {
             .accessibilityLabel("Time left")
             .accessibilityValue(BreathingListening.timeLeftLabel(secondsLeft: seconds))
             .accessibilityIdentifier("breathingTimeRing")
+        }
+    }
+}
+
+/// The "How it works" figure in SceneKit, lit like the breathing lungs: a translucent chest with the same red
+/// lobes and air shader inside, arms, hands and a phone. `update` sets a pose (BreathingGuide.Pose); nothing
+/// here animates on its own, so a still panel stays still.
+final class BreathingGuideScene {
+    let scene = SCNScene()
+    let camera = SCNNode()
+    private let body = SCNNode()
+    private let torso = SCNNode()
+    private let lungs = SCNNode()
+    private let lobeMaterial = SCNMaterial()
+    private var arms: [(upper: SCNNode, fore: SCNNode, joint: SCNNode)] = []
+    private let lobeHeights: (bottom: Float, top: Float)
+    private(set) var pose: BreathingGuide.Pose?
+    private var airClock = 0.0
+
+    init() {
+        typealias F = BreathingGuideFigure
+        lobeHeights = LungsAir.heightRange(of: Lungs3D.lobeMesh(.viewerLeft))
+        camera.camera = SCNCamera()
+        camera.camera?.fieldOfView = 30
+        camera.camera?.zNear = 0.1
+        camera.simdPosition = SIMD3(0, 0.55, 5.6)
+        let target = SCNNode()
+        target.simdPosition = SIMD3(0, 0.12, 0)
+        scene.rootNode.addChildNode(target)
+        let look = SCNLookAtConstraint(target: target)
+        camera.constraints = [look]
+        scene.rootNode.addChildNode(camera)
+
+        addLight(.ambient, intensity: 420, angles: SCNVector3Zero)
+        addLight(.directional, intensity: 850, angles: SCNVector3(-0.45, -0.55, 0))
+        addLight(.directional, intensity: 400, angles: SCNVector3(0.2, 2.5, 0))
+
+        body.eulerAngles.y = -0.25                                   // a slight turn shows the elbows and the phone
+        scene.rootNode.addChildNode(body)
+
+        let skin = Self.material(UIColor(red: 0.62, green: 0.74, blue: 0.80, alpha: 1))
+        // The chest is clear glass with a visible rim: the lungs inside keep their red, and the outline shows
+        // the chest widening and where the elbows rest.
+        let chestMaterial = Self.material(UIColor(red: 0.42, green: 0.62, blue: 0.72, alpha: 1))
+        chestMaterial.writesToDepthBuffer = false
+        chestMaterial.shaderModifiers = [.fragment: Self.glassShader]
+
+        // Lungs first, so the translucent chest is drawn over them.
+        lobeMaterial.lightingModel = .blinn
+        lobeMaterial.diffuse.contents  = Lungs3D.lobeRed
+        lobeMaterial.emission.contents = UIColor(red: 0.16, green: 0.02, blue: 0.03, alpha: 1)
+        lobeMaterial.specular.contents = UIColor(white: 1, alpha: 0.55)
+        lobeMaterial.shaderModifiers = [.surface: LungsAir.surfaceShader]
+        for side in Lungs3D.Side.allCases {
+            lungs.addChildNode(SCNNode(geometry: Lungs3DScene.geometry(Lungs3D.lobeMesh(side), lobeMaterial)))
+        }
+        lungs.simdPosition = SIMD3(0, Float(F.lungsCentreY), 0)
+        lungs.renderingOrder = 0
+        body.addChildNode(lungs)
+
+        torso.geometry = SCNSphere(radius: 1)
+        torso.geometry?.firstMaterial = chestMaterial
+        torso.renderingOrder = 2
+        body.addChildNode(torso)
+
+        let head = SCNNode(geometry: SCNSphere(radius: CGFloat(F.headRadius)))
+        head.geometry?.firstMaterial = skin
+        head.simdPosition = SIMD3<Float>(F.headCentre)
+        body.addChildNode(head)
+        let neck = SCNNode(geometry: SCNCylinder(radius: 0.08, height: 0.2))
+        neck.geometry?.firstMaterial = skin
+        neck.simdPosition = SIMD3(0, 0.8, 0)
+        body.addChildNode(neck)
+
+        for _ in 0..<2 {
+            let upper = SCNNode(geometry: SCNCylinder(radius: CGFloat(F.armRadius), height: 1))
+            let fore  = SCNNode(geometry: SCNCylinder(radius: CGFloat(F.armRadius * 0.9), height: 1))
+            let joint = SCNNode(geometry: SCNSphere(radius: CGFloat(F.armRadius)))
+            for node in [upper, fore, joint] { node.geometry?.firstMaterial = skin; body.addChildNode(node) }
+            arms.append((upper, fore, joint))
+        }
+        for sign in [-1.0, 1.0] {
+            let hand = SCNNode(geometry: SCNSphere(radius: 0.085))
+            hand.geometry?.firstMaterial = skin
+            hand.simdPosition = SIMD3<Float>(SIMD3(sign * F.hand.x, F.hand.y, F.hand.z))
+            body.addChildNode(hand)
+            let shoulder = SCNNode(geometry: SCNSphere(radius: CGFloat(F.armRadius * 1.3)))
+            shoulder.geometry?.firstMaterial = skin
+            shoulder.simdPosition = SIMD3<Float>(SIMD3(sign * F.shoulder.x, F.shoulder.y, F.shoulder.z))
+            body.addChildNode(shoulder)
+        }
+
+        let phone = SCNNode(geometry: SCNBox(width: CGFloat(F.phoneSize.x), height: CGFloat(F.phoneSize.y),
+                                             length: CGFloat(F.phoneSize.z), chamferRadius: 0.03))
+        phone.geometry?.firstMaterial = Self.material(UIColor(white: 0.18, alpha: 1))
+        phone.simdPosition = SIMD3<Float>(F.phoneCentre)
+        phone.eulerAngles.x = Float(F.phoneTilt)
+        body.addChildNode(phone)
+
+        update(pose: BreathingGuide.Pose(elbows: 0, chest: 0, air: 0), dt: 0)
+    }
+
+    /// Sets the figure to a pose. The air's wave and bubbles move only while the air changes (as in the
+    /// breathing lungs), so a still panel or a held breath stays still.
+    func update(pose new: BreathingGuide.Pose, dt: Double) {
+        typealias F = BreathingGuideFigure
+        let moving = pose.map { abs($0.air - new.air) > 0.0005 } ?? false
+        pose = new
+        let widen = 1 + F.chestWiden * new.chest
+        torso.simdScale = SIMD3<Float>(SIMD3(F.torsoRadii.x * widen, F.torsoRadii.y, F.torsoRadii.z * (1 + 0.75 * F.chestWiden * new.chest)))
+        let grow = Float(new.chest)
+        lungs.simdScale = Float(F.lungsScale) * SIMD3(1 + 0.1 * grow, 1 + 0.05 * grow, 1 + 0.08 * grow)
+
+        for (index, sign) in [-1.0, 1.0].enumerated() {
+            let elbow = F.elbow(elbows: new.elbows, chest: new.chest) * SIMD3(sign, 1, 1)
+            let shoulder = F.shoulder * SIMD3(sign, 1, 1)
+            let hand = F.hand * SIMD3(sign, 1, 1)
+            Self.place(arms[index].upper, from: shoulder, to: elbow)
+            Self.place(arms[index].fore, from: elbow, to: hand)
+            arms[index].joint.simdPosition = SIMD3<Float>(elbow)
+        }
+
+        if moving, dt.isFinite, dt > 0 { airClock += min(dt, LungsAir.maximumStep) }
+        let surface = LungsAir.surfaceHeight(level: new.air, bottom: lobeHeights.bottom, top: lobeHeights.top)
+        let values: [String: Float] = ["airSurface": surface, "airBottom": lobeHeights.bottom, "airEdge": LungsAir.edgeWidth,
+                                       "airClock": Float(airClock), "airLively": 1]
+        for (key, value) in values { lobeMaterial.setValue(NSNumber(value: value), forKey: key) }
+    }
+
+    /// Clear in the middle, more opaque where the surface curves away (premultiplied alpha).
+    static let glassShader = """
+    #pragma transparent
+    #pragma body
+    float facing = saturate(dot(normalize(_surface.normal), normalize(_surface.view)));
+    float rim = 1.0 - facing;
+    float alpha = 0.04 + 0.85 * rim;
+    _output.color = float4(_output.color.rgb * alpha, alpha);
+    """
+
+    /// A unit-height cylinder stretched and turned to run from `a` to `b`.
+    private static func place(_ node: SCNNode, from a: SIMD3<Double>, to b: SIMD3<Double>) {
+        let start = SIMD3<Float>(a), end = SIMD3<Float>(b)
+        let length = simd_length(end - start)
+        node.simdPosition = (start + end) / 2
+        node.simdScale = SIMD3(1, max(length, 0.001), 1)
+        if length > 0 { node.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(end - start)) }
+    }
+
+    private static func material(_ colour: UIColor) -> SCNMaterial {
+        let material = SCNMaterial()
+        material.lightingModel = .blinn
+        material.diffuse.contents = colour
+        material.specular.contents = UIColor(white: 1, alpha: 0.4)
+        material.shininess = 0.35
+        return material
+    }
+
+    private func addLight(_ type: SCNLight.LightType, intensity: CGFloat, angles: SCNVector3) {
+        let light = SCNLight()
+        light.type = type
+        light.intensity = intensity
+        let node = SCNNode()
+        node.light = light
+        node.eulerAngles = angles
+        scene.rootNode.addChildNode(node)
+    }
+}
+
+/// Hosts the guide figure. It never takes touches and is hidden from VoiceOver (the steps are read as text).
+struct BreathingGuideFigureView: UIViewRepresentable {
+    let pose: BreathingGuide.Pose
+    var time: TimeInterval = 0
+
+    final class Coordinator {
+        let scene = BreathingGuideScene()
+        var lastTime: TimeInterval?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView(frame: .zero)
+        view.scene = context.coordinator.scene.scene
+        view.pointOfView = context.coordinator.scene.camera
+        view.backgroundColor = .clear
+        view.antialiasingMode = .multisampling4X
+        view.preferredFramesPerSecond = 30
+        view.isUserInteractionEnabled = false
+        updateUIView(view, context: context)
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {
+        let dt = context.coordinator.lastTime.map { time - $0 } ?? 0
+        context.coordinator.lastTime = time
+        context.coordinator.scene.update(pose: pose, dt: dt)
+    }
+}
+
+/// The "How it works" screen: the looping 3D figure with one step's words at a time, or (Reduce Motion,
+/// VoiceOver) the four steps as still panels. Skip and Got it both close it and mark it seen.
+struct BreathingGuideView: View {
+    let onClose: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var start = Date()
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Spacer()
+                Button("Skip", action: onClose)
+                    .accessibilityHint("Closes the guide")
+                    .accessibilityIdentifier("breathingGuideSkip")
+            }
+            Text(BreathingGuide.heading)
+                .font(.title3).fontWeight(.semibold)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("breathingGuideHeading")
+            Text(BreathingGuide.intro)
+                .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            switch BreathingGuide.presentation(reduceMotion: reduceMotion, voiceOver: voiceOver) {
+            case .animated: animated
+            case .still:    stillSteps
+            }
+            Button(action: onClose) {
+                Text("Got it").fontWeight(.semibold).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .accessibilityIdentifier("breathingGuideDone")
+        }
+    }
+
+    private var animated: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+            let time = context.date.timeIntervalSince(start)
+            let index = BreathingGuide.step(at: time)
+            VStack(spacing: 12) {
+                BreathingGuideFigureView(pose: BreathingGuide.pose(at: time), time: time)
+                    .accessibilityHidden(true)
+                stepText(index)
+                    .frame(minHeight: 96, alignment: .top)
+                HStack(spacing: 8) {
+                    ForEach(BreathingGuide.steps.indices, id: \.self) { i in
+                        Circle().fill(i == index ? Color.teal : Color.secondary.opacity(0.3)).frame(width: 7, height: 7)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func stepText(_ index: Int) -> some View {
+        let step = BreathingGuide.steps[index]
+        return VStack(spacing: 6) {
+            Text("\(index + 1). \(step.title)").font(.headline)
+            Text(step.sentence)
+                .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(step.spoken)
+        .accessibilityIdentifier("breathingGuideStep")
+    }
+
+    private var stillSteps: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                ForEach(BreathingGuide.steps.indices, id: \.self) { i in
+                    let step = BreathingGuide.steps[i]
+                    VStack(spacing: 6) {
+                        BreathingGuideFigureView(pose: BreathingGuide.stillPose(i))
+                            .frame(height: 150)
+                            .accessibilityHidden(true)
+                        Text("\(i + 1). \(step.title)").font(.subheadline).fontWeight(.semibold)
+                            .multilineTextAlignment(.center)
+                        Text(step.sentence).font(.caption).foregroundColor(.secondary)
+                            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color.secondary.opacity(0.08)))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(step.spoken)
+                    .accessibilityIdentifier("breathingGuideStill\(i + 1)")
+                }
+            }
         }
     }
 }
@@ -4798,6 +5218,7 @@ struct BreathingExerciseView: View {
     @State private var crisisText     = ""
     @State private var gate           = BreathingCoachGate(saved: nil)   // reset in appeared(); pick first
     @State private var calibratingSince: Date?   // set while the app learns the user's natural breathing
+    @State private var showGuide      = false      // the "How it works" guide (BreathingGuide)
     #if DEBUG
     @State private var debugAnswers: [String] = []
     @State private var debugInhalePlan: [Bool] = []
@@ -4811,6 +5232,8 @@ struct BreathingExerciseView: View {
                 ZStack {
                     if stage == .crisis {
                         crisisCard
+                    } else if showGuide {
+                        BreathingGuideView(onClose: closeGuide)
                     } else {
                         // Round 5, item 6: Alex's intro, then a card flip to the lungs (in code, no assets).
                         // Only the visible face exists, so VoiceOver never reaches the hidden one.
@@ -4830,6 +5253,15 @@ struct BreathingExerciseView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { endSession(); dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarLeading) {
+                    // Only while nothing is running: before a coach is picked, or after the session ended.
+                    if !showGuide && stage != .crisis && (gate.coach == nil || stage == .ended) {
+                        Button("How it works") {
+                            withAnimation(.easeInOut(duration: 0.25)) { showGuide = true }
+                        }
+                        .accessibilityIdentifier("breathingHowItWorks")
+                    }
                 }
             }
             .onAppear(perform: appeared)
@@ -5120,6 +5552,7 @@ struct BreathingExerciseView: View {
         greetingName   = AppleAccount.givenName()
         if let migrated = BreathingVoiceChoice.migratedStoredValue(savedVoice) { savedVoice = migrated }
         gate = BreathingCoachGate(saved: savedVoice)        // pick first, every visit
+        showGuide = BreathingGuide.showsOnOpen()           // the "How it works" guide, first open only
         #if DEBUG
         debugAnswers    = BreathingDebug.answers(from: BreathingDebug.rawAnswers)
         debugInhalePlan = BreathingDebug.inhalePlan(from: BreathingDebug.rawMotion)
@@ -5129,6 +5562,12 @@ struct BreathingExerciseView: View {
             greetingName = AppleAccount.givenName()
         }
         // 2026-11-21, pick first: nothing is said until a coach is tapped (pickCoach starts the talk).
+    }
+
+    /// Skip or Got it on the guide: it is not shown on open again.
+    private func closeGuide() {
+        BreathingGuide.markSeen()
+        withAnimation(.easeInOut(duration: 0.25)) { showGuide = false }
     }
 
     /// A tap on Alex or Jabe on the pick card. The first pick of the visit starts the talk.

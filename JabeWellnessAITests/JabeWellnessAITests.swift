@@ -3158,3 +3158,107 @@ struct BreathSensingOffTests {
         #expect(BreathingCueScript.allSpokenLines(name: nil).contains(BreathingCueScript.timerBegin))
     }
 }
+
+// Joel, 2026-11-22: a short 3D "How it works" guide for Breathing. It teaches the hold (both hands, never on
+// the body; elbows resting on the ribs), then a breath in (chest widens, lungs fill from the bottom up) and
+// out (lungs empty). It shows on the first open of Breathing and from a "How it works" button; Reduce Motion
+// and VoiceOver get the same four steps as still panels. "Seen" is one Bool in UserDefaults.
+@MainActor
+struct BreathingGuideTests {
+
+    @Test func theStepsTeachTheHoldAndTheBreathInOrder() {
+        #expect(BreathingGuide.steps.map(\.title) == ["Hold the phone", "Elbows rest on your ribs",
+                                                      "Breathe in, lungs fill", "Breathe out, lungs empty"])
+        for step in BreathingGuide.steps {
+            #expect(step.sentence.hasSuffix("."))
+            #expect(step.sentence.count > 20)
+            #expect(step.spoken.hasPrefix(step.title))                  // VoiceOver: one sentence per step
+        }
+    }
+
+    // The words must match the app: breathing is read from the phone's tilt (motion sensors), never from
+    // sound; the phone is in both hands, never on the body; the hold is worded one way only.
+    @Test func theWordsMatchHowTheAppSensesBreathing() {
+        let intro = BreathingGuide.intro.lowercased()
+        #expect(intro.contains("tilt") && intro.contains("motion sensors"))
+        let all = ([BreathingGuide.intro] + BreathingGuide.steps.flatMap { [$0.title, $0.sentence] })
+            .joined(separator: " ").lowercased()
+        for word in ["microphone", "speaker", "hear", "sound", "listen"] { #expect(!all.contains(word), "\(word)") }
+        #expect(all.contains("both hands"))
+        #expect(all.contains("never on your body"))
+        for wrong in ["on your chest", "on your stomach", "lie down", "lying"] { #expect(!all.contains(wrong), "\(wrong)") }
+        #expect(all.contains("elbows resting on your ribs"))
+        let otherElbowWording = all.replacingOccurrences(of: "elbows resting on your ribs", with: "")
+            .replacingOccurrences(of: "elbows rest on your ribs", with: "")
+        #expect(!otherElbowWording.contains("elbow"))
+    }
+
+    @Test func theGuideShowsOnTheFirstOpenOnly() throws {
+        let suite = "BreathingGuideTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(BreathingGuide.seenKey == "breathingGuideSeen")
+        #expect(BreathingGuide.showsOnOpen(in: defaults))
+        BreathingGuide.markSeen(in: defaults)
+        #expect(!BreathingGuide.showsOnOpen(in: defaults))
+        #expect(defaults.persistentDomain(forName: suite)?.keys.sorted() == ["breathingGuideSeen"])   // one Bool, nothing else
+        #expect(defaults.bool(forKey: "breathingGuideSeen"))
+    }
+
+    @Test func reduceMotionAndVoiceOverGetTheStillSteps() {
+        #expect(BreathingGuide.presentation(reduceMotion: false, voiceOver: false) == .animated)
+        #expect(BreathingGuide.presentation(reduceMotion: true, voiceOver: false) == .still)
+        #expect(BreathingGuide.presentation(reduceMotion: false, voiceOver: true) == .still)
+        #expect(BreathingGuide.presentation(reduceMotion: true, voiceOver: true) == .still)
+    }
+
+    @Test func eachStillPanelShowsItsStep() {
+        let poses = BreathingGuide.steps.indices.map(BreathingGuide.stillPose)
+        #expect(poses.count == 4)
+        #expect(poses[0] == BreathingGuide.Pose(elbows: 0, chest: 0, air: 0))
+        #expect(poses[1] == BreathingGuide.Pose(elbows: 1, chest: 0, air: 0))
+        #expect(poses[2] == BreathingGuide.Pose(elbows: 1, chest: 1, air: 1))
+        #expect(poses[3] == BreathingGuide.Pose(elbows: 1, chest: 0, air: 0))
+    }
+
+    @Test func theAnimationRunsTheStepsInOrderAndLoops() {
+        let d = BreathingGuide.stepSeconds
+        #expect(BreathingGuide.loopSeconds == 4 * d)
+        #expect([0.1, 1.5, 2.5, 3.5, 4.5, 5.5].map { BreathingGuide.step(at: $0 * d) } == [0, 1, 2, 3, 0, 1])
+        #expect(BreathingGuide.pose(at: 0) == BreathingGuide.Pose(elbows: 0, chest: 0, air: 0))
+        #expect(BreathingGuide.pose(at: 2 * d - 0.01).elbows > 0.99)          // elbows on the ribs
+        let midIn = BreathingGuide.pose(at: 2.5 * d)
+        #expect(midIn.air > 0.3 && midIn.air < 0.7)
+        let topOfBreath = BreathingGuide.pose(at: 3 * d - 0.01)
+        #expect(topOfBreath.air > 0.99 && topOfBreath.chest > 0.99)
+        #expect(BreathingGuide.pose(at: 4 * d - 0.01).air < 0.01)
+        for t in stride(from: 2 * d, to: 4 * d, by: 0.1) { #expect(BreathingGuide.pose(at: t).elbows == 1) }   // the hold stays during the breath
+        #expect(BreathingGuide.pose(at: -3).air.isFinite && BreathingGuide.pose(at: .nan) == BreathingGuide.Pose(elbows: 0, chest: 0, air: 0))
+    }
+
+    // 30 frames a second over three loops: nothing jumps, including where the loop starts again.
+    @Test func theAnimationIsSmoothIncludingTheLoop() {
+        var previous = BreathingGuide.pose(at: 0)
+        for frame in 1...Int(3 * BreathingGuide.loopSeconds * 30) {
+            let pose = BreathingGuide.pose(at: Double(frame) / 30)
+            #expect(abs(pose.elbows - previous.elbows) < 0.1)
+            #expect(abs(pose.chest - previous.chest) < 0.1)
+            #expect(abs(pose.air - previous.air) < 0.1)
+            for value in [pose.elbows, pose.chest, pose.air] { #expect(value >= 0 && value <= 1) }
+            previous = pose
+        }
+    }
+
+    // In the 3D figure, "elbows resting on your ribs" really touches the side of the chest, also when the
+    // chest widens on the breath in; "out" is clearly away from it.
+    @Test func theElbowsRestAgainstTheRibsInThe3DFigure() {
+        for chest in [0.0, 0.5, 1.0] {
+            let side = BreathingGuideFigure.ribSide(atHeight: BreathingGuideFigure.elbowHeight, chest: chest)
+            let resting = BreathingGuideFigure.elbow(elbows: 1, chest: chest)
+            let gap = abs(resting.x) - side - BreathingGuideFigure.armRadius
+            #expect(abs(gap) < 0.02)
+            let out = BreathingGuideFigure.elbow(elbows: 0, chest: chest)
+            #expect(abs(out.x) - abs(resting.x) > 0.2)
+        }
+    }
+}
