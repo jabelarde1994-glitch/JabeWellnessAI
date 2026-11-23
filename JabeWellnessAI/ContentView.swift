@@ -2634,8 +2634,9 @@ struct GuidedExercisesView: View {
 
 // MARK: Breathing Voice Guide
 
-/// The four box-breathing phases, in order. They set the rhythm of Alex's voice; the lungs follow the
-/// user's real breathing (BreathTracker), never this timer.
+/// The four box-breathing phases, in order. They set the rhythm of Alex's voice. Since 2026-11-22 (sensing off,
+/// BreathSensing) the lungs follow this timer too (TimerLungs); with tilt sensing on they would follow the
+/// user's breathing (BreathTracker) instead.
 nonisolated enum BreathingPhase: CaseIterable {
     case inhale, holdAfterInhale, exhale, holdAfterExhale
 
@@ -3516,9 +3517,11 @@ nonisolated enum BreathingListening {
 
 /// Joel, 2026-11-22: a short "How it works" guide for Breathing, shown as a looping 3D figure. It shows on
 /// the first open of Breathing (before the pick card) and again from the "How it works" button; Skip is always
-/// there. The words match the app: breathing is read from the phone's tilt by its motion sensors (never from
-/// sound); the phone is held in both hands, never on the body (2026-11-17); the hold is "elbows resting on
-/// your ribs" (2026-11-22). Reduce Motion and VoiceOver get the same four steps as still panels.
+/// there. Reduce Motion and VoiceOver get the same steps as still panels.
+/// Joel, 2026-11-23 (option 1): Breathing runs on the coach's timer only, with no breath sensing, so the words
+/// say the coach counts and the lungs fill and empty to the count, and claim nothing is measured. The two steps
+/// that taught the hold ("Hold the phone", "Elbows rest on your ribs") were there only so the phone could feel
+/// the breath, so they are gone; the figure's arms now stay at rest.
 nonisolated enum BreathingGuide {
     struct Step: Equatable {
         let title: String
@@ -3527,8 +3530,8 @@ nonisolated enum BreathingGuide {
         var spoken: String { title + ". " + sentence }
     }
 
-    /// The figure's pose: elbows 0 = away from the ribs, 1 = resting on them; chest 0 = breathed out,
-    /// 1 = widened; air 0 = lungs empty, 1 = full.
+    /// The figure's pose: elbows 0 = away from the ribs, 1 = resting on them (the guide keeps them at 1);
+    /// chest 0 = breathed out, 1 = widened; air 0 = lungs empty, 1 = full.
     struct Pose: Equatable {
         var elbows: Double
         var chest: Double
@@ -3541,22 +3544,18 @@ nonisolated enum BreathingGuide {
     static let seenKey = "breathingGuideSeen"
 
     static let heading = "How breathing works"
-    static let intro   = "Jabe feels your breathing through the phone's tilt, read by its motion sensors. The readings stay on your phone."
+    static let intro   = "Your coach counts each breath, and the lungs fill and empty to the count. Nothing is measured: just breathe along with the count."
     static let steps: [Step] = [
-        Step(title: "Hold the phone",
-             sentence: "Hold your phone in both hands, in front of you, never on your body."),
-        Step(title: "Elbows rest on your ribs",
-             sentence: "Bring your arms in, with your elbows resting on your ribs, and keep the phone as still as you can."),
         Step(title: "Breathe in, lungs fill",
-             sentence: "Breathe in slowly. Your chest widens, the phone tilts a little with it, and the lungs fill from the bottom up."),
+             sentence: "Breathe in slowly as your coach counts. The lungs fill from the bottom up to the count."),
         Step(title: "Breathe out, lungs empty",
-             sentence: "Breathe out slowly. The phone tilts back, and the lungs empty."),
+             sentence: "Breathe out slowly as your coach counts. The lungs empty to the count."),
     ]
 
     static func showsOnOpen(in defaults: UserDefaults = .standard) -> Bool { !defaults.bool(forKey: seenKey) }
     static func markSeen(in defaults: UserDefaults = .standard) { defaults.set(true, forKey: seenKey) }
 
-    /// Reduce Motion: nothing moves. VoiceOver: all four steps can be read in turn instead of one changing line.
+    /// Reduce Motion: nothing moves. VoiceOver: all the steps can be read in turn instead of one changing line.
     static func presentation(reduceMotion: Bool, voiceOver: Bool) -> Presentation {
         reduceMotion || voiceOver ? .still : .animated
     }
@@ -3565,42 +3564,25 @@ nonisolated enum BreathingGuide {
 
     static let stepSeconds = 3.0
     static var loopSeconds: Double { stepSeconds * Double(steps.count) }
-    /// When the loop starts again, the elbows move away from the ribs over this long (no jump).
-    static let elbowsOutSeconds = 0.8
 
     static func step(at time: Double) -> Int {
         guard time.isFinite, time >= 0 else { return 0 }
         return Int(time.truncatingRemainder(dividingBy: loopSeconds) / stepSeconds) % steps.count
     }
 
+    /// Step 0 fills (chest widens, air rises), step 1 empties; the loop starts again empty, so nothing jumps.
     static func pose(at time: Double) -> Pose {
-        guard time.isFinite, time >= 0 else { return Pose(elbows: 0, chest: 0, air: 0) }
+        guard time.isFinite, time >= 0 else { return Pose(elbows: 1, chest: 0, air: 0) }
         let local = time.truncatingRemainder(dividingBy: loopSeconds)
         let index = step(at: time)
         let progress = (local - Double(index) * stepSeconds) / stepSeconds
-        switch index {
-        case 0:
-            let back = time >= loopSeconds ? 1 - ease(local / elbowsOutSeconds) : 0
-            return Pose(elbows: back, chest: 0, air: 0)
-        case 1:
-            return Pose(elbows: ease(progress), chest: 0, air: 0)
-        case 2:
-            let breath = ease(progress)
-            return Pose(elbows: 1, chest: breath, air: breath)
-        default:
-            let breath = 1 - ease(progress)
-            return Pose(elbows: 1, chest: breath, air: breath)
-        }
+        let breath = index == 0 ? ease(progress) : 1 - ease(progress)
+        return Pose(elbows: 1, chest: breath, air: breath)
     }
 
-    /// The still panel for each step (Reduce Motion, VoiceOver).
+    /// The still panel for each step (Reduce Motion, VoiceOver): full after the breath in, empty after the out.
     static func stillPose(_ index: Int) -> Pose {
-        switch index {
-        case 1:  return Pose(elbows: 1, chest: 0, air: 0)
-        case 2:  return Pose(elbows: 1, chest: 1, air: 1)
-        case 3:  return Pose(elbows: 1, chest: 0, air: 0)
-        default: return Pose(elbows: 0, chest: 0, air: 0)
-        }
+        index == 0 ? Pose(elbows: 1, chest: 1, air: 1) : Pose(elbows: 1, chest: 0, air: 0)
     }
 
     /// Smooth start and stop (smoothstep), clamped to 0...1.
@@ -4670,7 +4652,7 @@ struct BreathingGuideFigureView: UIViewRepresentable {
 }
 
 /// The "How it works" screen: the looping 3D figure with one step's words at a time, or (Reduce Motion,
-/// VoiceOver) the four steps as still panels. Skip and Got it both close it and mark it seen.
+/// VoiceOver) the steps as still panels. Skip and Got it both close it and mark it seen.
 struct BreathingGuideView: View {
     let onClose: () -> Void
 

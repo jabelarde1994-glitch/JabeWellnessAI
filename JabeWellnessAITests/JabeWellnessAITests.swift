@@ -3159,16 +3159,16 @@ struct BreathSensingOffTests {
     }
 }
 
-// Joel, 2026-11-22: a short 3D "How it works" guide for Breathing. It teaches the hold (both hands, never on
-// the body; elbows resting on the ribs), then a breath in (chest widens, lungs fill from the bottom up) and
-// out (lungs empty). It shows on the first open of Breathing and from a "How it works" button; Reduce Motion
-// and VoiceOver get the same four steps as still panels. "Seen" is one Bool in UserDefaults.
+// Joel, 2026-11-22: a short 3D "How it works" guide for Breathing. It shows on the first open of Breathing and
+// from a "How it works" button; Reduce Motion and VoiceOver get the same steps as still panels. "Seen" is one
+// Bool in UserDefaults. Joel, 2026-11-23 (option 1): Breathing runs on the coach's timer only, with no breath
+// sensing, so the guide now says the coach counts and the lungs fill and empty to the count. The two steps that
+// taught the hold (both hands, elbows on the ribs) existed only so the phone could feel the breath; they are gone.
 @MainActor
 struct BreathingGuideTests {
 
-    @Test func theStepsTeachTheHoldAndTheBreathInOrder() {
-        #expect(BreathingGuide.steps.map(\.title) == ["Hold the phone", "Elbows rest on your ribs",
-                                                      "Breathe in, lungs fill", "Breathe out, lungs empty"])
+    @Test func theStepsAreTheBreathInAndOut() {
+        #expect(BreathingGuide.steps.map(\.title) == ["Breathe in, lungs fill", "Breathe out, lungs empty"])
         for step in BreathingGuide.steps {
             #expect(step.sentence.hasSuffix("."))
             #expect(step.sentence.count > 20)
@@ -3176,21 +3176,47 @@ struct BreathingGuideTests {
         }
     }
 
-    // The words must match the app: breathing is read from the phone's tilt (motion sensors), never from
-    // sound; the phone is in both hands, never on the body; the hold is worded one way only.
-    @Test func theWordsMatchHowTheAppSensesBreathing() {
+    // The words match the app: the coach counts and the lungs follow the count. Nothing claims the app reads
+    // the breath (no tilt, motion sensor, microphone or camera), and the sensing-only hold is not taught.
+    @Test func theWordsDescribeTheTimerNotSensing() {
         let intro = BreathingGuide.intro.lowercased()
-        #expect(intro.contains("tilt") && intro.contains("motion sensors"))
-        let all = ([BreathingGuide.intro] + BreathingGuide.steps.flatMap { [$0.title, $0.sentence] })
+        #expect(intro.contains("coach") && intro.contains("count"), "\(BreathingGuide.intro)")
+        #expect(intro.contains("nothing is measured"), "\(BreathingGuide.intro)")
+        let all = ([BreathingGuide.heading, BreathingGuide.intro] + BreathingGuide.steps.flatMap { [$0.title, $0.sentence] })
             .joined(separator: " ").lowercased()
-        for word in ["microphone", "speaker", "hear", "sound", "listen"] { #expect(!all.contains(word), "\(word)") }
-        #expect(all.contains("both hands"))
-        #expect(all.contains("never on your body"))
+        for word in ["tilt", "motion sensor", "sensor", "microphone", "camera", "speaker", "sound", "listen", "hear",
+                     "feel", "feeling", "sense", "detect", "reads your", "follows you", "elbow", "ribs",
+                     "hold the phone", "hold your phone", "keep the phone", "still as you can"] {
+            #expect(!all.contains(word), "the guide says \"\(word)\": \(all)")
+        }
+        for step in BreathingGuide.steps { #expect(step.sentence.lowercased().contains("count"), "\(step.sentence)") }
         for wrong in ["on your chest", "on your stomach", "lie down", "lying"] { #expect(!all.contains(wrong), "\(wrong)") }
-        #expect(all.contains("elbows resting on your ribs"))
-        let otherElbowWording = all.replacingOccurrences(of: "elbows resting on your ribs", with: "")
-            .replacingOccurrences(of: "elbows rest on your ribs", with: "")
-        #expect(!otherElbowWording.contains("elbow"))
+    }
+
+    // The coach's lines and screen text on the timer path make no sensing claim either. The lines that do
+    // (settle, calibrate, calibrateAgain, letsBegin, noMotionSensor, pauseTip, the listening card, the "listening to
+    // your breathing" VoiceOver state, the BETA chip) belong to the tilt path, which is off; this pins that the
+    // timer path never reaches them.
+    @Test func theTimerPathMakesNoSensingClaim() {
+        #expect(!BreathSensing.tiltEnabled)
+        #expect(!BreathSensing.listensFirst)                                    // no listen: no card, no settle/calibrate lines
+        #expect(!BreathSensing.showsBetaChip)
+        #expect(BreathSensing.breathDetected(watched: false) && BreathSensing.breathDetected(watched: true))  // never pauses
+        let timerLines = [BreathingCueScript.opening(name: "Sam"), BreathingCueScript.opening(name: nil, coach: .jabe),
+                          BreathingCueScript.thanks, BreathingCueScript.readyQuestion, BreathingCueScript.readyAgain,
+                          BreathingCueScript.declined, BreathingCueScript.timerBegin, BreathingCueScript.congratulations,
+                          BreathingCueScript.anotherRound, BreathingCueScript.anotherRoundAgain, BreathingCueScript.goAgain,
+                          BreathingCueScript.goodbye, BreathingCueScript.pickCoachQuestion, BreathingCueScript.pickCoachHint,
+                          BreathingCueScript.header]
+            + BreathingPhase.allCases.map(BreathingCueScript.cue(for:))
+            + [Lungs3D.accessibilityValue(for: LungsMotion.restScale, listening: false),
+               Lungs3D.accessibilityValue(for: LungsMotion.fullScale, listening: false)]
+        for line in timerLines.map({ $0.lowercased() }) {
+            for claim in ["tilt", "motion sensor", "camera", "feel your breath", "feeling your breath", "can feel",
+                          "listening to your breathing", "follow along with you", "keep it still"] {
+                #expect(!line.contains(claim), "timer-path line says \"\(claim)\": \(line)")
+            }
+        }
     }
 
     @Test func theGuideShowsOnTheFirstOpenOnly() throws {
@@ -3212,28 +3238,29 @@ struct BreathingGuideTests {
         #expect(BreathingGuide.presentation(reduceMotion: true, voiceOver: true) == .still)
     }
 
+    // Two still panels: full after the breath in, empty after the breath out. The arms stay at rest (no hold
+    // is taught any more, so they never move).
     @Test func eachStillPanelShowsItsStep() {
         let poses = BreathingGuide.steps.indices.map(BreathingGuide.stillPose)
-        #expect(poses.count == 4)
-        #expect(poses[0] == BreathingGuide.Pose(elbows: 0, chest: 0, air: 0))
+        #expect(poses.count == 2)
+        #expect(poses[0] == BreathingGuide.Pose(elbows: 1, chest: 1, air: 1))
         #expect(poses[1] == BreathingGuide.Pose(elbows: 1, chest: 0, air: 0))
-        #expect(poses[2] == BreathingGuide.Pose(elbows: 1, chest: 1, air: 1))
-        #expect(poses[3] == BreathingGuide.Pose(elbows: 1, chest: 0, air: 0))
     }
 
     @Test func theAnimationRunsTheStepsInOrderAndLoops() {
         let d = BreathingGuide.stepSeconds
-        #expect(BreathingGuide.loopSeconds == 4 * d)
-        #expect([0.1, 1.5, 2.5, 3.5, 4.5, 5.5].map { BreathingGuide.step(at: $0 * d) } == [0, 1, 2, 3, 0, 1])
-        #expect(BreathingGuide.pose(at: 0) == BreathingGuide.Pose(elbows: 0, chest: 0, air: 0))
-        #expect(BreathingGuide.pose(at: 2 * d - 0.01).elbows > 0.99)          // elbows on the ribs
-        let midIn = BreathingGuide.pose(at: 2.5 * d)
+        #expect(BreathingGuide.loopSeconds == 2 * d)
+        #expect([0.1, 0.9, 1.5, 2.5, 3.5].map { BreathingGuide.step(at: $0 * d) } == [0, 0, 1, 0, 1])
+        #expect(BreathingGuide.pose(at: 0) == BreathingGuide.Pose(elbows: 1, chest: 0, air: 0))
+        let midIn = BreathingGuide.pose(at: 0.5 * d)
         #expect(midIn.air > 0.3 && midIn.air < 0.7)
-        let topOfBreath = BreathingGuide.pose(at: 3 * d - 0.01)
+        let topOfBreath = BreathingGuide.pose(at: d - 0.01)
         #expect(topOfBreath.air > 0.99 && topOfBreath.chest > 0.99)
-        #expect(BreathingGuide.pose(at: 4 * d - 0.01).air < 0.01)
-        for t in stride(from: 2 * d, to: 4 * d, by: 0.1) { #expect(BreathingGuide.pose(at: t).elbows == 1) }   // the hold stays during the breath
-        #expect(BreathingGuide.pose(at: -3).air.isFinite && BreathingGuide.pose(at: .nan) == BreathingGuide.Pose(elbows: 0, chest: 0, air: 0))
+        #expect(BreathingGuide.pose(at: 2 * d - 0.01).air < 0.01)
+        for t in stride(from: 0, to: 3 * BreathingGuide.loopSeconds, by: 0.1) {
+            #expect(BreathingGuide.pose(at: t).elbows == 1)                  // the arms never move
+        }
+        #expect(BreathingGuide.pose(at: -3).air.isFinite && BreathingGuide.pose(at: .nan) == BreathingGuide.Pose(elbows: 1, chest: 0, air: 0))
     }
 
     // 30 frames a second over three loops: nothing jumps, including where the loop starts again.

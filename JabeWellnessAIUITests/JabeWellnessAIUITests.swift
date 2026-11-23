@@ -150,6 +150,37 @@ final class JabeWellnessAIUITests: XCTestCase {
                       "Tapping a locked premium feature should open the paywall from a non-Settings tab")
     }
 
+    // Joel, 2026-11-23 (option 1): Breathing runs on the coach's timer only, so the "How it works" guide must
+    // say the coach counts and claim no sensing (no tilt, motion sensor, microphone or camera), with only the
+    // two breath steps. No AI call is made: the guide shows before the coach speaks.
+    func testBreathingGuideDescribesTheTimer() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        XCTAssertFalse(app.buttons["premiumLock"].firstMatch.exists,
+                       "Exercises are locked: run xcrun simctl erase first (the trial anchor survives uninstall)")
+        app.staticTexts["Box Breathing"].tap()
+
+        let heading = app.staticTexts["breathingGuideHeading"]
+        if !heading.waitForExistence(timeout: 10) {
+            app.buttons["breathingHowItWorks"].tap()                       // already seen once: open it by hand
+        }
+        XCTAssertTrue(heading.waitForExistence(timeout: 10), "The How it works guide should show")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Your coach counts each breath'")).firstMatch.exists)
+        for claim in ["tilt", "motion sensor", "microphone", "camera", "elbow"] {
+            XCTAssertEqual(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", claim)).count, 0,
+                           "The guide still says \(claim)")
+        }
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "breathing-guide-timer"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     // The mirror image, and the more damaging failure: over-gating would put a blur in
     // front of paying and trialling users alike.
     func testTrialUsersSeeNoLocks() throws {
