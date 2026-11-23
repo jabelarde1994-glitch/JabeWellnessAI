@@ -1179,11 +1179,6 @@ struct BreathingCueScriptTests {
         #expect(BreathingPhase.allCases.map(\.label) == ["Inhale", "Hold", "Exhale", "Hold"])
     }
 
-    // Only the breathing phases are checked against the sensor; the holds are not.
-    @Test func onlyInhaleAndExhaleExpectABreath() {
-        #expect(BreathingPhase.allCases.map(\.expectedBreath) == [.inhaling, nil, .exhaling, nil])
-    }
-
     @Test func everyPhaseIsThreeSeconds() {
         #expect(BreathingPhase.allCases.map(\.seconds) == [3, 3, 3, 3])
         #expect(BreathingCueScript.cycleSeconds == 12)
@@ -1222,26 +1217,12 @@ struct BreathingCueScriptTests {
         #expect(BreathingCueScript.declined      == "That's completely okay. I'll be right here whenever you'd like to breathe together.")
     }
 
-    // Round 5, item 3: the phone is held in the hands, never rested on the body.
-    @Test func calibrationLinesAskForNaturalBreathing() {
-        #expect(BreathingCueScript.settle         == "Let's get comfortable first. Hold your phone gently in both hands, close to you, and keep it as still as you can.")
-        #expect(BreathingCueScript.calibrate      == "Now breathe in and out naturally, and I'll follow along with you.")
-        #expect(BreathingCueScript.calibrateAgain == "I couldn't quite feel your breathing yet, and that's okay. Let's try once more. Hold your phone gently and still, and breathe in and out naturally.")
-        #expect(BreathingCueScript.letsBegin      == "Lovely, I can feel your breathing. Let's take a slow breath in together.")
-    }
-
+    // Round 5, item 3: never ask to rest the phone on the body.
     @Test func neverAsksToRestThePhoneOnTheBody() {
-        let everything = BreathingCueScript.allSpokenLines(name: "Sam") + [BreathingCueScript.pauseTip, BreathingCueScript.betaLabel]
+        let everything = BreathingCueScript.allSpokenLines(name: "Sam")
         for word in ["chest", "belly", "on your body", "radiation"] {
             #expect(everything.allSatisfy { !$0.lowercased().contains(word) }, "\(word)")
         }
-        #expect(BreathingCueScript.pauseTip == "Tip: hold your phone gently and keep it still while you breathe.")
-    }
-
-    // Round 5, item 4: breath detection is approximate, so it carries a small Beta label.
-    @Test func breathDetectionIsLabelledBeta() {
-        #expect(BreathingCueScript.betaLabel == "Breath detection")
-        #expect(BreathingCueScript.betaTag == "BETA")
     }
 
     // Round 6: Alex's portrait (a generated image, not a real person) replaces the "A" placeholder.
@@ -1251,9 +1232,8 @@ struct BreathingCueScriptTests {
         #expect(UIImage(named: BreathingCueScript.portraitImageName(for: .alex) ?? "") != nil)
     }
 
-    // Round 4, item 6: the pause line Joel asked for, and no "three misses" ending any more.
-    @Test func pauseLineAndEndings() {
-        #expect(BreathingCueScript.pause == "Whenever you're ready, breathe in with me.")
+    // The endings (the pause line went with the tilt path, 2026-11-23: the timer never pauses).
+    @Test func endingLines() {
         #expect(BreathingCueScript.congratulations
                 == "Wonderful, you've completed your breathing for today. Thank you for taking this time for yourself.")
         #expect(BreathingCueScript.anotherRound      == "Would you like to do another round?")
@@ -1698,469 +1678,37 @@ struct BreathingStreakTests {
     }
 }
 
-// Synthetic chest motion for the breath-sensing tests. The simulator has no motion sensor, so these
-// build fake readings at 20 Hz: the phone's tilt (gravity direction) follows `tilt(t)` in degrees.
-// Real accuracy can only be judged on a real iPhone resting on a real chest.
-enum SyntheticChest {
-    static func samples(start: Double, seconds: Double, accel: Double = 0.003,
-                        tilt: (Double) -> Double) -> [BreathMotionSample] {
-        let n = Int(seconds * 20)
-        return (0..<n).map { i in
-            let t = start + Double(i) / 20
-            let r = tilt(t) * .pi / 180
-            return BreathMotionSample(time: t, gravity: SIMD3(0, sin(r), -cos(r)), userAcceleration: accel)
-        }
-    }
-
-    /// Relaxed breathing: `depth` degrees peak to peak, one breath every `period` seconds.
-    static func natural(start: Double = 0, seconds: Double = 8, depth: Double = 0.6, period: Double = 5) -> [BreathMotionSample] {
-        samples(start: start, seconds: seconds) { t in depth * (1 - cos(2 * .pi * (t - start) / period)) / 2 }
-    }
-
-    /// A steady move from `from` to `to` degrees over `seconds` (a guided breath in or out, or a hold).
-    static func ramp(start: Double, seconds: Double = 3, from: Double, to: Double, accel: Double = 0.003) -> [BreathMotionSample] {
-        samples(start: start, seconds: seconds, accel: accel) { t in from + (to - from) * min(1, (t - start) / (seconds - 0.05)) }
-    }
-
-    /// Lying still apart from tiny fast wobbles (`size` degrees either way).
-    static func still(start: Double, seconds: Double = 3, at level: Double = 0, size: Double = 0.02) -> [BreathMotionSample] {
-        var flip = false
-        return samples(start: start, seconds: seconds) { _ in flip.toggle(); return level + (flip ? size : -size) }
-    }
-
-    static var profile: BreathProfile? { BreathCalibration.profile(from: natural()) }
-
-    /// Round 5: a phone held in the hands. Hand tremor adds a fast wobble (`tremor` degrees) and some
-    /// movement (`accel` g) on top of the breathing tilt. Deterministic, so the tests never flake.
-    static func handHeld(start: Double, seconds: Double, tremor: Double = 0.06, accel: Double = 0.05,
-                         tilt: @escaping (Double) -> Double) -> [BreathMotionSample] {
-        samples(start: start, seconds: seconds, accel: accel) { t in
-            tilt(t) + tremor * sin(t * 47) * cos(t * 31)
-        }
-    }
-}
-
-// Round 4, item 7: one cycle of natural breathing sets the detector's axis and thresholds.
-struct BreathCalibrationTests {
-
-    @Test func naturalBreathingGivesAProfile() throws {
-        let profile = try #require(BreathCalibration.profile(from: SyntheticChest.natural()))
-        let expected = 0.6 * .pi / 180
-        #expect(abs(profile.amplitude - expected) < expected * 0.2)
-        #expect(abs(profile.axis.y) > 0.95)                     // the tilt was about the phone's x axis
-        #expect(abs(profile.threshold - BreathCalibration.thresholdFraction * profile.amplitude) < 1e-9)
-    }
-
-    @Test func aDeeperBreatherGetsAHigherThreshold() throws {
-        let shallow = try #require(BreathCalibration.profile(from: SyntheticChest.natural(depth: 0.5)))
-        let deep    = try #require(BreathCalibration.profile(from: SyntheticChest.natural(depth: 2.0)))
-        #expect(deep.threshold > shallow.threshold * 3)
-    }
-
-    @Test func lyingStillGivesNoProfile() {
-        #expect(BreathCalibration.profile(from: SyntheticChest.still(start: 0, seconds: 8)) == nil)
-    }
-
-    @Test func aPhoneBeingHandledGivesNoProfile() {
-        let handled = SyntheticChest.samples(start: 0, seconds: 8, accel: 0.2) { t in 0.6 * sin(t) }
-        #expect(BreathCalibration.profile(from: handled) == nil)
-    }
-
-    // Round 5, item 3: held in the hands, tremor and a little movement must not stop calibration.
-    @Test func aHandHeldPhoneStillCalibrates() throws {
-        let natural = SyntheticChest.handHeld(start: 0, seconds: 8) { t in 0.8 * (1 - cos(2 * .pi * t / 5)) / 2 }
-        let profile = try #require(BreathCalibration.profile(from: natural))
-        #expect(profile.threshold >= BreathCalibration.thresholdFraction * profile.amplitude - 1e-12)
-    }
-
-    @Test func tooLittleDataGivesNoProfile() {
-        #expect(BreathCalibration.profile(from: SyntheticChest.natural(seconds: 2)) == nil)
-    }
-}
-
-// The live detector: smoothed, with a threshold from calibration, so small movements don't count.
-struct BreathTrackerTests {
-
-    private func feed(_ tracker: inout BreathTracker, _ samples: [BreathMotionSample], learnInhale: Bool = false) -> [Breath] {
-        samples.map { tracker.add($0, learnInhale: learnInhale); return tracker.breath }
-    }
-
-    @Test func aGuidedBreathIsInThenStillThenOut() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        let inhale = feed(&tracker, SyntheticChest.ramp(start: 0, from: 0, to: 1), learnInhale: true)
-        #expect(inhale.contains(.inhaling))
-        #expect(!inhale.contains(.exhaling))
-        let hold = feed(&tracker, SyntheticChest.still(start: 3, at: 1))
-        #expect(tracker.inhaleSign != nil)            // committed when the guided window closes (the hold)
-        #expect(hold.last == .still)
-        #expect(!hold.contains(.exhaling))
-        let exhale = feed(&tracker, SyntheticChest.ramp(start: 6, from: 1, to: 0))
-        #expect(exhale.contains(.exhaling))
-        #expect(!exhale.contains(.inhaling))
-    }
-
-    @Test func smallMovementsDoNotCount() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        // Fast wobble plus a slow sway a fifth the size of a natural breath: neither is a breath.
-        let wobble = SyntheticChest.still(start: 0, seconds: 6, size: 0.05)
-        let sway   = SyntheticChest.samples(start: 6, seconds: 6) { t in 0.06 * sin(t - 6) }
-        let seen = feed(&tracker, wobble + sway, learnInhale: true)
-        #expect(seen.allSatisfy { $0 == .still || $0 == .unknown })
-        #expect(tracker.inhaleSign == nil)
-    }
-
-    @Test func theFirstGuidedInhaleSetsWhichWayIsIn() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        // This chest tilts the "other" way when breathing in.
-        let inhale = feed(&tracker, SyntheticChest.ramp(start: 0, from: 0, to: -1), learnInhale: true)
-        #expect(inhale.contains(.inhaling))
-        let exhale = feed(&tracker, SyntheticChest.ramp(start: 3, from: -1, to: 0))
-        #expect(exhale.contains(.exhaling))
-    }
-
-    // Device bug (item 1): the lungs shrank on inhale and grew on exhale. The inhale direction was taken from the
-    // first clear move in the guided window, so a short exhale still ending as the inhale started set it the
-    // wrong way for the whole session. The direction must follow the bigger move across the whole inhale.
-    @Test func aShortExhaleAtTheStartOfTheInhaleDoesNotSetTheWrongWay() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        let tail = SyntheticChest.ramp(start: 0, seconds: 1, from: 0, to: -0.3)
-        let inhale = SyntheticChest.ramp(start: 1, seconds: 3, from: -0.3, to: 0.6)
-        _ = feed(&tracker, tail + inhale, learnInhale: true)
-        _ = feed(&tracker, SyntheticChest.still(start: 4, at: 0.6))
-        #expect(tracker.inhaleSign == 1)
-        let rise = feed(&tracker, SyntheticChest.ramp(start: 7, from: 0.6, to: 1.2))
-        #expect(rise.contains(.inhaling))
-        #expect(!rise.contains(.exhaling))
-    }
-
-    @Test func movementBeforeTheDirectionIsKnownIsNotYetABreath() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        let seen = feed(&tracker, SyntheticChest.ramp(start: 0, from: 0, to: 1), learnInhale: false)
-        #expect(seen.allSatisfy { $0 == .still || $0 == .unknown })
-        #expect(tracker.movement == .rising)
-    }
-
-    // Round 5, item 3: held in the hands. A guided breath is still seen through hand tremor, and tremor
-    // plus a slow small drift alone is never a breath.
-    @Test func handHeldBreathingIsSeenThroughTremor() throws {
-        let calibration = SyntheticChest.handHeld(start: 0, seconds: 8) { t in 0.8 * (1 - cos(2 * .pi * t / 5)) / 2 }
-        var tracker = BreathTracker(profile: try #require(BreathCalibration.profile(from: calibration)))
-        let inhale = feed(&tracker, SyntheticChest.handHeld(start: 8, seconds: 3) { t in 1.2 * min(1, (t - 8) / 2.95) },
-                          learnInhale: true)
-        #expect(inhale.contains(.inhaling))
-        let exhale = feed(&tracker, SyntheticChest.handHeld(start: 11, seconds: 3) { t in 1.2 * (1 - min(1, (t - 11) / 2.95)) })
-        #expect(exhale.contains(.exhaling))
-    }
-
-    @Test func handTremorAloneIsNotABreath() throws {
-        let calibration = SyntheticChest.handHeld(start: 0, seconds: 8) { t in 0.8 * (1 - cos(2 * .pi * t / 5)) / 2 }
-        var tracker = BreathTracker(profile: try #require(BreathCalibration.profile(from: calibration)))
-        let seen = feed(&tracker, SyntheticChest.handHeld(start: 8, seconds: 10) { t in 0.05 * sin((t - 8) / 2) },
-                        learnInhale: true)
-        #expect(seen.allSatisfy { $0 == .still || $0 == .unknown })
-    }
-
-    // Moving the hands (more than 0.12 g) is "can't tell", not a breath.
-    @Test func movingTheHandsIsHandled() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        let seen = feed(&tracker, SyntheticChest.ramp(start: 0, from: 0, to: 1, accel: 0.2), learnInhale: true)
-        #expect(tracker.movement == .handled)
-        #expect(!seen.contains(.inhaling))
-        #expect(BreathTracker.handledAcceleration == 0.12)
-    }
-
-    @Test func aPhoneBeingHandledIsUnknown() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        let seen = feed(&tracker, SyntheticChest.ramp(start: 0, from: 0, to: 1, accel: 0.3), learnInhale: true)
-        #expect(seen.last == .unknown)
-        #expect(tracker.movement == .handled)
-        #expect(!seen.contains(.inhaling))
-    }
-}
-
-// Round 4, item 4: the lungs follow the real breath signal, never the timer. 2026-11-20: they move by as
-// much as the breath moved (a share of a full breath), stay between rest and full, and hold while paused.
-struct LungsMotionTests {
-
-    @Test func widenAsFarAsTheBreathInGoesUpToFullSize() {
-        var scale = LungsMotion.restScale
-        scale = LungsMotion.next(scale, step: 0.5, paused: false)
-        #expect(abs(scale - (LungsMotion.restScale + LungsMotion.fullScale) / 2) < 1e-9)   // half a breath, half full
-        for _ in 0..<100 { scale = LungsMotion.next(scale, step: 0.05, paused: false) }
-        #expect(scale == LungsMotion.fullScale)
-    }
-
-    @Test func narrowAsFarAsTheBreathOutGoesDownToRest() {
-        var scale = LungsMotion.fullScale
-        scale = LungsMotion.next(scale, step: -0.2, paused: false)
-        #expect(abs(scale - (LungsMotion.fullScale - 0.1)) < 1e-9)
-        for _ in 0..<100 { scale = LungsMotion.next(scale, step: -0.05, paused: false) }
-        #expect(scale == LungsMotion.restScale)
-    }
-
-    @Test func holdStillWhenTheBreathDoesNotMove() {
-        #expect(LungsMotion.next(1.2, step: 0, paused: false) == 1.2)
-        #expect(LungsMotion.next(1.2, step: .nan, paused: false) == 1.2)
-    }
-
-    @Test func holdStillWhilePaused() {
-        #expect(LungsMotion.next(1.2, step: 0.3, paused: true) == 1.2)
-        #expect(LungsMotion.next(1.2, step: -0.3, paused: true) == 1.2)
-    }
-}
-
-// Device bug (2026-11-20): the lungs lagged the real breath. They started about a second after a breath began,
-// kept filling for about two seconds into the hold, and always filled all the way at a fixed speed, however
-// small the breath. These run the whole chain the screen uses (calibration, detector, lungs) on synthetic motion.
-@MainActor
-struct BreathLungsTimingTests {
-
-    /// A monitor calibrated on one natural breath (the same synthetic chest the other tests use).
-    private func calibratedMonitor(_ calibration: [BreathMotionSample] = SyntheticChest.natural()) throws -> BreathMotionMonitor {
-        let monitor = BreathMotionMonitor()
-        monitor.beginCalibration()
-        calibration.forEach(monitor.handle)
-        try #require(monitor.finishCalibration())
-        return monitor
-    }
-
-    /// Feeds the readings and returns the lungs' size after each one.
-    private func feed(_ monitor: BreathMotionMonitor, _ samples: [BreathMotionSample], learnInhale: Bool = false) -> [CGFloat] {
-        monitor.learnsInhale = learnInhale
-        return samples.map { monitor.handle($0); return monitor.lungScale }
-    }
-
-    /// Seconds from the first reading until the lungs have moved by more than 0.01 (nil = they never moved).
-    private func secondsUntilTheLungsMove(_ sizes: [CGFloat], from start: CGFloat) -> Double? {
-        sizes.firstIndex { abs($0 - start) > 0.01 }.map { Double($0) / 20 }
-    }
-
-    private func fullness(_ scale: CGFloat) -> Double {
-        Double((scale - LungsMotion.restScale) / (LungsMotion.fullScale - LungsMotion.restScale))
-    }
-
-    /// The first guided breath teaches which way is "in"; then a hold, a breath out and a hold, back at rest.
-    private func learnedMonitor() throws -> BreathMotionMonitor {
-        let monitor = try calibratedMonitor()
-        _ = feed(monitor, SyntheticChest.ramp(start: 8, from: 0, to: 1), learnInhale: true)
-        _ = feed(monitor, SyntheticChest.still(start: 11, at: 1))
-        _ = feed(monitor, SyntheticChest.ramp(start: 14, from: 1, to: 0))
-        _ = feed(monitor, SyntheticChest.still(start: 17, at: 0))
-        #expect(abs(monitor.lungScale - LungsMotion.restScale) < 0.02)
-        return monitor
-    }
-
-    @Test func theLungsStartFillingWithinHalfASecondOfABreathIn() throws {
-        let monitor = try learnedMonitor()
-        let start = monitor.lungScale
-        let sizes = feed(monitor, SyntheticChest.ramp(start: 20, from: 0, to: 1), learnInhale: true)
-        let moved = try #require(secondsUntilTheLungsMove(sizes, from: start))
-        #expect(moved <= 0.6)
-        #expect((sizes.last ?? start) > start)
-    }
-
-    @Test func theLungsStartEmptyingWithinHalfASecondOfABreathOut() throws {
-        let monitor = try learnedMonitor()
-        _ = feed(monitor, SyntheticChest.ramp(start: 20, from: 0, to: 1), learnInhale: true)
-        _ = feed(monitor, SyntheticChest.still(start: 23, at: 1))
-        let start = monitor.lungScale
-        let sizes = feed(monitor, SyntheticChest.ramp(start: 26, from: 1, to: 0))
-        let moved = try #require(secondsUntilTheLungsMove(sizes, from: start))
-        #expect(moved <= 0.6)
-        #expect((sizes.last ?? start) < start)
-    }
-
-    // A half breath in, then a hold: the lungs stop with the breath instead of filling on through the hold.
-    @Test func theLungsStopWhenTheBreathStops() throws {
-        let monitor = try learnedMonitor()
-        _ = feed(monitor, SyntheticChest.ramp(start: 20, from: 0, to: 0.5), learnInhale: true)
-        let endOfBreath = monitor.lungScale
-        let hold = feed(monitor, SyntheticChest.still(start: 23, at: 0.5))
-        #expect(abs((hold.last ?? endOfBreath) - endOfBreath) < 0.04)
-    }
-
-    // The lungs fill as far as the breath goes: half a breath about half full, a full guided breath full.
-    @Test func theLungsFillAsFarAsTheBreathGoes() throws {
-        let half = try learnedMonitor()
-        _ = feed(half, SyntheticChest.ramp(start: 20, from: 0, to: 0.5), learnInhale: true)
-        _ = feed(half, SyntheticChest.still(start: 23, at: 0.5))
-        #expect(fullness(half.lungScale) > 0.3)
-        #expect(fullness(half.lungScale) < 0.7)
-
-        let full = try learnedMonitor()
-        _ = feed(full, SyntheticChest.ramp(start: 20, from: 0, to: 1), learnInhale: true)
-        _ = feed(full, SyntheticChest.still(start: 23, at: 1))
-        #expect(fullness(full.lungScale) > 0.9)
-    }
-
-    // Following the breath closely must not make the lungs follow the hands: tremor and a slow small sway
-    // in the hands, with no breath, barely move them.
-    @Test func handTremorAndASmallSwayBarelyMoveTheLungs() throws {
-        let monitor = try calibratedMonitor(SyntheticChest.handHeld(start: 0, seconds: 8) { t in 0.8 * (1 - cos(2 * .pi * t / 5)) / 2 })
-        _ = feed(monitor, SyntheticChest.handHeld(start: 8, seconds: 3) { t in 1.2 * min(1, (t - 8) / 2.95) }, learnInhale: true)
-        _ = feed(monitor, SyntheticChest.handHeld(start: 11, seconds: 3) { _ in 1.2 })
-        let start = monitor.lungScale
-        let sizes = feed(monitor, SyntheticChest.handHeld(start: 14, seconds: 10) { t in 1.2 + 0.05 * sin((t - 14) / 2) })
-        #expect(sizes.allSatisfy { abs($0 - start) < 0.05 })
-    }
-}
-
-// Round 4, item 6: never skip the breathing. A phase with no breath detected pauses; nothing but Done
-// or a spoken "no" ends the session; the same cycle continues after a pause; the streak counts only
-// when breathing was detected for every cycle.
+// The exercise, phase by phase: four box cycles finish the session and count for the streak. Since 2026-11-23
+// (the tilt path deleted) nothing is sensed, so the coach never pauses: every phase moves on.
 struct BreathingCoachTests {
 
-    private func breatheThroughOneCycle(_ coach: inout BreathingCoach) -> BreathingCoach.Action {
-        _ = coach.phaseEnded(.inhale, breathDetected: true)
-        _ = coach.phaseEnded(.holdAfterInhale, breathDetected: false)
-        _ = coach.phaseEnded(.exhale, breathDetected: true)
-        return coach.phaseEnded(.holdAfterExhale, breathDetected: false)
-    }
-
-    @Test func fourDetectedCyclesFinishAndCountForTheStreak() {
+    @Test func fourCyclesFinishAndCountForTheStreak() {
         var coach = BreathingCoach()
-        #expect(coach.phaseEnded(.inhale, breathDetected: true) == .nextPhase)
-        #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)   // holds aren't judged
-        #expect(coach.phaseEnded(.exhale, breathDetected: true) == .nextPhase)
-        #expect(coach.phaseEnded(.holdAfterExhale, breathDetected: false) == .nextCycle)
-        #expect(breatheThroughOneCycle(&coach) == .nextCycle)
-        #expect(breatheThroughOneCycle(&coach) == .nextCycle)
+        #expect(coach.phaseEnded(.inhale) == .nextPhase)
+        #expect(coach.phaseEnded(.holdAfterInhale) == .nextPhase)
+        #expect(coach.phaseEnded(.exhale) == .nextPhase)
+        #expect(coach.phaseEnded(.holdAfterExhale) == .nextCycle)
+        #expect(coach.completedCycles == 1)
+        for _ in 0..<2 {
+            for phase in BreathingPhase.allCases.dropLast() { #expect(coach.phaseEnded(phase) == .nextPhase) }
+            #expect(coach.phaseEnded(.holdAfterExhale) == .nextCycle)
+        }
         #expect(coach.countsForStreak == false)
-        #expect(breatheThroughOneCycle(&coach) == .finished)
+        for phase in BreathingPhase.allCases.dropLast() { #expect(coach.phaseEnded(phase) == .nextPhase) }
+        #expect(coach.phaseEnded(.holdAfterExhale) == .finished)
         #expect(coach.countsForStreak)
     }
 
-    // Joel's change: one quiet phase carries on silently; two empty breathing phases in a row pause.
-    @Test func oneEmptyPhaseCarriesOnSilently() {
+    // A whole session is exactly 4 cycles of 4 phases: nothing pauses, nothing repeats.
+    @Test func aSessionIsSixteenPhasesWithNoPause() {
         var coach = BreathingCoach()
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-        #expect(coach.pauses == 0)
-    }
-
-    @Test func twoEmptyPhasesInARowPause() {
-        var coach = BreathingCoach()
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-        #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)   // a hold neither counts nor resets
-        #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)
-        #expect(coach.pauses == 1)
-        #expect(coach.completedCycles == 0)
-    }
-
-    @Test func aDetectedBreathResetsTheCount() {
-        var coach = BreathingCoach()
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-        #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)
-        #expect(coach.phaseEnded(.exhale, breathDetected: true) == .nextPhase)             // reset
-        #expect(coach.phaseEnded(.holdAfterExhale, breathDetected: false) == .nextCycle)
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)            // counts as the first again
-        #expect(coach.pauses == 0)
-    }
-
-    @Test func holdPhasesAreIgnored() {
-        var coach = BreathingCoach()
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-        for _ in 0..<5 { #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase) }
-        #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)
-    }
-
-    @Test func noBreathPausesEveryTwoPhasesAndNeverEnds() {
-        var coach = BreathingCoach()
-        for _ in 0..<10 {
-            #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-            #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)             // the count reset on the pause
-        }
-        #expect(coach.completedCycles == 0)
-        #expect(coach.pauses == 10)
-        #expect(coach.countsForStreak == false)
-    }
-
-    @Test func resumingStartsTheCountAgain() {
-        var coach = BreathingCoach()
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-        coach.resumed()
-        #expect(coach.phaseEnded(.exhale, breathDetected: false) == .nextPhase)             // only one empty since the resume
-    }
-
-    @Test func afterAPauseTheSameCycleContinues() {
-        var coach = BreathingCoach()
-        #expect(breatheThroughOneCycle(&coach) == .nextCycle)
-        #expect(coach.phaseEnded(.inhale, breathDetected: false) == .nextPhase)
-        #expect(coach.phaseEnded(.holdAfterInhale, breathDetected: false) == .nextPhase)
-        #expect(coach.phaseEnded(.exhale, breathDetected: false) == .pause)
-        #expect(coach.completedCycles == 1)                       // the paused cycle isn't counted
-        coach.resumed()
-        #expect(breatheThroughOneCycle(&coach) == .nextCycle)
-        #expect(coach.completedCycles == 2)
-    }
-
-    @Test func alexWaitsOnePhaseBeforeSpeakingAfterAPause() {
-        #expect(BreathingCueScript.pauseSpeechDelaySeconds == Double(BreathingPhase.inhale.seconds))
-    }
-
-    // The whole chain on synthetic motion: calibrate, then breathing → stopped → breathing → stopped →
-    // breathing. Each stop pauses; each return to breathing resumes the same cycle; then it finishes.
-    @Test func pauseAndResumeThroughTheRealDetector() throws {
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        var coach = BreathingCoach()
-        var t = 0.0
-        var level = 0.0
         var actions: [BreathingCoach.Action] = []
-
-        func phase(_ p: BreathingPhase, to target: Double) -> BreathingCoach.Action {
-            var watch = BreathPhaseWatch(phase: p, current: tracker.breath)
-            let samples = target == level ? SyntheticChest.still(start: t, at: level)
-                                          : SyntheticChest.ramp(start: t, from: level, to: target)
-            for s in samples {
-                tracker.add(s, learnInhale: p == .inhale)
-                watch.observe(tracker.breath)
-            }
-            t += 3; level = target
-            return coach.phaseEnded(p, breathDetected: watch.detected)
+        while actions.last != .finished && actions.count < 100 {
+            actions.append(coach.phaseEnded(BreathingPhase.allCases[actions.count % BreathingPhase.allCases.count]))
         }
-        func breathingCycle() -> BreathingCoach.Action {
-            _ = phase(.inhale, to: 1); _ = phase(.holdAfterInhale, to: 1)
-            _ = phase(.exhale, to: 0); return phase(.holdAfterExhale, to: 0)
-        }
-        func stoppedInhale() -> BreathingCoach.Action {       // two empty breathing phases in a row
-            _ = phase(.inhale, to: 0); _ = phase(.holdAfterInhale, to: 0)
-            let action = phase(.exhale, to: 0)
-            if action == .pause { coach.resumed() }
-            return action
-        }
-
-        actions.append(breathingCycle())
-        actions.append(stoppedInhale())
-        actions.append(breathingCycle())
-        actions.append(stoppedInhale())
-        actions.append(breathingCycle())
-        actions.append(breathingCycle())
-        #expect(actions == [.nextCycle, .pause, .nextCycle, .pause, .nextCycle, .finished])
-        #expect(coach.pauses == 2)
-        #expect(coach.countsForStreak)
-    }
-}
-
-// A phase is "detected" once the matching breath is seen at any moment during it, including a breath
-// already under way when the phase starts (a resume after a pause starts on the user's own inhale).
-struct BreathPhaseWatchTests {
-
-    @Test func inhaleSeenDuringThePhase() {
-        var watch = BreathPhaseWatch(phase: .inhale, current: .still)
-        #expect(watch.detected == false)
-        watch.observe(.exhaling)
-        #expect(watch.detected == false)
-        watch.observe(.inhaling)
-        watch.observe(.still)
-        #expect(watch.detected)
-    }
-
-    @Test func aBreathAlreadyUnderWayCounts() {
-        #expect(BreathPhaseWatch(phase: .inhale, current: .inhaling).detected)
-        #expect(BreathPhaseWatch(phase: .exhale, current: .inhaling).detected == false)
-    }
-
-    @Test func holdsNeedNothing() {
-        #expect(BreathPhaseWatch(phase: .holdAfterInhale, current: .still).detected == false)
+        #expect(actions.count == BreathingCueScript.cycles * BreathingPhase.allCases.count)
+        #expect(actions.filter { $0 == .nextCycle }.count == BreathingCueScript.cycles - 1)
+        #expect(Set(actions) == [.nextPhase, .nextCycle, .finished])
     }
 }
 
@@ -2289,19 +1837,13 @@ struct AppleSignInMessageTests {
 }
 
 #if DEBUG
-// Simulator-only stand-ins (compiled out of Release): spoken answers in order, and a fake chest that
-// breathes along (or stays still) for each guided inhale, because the simulator has no microphone
-// input or motion sensor.
+// Simulator-only stand-ins (compiled out of Release): spoken answers in order, because the simulator has no
+// microphone input. (The fake chest for the motion sensor went with the tilt path, 2026-11-23.)
 struct BreathingDebugTests {
 
     @Test func readsStandInAnswersInOrder() {
         #expect(BreathingDebug.answers(from: "fine, yes,no") == ["fine", "yes", "no"])
         #expect(BreathingDebug.answers(from: nil) == [])
-    }
-
-    @Test func readsTheFakeChestPlan() {
-        #expect(BreathingDebug.inhalePlan(from: "follow,still,follow") == [true, false, true])
-        #expect(BreathingDebug.inhalePlan(from: nil) == [])
     }
 }
 #endif
@@ -2634,12 +2176,12 @@ struct BreathingVoiceSwitchTests {
         let guide = makeGuide()
         guide.use(.alex)
         var finished = 0
-        guide.speak(BreathingCueScript.settle)
-        guide.speak(BreathingCueScript.calibrate, completion: { finished += 1 })
+        guide.speak(BreathingCueScript.thanks)
+        guide.speak(BreathingCueScript.readyQuestion, completion: { finished += 1 })
         #expect(guide.queuedVoiceIdentifiers == [alexVoice, alexVoice])
 
         guide.use(.jabe)
-        #expect(guide.queuedLines == [BreathingCueScript.settle, BreathingCueScript.calibrate])  // same words, same order
+        #expect(guide.queuedLines == [BreathingCueScript.thanks, BreathingCueScript.readyQuestion])  // same words, same order
         #expect(guide.queuedVoiceIdentifiers == [jabeVoice, jabeVoice])
         #expect(finished == 0)                       // switching never skips ahead in the talk
         #expect(guide.isSpeaking)
@@ -2827,41 +2369,10 @@ struct BreathingCoachIdentityTests {
     }
 }
 
-// Joel, 2026-11-22 (screen recording 14:32): while the app learned his natural breathing (the 8-second
-// "Feeling your breathing…" check) the lungs sat empty with nothing to say what was happening. A
-// "Breathe naturally" card with a progress bar and the hold Joel chose (elbows on the ribs) now shows.
-// Joel, 2026-11-22 (iPhone, 5:05): the first version also showed a fixed half fill with the air's wave and
-// bubbles running, which looked like breathing when he held his breath. The lungs now start empty, show
-// only what the breath detector gives them (as in the guided breathing), and the air moves only when the
-// shown level moves.
+// The lungs' air (2026-11-22, Joel's iPhone): the wave, bubbles and the slow turn move only while the air rises or
+// falls, so still lungs look still. Kept when the tilt path was deleted (2026-11-23): the timer's lungs use it too.
 @MainActor
-struct BreathingListeningTests {
-
-    @Test func theLungsStartEmptyWhenTheAppStartsListening() throws {
-        let fresh = BreathMotionMonitor()
-        fresh.beginCalibration()
-        #expect(fresh.lungScale == LungsMotion.restScale)
-
-        // Even when an earlier breath on this screen left air in them.
-        let used = BreathMotionMonitor()
-        used.beginCalibration()
-        SyntheticChest.natural().forEach(used.handle)
-        try #require(used.finishCalibration())
-        used.learnsInhale = true
-        SyntheticChest.ramp(start: 8.05, from: 0, to: 1).forEach(used.handle)
-        try #require(used.lungScale > LungsMotion.restScale + 0.1)
-        used.beginCalibration()
-        #expect(used.lungScale == LungsMotion.restScale)
-        #expect(Lungs3D.airLevel(for: used.lungScale, reduceMotion: false) == 0)
-    }
-
-    // No fake fill: before the detector exists, natural breathing during the listen does not move the lungs.
-    @Test func withoutADetectorTheLungsDoNotPretendToBreathe() {
-        let monitor = BreathMotionMonitor()
-        monitor.beginCalibration()
-        let sizes = SyntheticChest.natural().map { monitor.handle($0); return monitor.lungScale }
-        #expect(sizes.allSatisfy { $0 == LungsMotion.restScale })
-    }
+struct LungsAirMotionTests {
 
     @Test func theAirMovesOnlyWhenTheShownLevelMoves() {
         #expect(!LungsAir.airMoves(previous: nil, shown: 0.4))
@@ -2897,8 +2408,8 @@ struct BreathingListeningTests {
     }
 
     // Joel, 2026-11-22 (option C): the slow turn of the 3D lungs also read as movement while he held still.
-    // It now runs only while the air rises or falls: never during the listen (empty and still), never in a
-    // hold once the air has settled, never under Reduce Motion or while paused.
+    // It now runs only while the air rises or falls: never while empty and still, never in a hold once the
+    // air has settled, never under Reduce Motion.
     @Test func theLungsTurnOnlyWhileTheAirMoves() {
         var time = 200.0
         func frame(_ air: Double, _ s: Lungs3DScene, sways: Bool = true, reduceMotion: Bool = false) {
@@ -2906,7 +2417,7 @@ struct BreathingListeningTests {
             time += 1.0 / 30
         }
         let scene = Lungs3DScene()
-        for _ in 0..<240 { frame(0, scene) }                       // the 8-second listen: empty and still
+        for _ in 0..<240 { frame(0, scene) }                       // 8 seconds empty and still
         #expect(!scene.isTurning)
         for i in 1...30 { frame(Double(i) / 30, scene) }          // breathing in
         #expect(scene.isTurning)
@@ -2923,201 +2434,28 @@ struct BreathingListeningTests {
         #expect(!paused.isTurning)
     }
 
-    // Option C: no fill from a guessed direction during the listen, and the card says when the lungs start.
-    @Test func theCardSaysTheLungsFollowFromTheFirstBreathIn() {
-        #expect(BreathingListening.detail.contains("elbows resting on your ribs"))
-        #expect(BreathingListening.detail.contains("first breath in"))
-    }
-
-    @Test func theCardSaysWhatToDoAndHowToHoldThePhone() {
-        #expect(BreathingListening.title == "Breathe naturally")
-        #expect(BreathingListening.detail.contains("both hands"))
-        #expect(BreathingListening.detail.contains("elbows"))
-        #expect(!BreathingListening.detail.contains("chest"))       // 2026-11-17: never on the body
-        #expect(BreathingListening.seconds == BreathCalibration.seconds)
-    }
-
-    @Test func voiceOverHearsThatTheAppIsListening() {
-        #expect(Lungs3D.accessibilityValue(for: LungsMotion.restScale, listening: true) == "listening to your breathing")
-        #expect(Lungs3D.accessibilityValue(for: LungsMotion.restScale, listening: false) == "at rest")
-        #expect(Lungs3D.accessibilityValue(for: LungsMotion.fullScale, listening: false) == "breathing in")
+    // VoiceOver hears the lungs' state; with the listen gone there is no "listening" state any more.
+    @Test func voiceOverHearsTheLungsState() {
+        #expect(Lungs3D.accessibilityValue(for: LungsMotion.restScale) == "at rest")
+        #expect(Lungs3D.accessibilityValue(for: LungsMotion.fullScale) == "breathing in")
     }
 }
 
-#if DEBUG
-// Test builds only (compiled out of Release): a timestamped log of what the sensor saw and what the lungs
-// showed, so Joel can line it up against his own breaths on a real iPhone.
-@MainActor
-struct BreathingDebugLogTests {
+// Joel, 2026-11-22 (phone test): tilting the phone pumped the air with no breath, so the tilt sensing cheated.
+// Breathing follows the coach's timer: the lungs fill on "Breathe in", stay full on the hold, empty on "Breathe
+// out", stay empty on the hold. Joel, 2026-11-23: the tilt path is deleted, so this is the only path.
+struct BreathingTimerTests {
 
-    private var utc: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
-        return calendar
-    }
-
-    @Test func timestampsAreClockTimeToTheMillisecond() {
-        let date = Date(timeIntervalSince1970: 3_723.456)          // 01:02:03.456 UTC
-        #expect(BreathingDebugLog.clock(date, calendar: utc) == "01:02:03.456")
-    }
-
-    @Test func everyLineHasTheHeadersColumns() throws {
-        let columns = BreathingDebugLog.header.split(separator: ",", omittingEmptySubsequences: false).count
-        let sample = BreathMotionSample(time: 1, gravity: SIMD3(0, 0.01, -1), userAcceleration: 0.004)
-        var tracker = BreathTracker(profile: try #require(SyntheticChest.profile))
-        tracker.add(sample, learnInhale: false)
-        let lines = [
-            BreathingDebugLog.sensorLine(at: Date(), since: 0.5, sample: sample, tracker: tracker, lungScale: 1.2, calendar: utc),
-            BreathingDebugLog.sensorLine(at: Date(), since: 0.5, sample: sample, tracker: nil, lungScale: 1, calendar: utc),
-            BreathingDebugLog.frameLine(at: Date(), since: 0.5, target: 0.4, shown: 0.35, airClock: 1.5, calendar: utc),
-            BreathingDebugLog.eventLine(at: Date(), since: 0.5, "phase Inhale", calendar: utc),
-        ]
-        for line in lines {
-            #expect(line.split(separator: ",", omittingEmptySubsequences: false).count == columns)
-            #expect(!line.contains("\n"))
-        }
-        #expect(BreathingDebugLog.header.hasPrefix("clock,t,kind,"))
-        // The air's clock (wave, highlight, bubbles) is in the frame note, so a hold can be checked as still.
-        #expect(BreathingDebugLog.frameLine(at: Date(), since: 0, target: 1, shown: 1, airClock: 1.5, calendar: utc)
-                    .hasSuffix(",airClock=1.500"))
-        #expect(BreathingDebugLog.eventLine(at: Date(), since: 0, "a, b", calendar: utc).contains("a; b"))   // no stray commas
-    }
-
-    // The raw tilt and the smoothed level come straight from the tracker, in degrees, beside its lungStep
-    // and the lungs' size and air; during calibration (no tracker yet) those fields are blank.
-    @Test func sensorLinesCarryTheTrackersValues() throws {
-        let profile = try #require(SyntheticChest.profile)
-        var tracker = BreathTracker(profile: profile)
-        let r = 0.5 * Double.pi / 180
-        let sample = BreathMotionSample(time: 1, gravity: SIMD3(0, sin(r), -cos(r)), userAcceleration: 0.004)
-        tracker.add(sample, learnInhale: false)
-        #expect(abs(tracker.tilt - (sample.gravity * profile.axis).sum()) < 1e-12)
-        #expect(tracker.smoothedLevel == tracker.tilt)                  // the first reading starts the smoothing
-        let line = BreathingDebugLog.sensorLine(at: Date(timeIntervalSince1970: 0), since: 2.25, sample: sample,
-                                                tracker: tracker, lungScale: 1.25, calendar: utc)
-        let fields = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-        let header = BreathingDebugLog.header.split(separator: ",").map(String.init)
-        func field(_ name: String) -> String { header.firstIndex(of: name).map { fields[$0] } ?? "missing" }
-        #expect(field("clock") == "00:00:00.000")
-        #expect(field("t") == "2.250")
-        #expect(field("kind") == "sensor")
-        #expect(abs((Double(field("tilt_deg")) ?? 0) - tracker.tilt * 180 / .pi) < 1e-4)
-        #expect(field("lungStep") == String(format: "%.4f", tracker.lungStep))
-        #expect(field("lungScale") == "1.2500")
-        #expect(field("air") == "0.5000")
-
-        let calibrating = BreathingDebugLog.sensorLine(at: Date(), since: 0, sample: sample, tracker: nil, lungScale: 1, calendar: utc)
-        let blank = calibrating.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-        #expect(blank[header.firstIndex(of: "tilt_deg") ?? 0] == "")
-        #expect(blank[header.firstIndex(of: "gy") ?? 0] != "")
-    }
-
-    @Test func theRecorderWritesOneFilePerSession() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let recorder = BreathingDebugRecorder(directory: folder, echo: false)
-        #expect(!recorder.isRecording)
-        recorder.event("ignored before begin")
-        recorder.begin()
-        #expect(recorder.isRecording)
-        recorder.event("calibration start")
-        recorder.frame(target: 0.5, shown: 0.4, airClock: 0)
-        recorder.end()
-        #expect(!recorder.isRecording)
-        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-        #expect(files.count == 1)
-        let name = try #require(files.first)
-        #expect(name.hasPrefix("breathing-") && name.hasSuffix(".csv"))
-        let text = try String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
-        let lines = text.split(separator: "\n")
-        #expect(lines.first.map(String.init) == BreathingDebugLog.header)
-        #expect(lines.count == 5)                                       // header, begin, event, frame, end
-        #expect(!text.contains("ignored before begin"))
-    }
-}
-#endif
-
-// Joel, 2026-11-22: the listening bar becomes a time ring (our own design, the app's teal) with tick marks,
-// counting down the 8 seconds and showing the time left.
-struct BreathingTimeRingTests {
-
-    @Test func showsWholeSecondsLeftCountingDownFromEight() {
-        #expect(BreathingListening.seconds == 8)
-        #expect(BreathingListening.secondsLeft(elapsed: 0) == 8)
-        #expect(BreathingListening.secondsLeft(elapsed: 0.2) == 8)        // 7.8 s left still reads 8
-        #expect(BreathingListening.secondsLeft(elapsed: 1) == 7)
-        #expect(BreathingListening.secondsLeft(elapsed: 4.5) == 4)
-        #expect(BreathingListening.secondsLeft(elapsed: 7.99) == 1)
-        #expect(BreathingListening.secondsLeft(elapsed: 8) == 0)
-        #expect(BreathingListening.secondsLeft(elapsed: 30) == 0)          // never negative
-        #expect(BreathingListening.secondsLeft(elapsed: -2) == 8)          // a clock step back never adds time
-        #expect(BreathingListening.secondsLeft(elapsed: .nan) == 8)
-    }
-
-    @Test func theRingEmptiesSmoothlyAsTimeRunsOut() {
-        #expect(BreathingListening.fractionLeft(elapsed: 0) == 1)
-        #expect(BreathingListening.fractionLeft(elapsed: 2) == 0.75)
-        #expect(BreathingListening.fractionLeft(elapsed: 4) == 0.5)
-        #expect(BreathingListening.fractionLeft(elapsed: 8) == 0)
-        #expect(BreathingListening.fractionLeft(elapsed: 9) == 0)
-        #expect(BreathingListening.fractionLeft(elapsed: -1) == 1)
-        #expect(BreathingListening.fractionLeft(elapsed: .nan) == 1)
-        var previous = 1.0
-        for step in 1...80 {
-            let value = BreathingListening.fractionLeft(elapsed: Double(step) / 10)
-            #expect(value <= previous && previous - value <= 0.0126)
-            previous = value
-        }
-    }
-
-    // One tick per second plus minor ticks between, like a stopwatch face.
-    @Test func theRingHasATickForEverySecond() {
-        #expect(BreathingListening.majorTicks == 8)
-        #expect(BreathingListening.ticksPerSecond == 5)
-        #expect(BreathingListening.tickCount == 40)
-        #expect(BreathingListening.isMajorTick(0) && BreathingListening.isMajorTick(5) && !BreathingListening.isMajorTick(3))
-    }
-
-    @Test func voiceOverHearsTheTimeLeft() {
-        #expect(BreathingListening.timeLeftLabel(secondsLeft: 8) == "8 seconds left")
-        #expect(BreathingListening.timeLeftLabel(secondsLeft: 1) == "1 second left")
-        #expect(BreathingListening.timeLeftLabel(secondsLeft: 0) == "Done")
-    }
-}
-
-// Joel, 2026-11-22 (phone test): tilting the phone pumped the air with no breath, so the tilt sensing cheats.
-// It is switched off behind one constant (the code stays). With it off, the lungs follow the coach's timer:
-// fill on "Breathe in", stay full on the hold, empty on "Breathe out", stay empty on the hold.
-struct BreathSensingOffTests {
-
-    @Test func tiltSensingIsOffInTheApp() {
-        #expect(BreathSensing.tiltEnabled == false)
-        #expect(!BreathSensing.showsBetaChip)
-        #expect(!BreathSensing.listensFirst)          // no 8-second listen when nothing is sensed
-    }
-
-    // With sensing off nothing can be "not detected", so the session never pauses for a missing breath.
-    @Test func withSensingOffEveryPhaseCountsAsBreathed() {
-        #expect(BreathSensing.breathDetected(watched: false, tiltEnabled: false))
-        #expect(BreathSensing.breathDetected(watched: true, tiltEnabled: false))
-        #expect(!BreathSensing.breathDetected(watched: false, tiltEnabled: true))   // the old path is unchanged
-        #expect(BreathSensing.breathDetected(watched: true, tiltEnabled: true))
-    }
-
-    @Test func aTimerSessionRunsEveryCycleWithoutPausing() {
+    @Test func aTimerSessionRunsEveryCycle() {
         var coach = BreathingCoach()
         var finished = false
         for _ in 0..<(BreathingCueScript.cycles * 4) {
             for phase in BreathingPhase.allCases {
-                let action = coach.phaseEnded(phase, breathDetected: BreathSensing.breathDetected(watched: false, tiltEnabled: false))
-                #expect(action != .pause)
-                if action == .finished { finished = true; break }
+                if coach.phaseEnded(phase) == .finished { finished = true; break }
             }
             if finished { break }
         }
         #expect(finished)
-        #expect(coach.pauses == 0)
         #expect(coach.countsForStreak)
     }
 
@@ -3159,6 +2497,25 @@ struct BreathSensingOffTests {
     }
 }
 
+// Joel, 2026-11-23 ("Delete the tilt path"): Breathing is timer-only, so the app has no motion-sensor code at
+// all. The test host is the app itself, so its own executable files can be checked: none may use CoreMotion's
+// CMMotionManager or link the CoreMotion framework. (The Release build is checked the same way in the task log.)
+struct BreathingTimerOnlyTests {
+
+    @Test func theAppNeverAsksForTheMotionSensor() throws {
+        let app = Bundle.main.bundleURL
+        let executable = Bundle.main.executableURL?.lastPathComponent
+        let files = try FileManager.default.contentsOfDirectory(at: app, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent == executable || $0.pathExtension == "dylib" }
+        #expect(files.contains { $0.lastPathComponent == executable }, "the app's executable was not found in \(app.path)")
+        for file in files {
+            let data = try Data(contentsOf: file)
+            #expect(data.range(of: Data("CMMotionManager".utf8)) == nil, "\(file.lastPathComponent) uses CMMotionManager")
+            #expect(data.range(of: Data("CoreMotion.framework".utf8)) == nil, "\(file.lastPathComponent) links CoreMotion")
+        }
+    }
+}
+
 // Joel, 2026-11-22: a short 3D "How it works" guide for Breathing. It shows on the first open of Breathing and
 // from a "How it works" button; Reduce Motion and VoiceOver get the same steps as still panels. "Seen" is one
 // Bool in UserDefaults. Joel, 2026-11-23 (option 1): Breathing runs on the coach's timer only, with no breath
@@ -3193,15 +2550,9 @@ struct BreathingGuideTests {
         for wrong in ["on your chest", "on your stomach", "lie down", "lying"] { #expect(!all.contains(wrong), "\(wrong)") }
     }
 
-    // The coach's lines and screen text on the timer path make no sensing claim either. The lines that do
-    // (settle, calibrate, calibrateAgain, letsBegin, noMotionSensor, pauseTip, the listening card, the "listening to
-    // your breathing" VoiceOver state, the BETA chip) belong to the tilt path, which is off; this pins that the
-    // timer path never reaches them.
+    // The coach's lines and screen text make no sensing claim either. (The tilt path's lines, which did, were
+    // deleted with it on 2026-11-23; every line the coach can say is checked here.)
     @Test func theTimerPathMakesNoSensingClaim() {
-        #expect(!BreathSensing.tiltEnabled)
-        #expect(!BreathSensing.listensFirst)                                    // no listen: no card, no settle/calibrate lines
-        #expect(!BreathSensing.showsBetaChip)
-        #expect(BreathSensing.breathDetected(watched: false) && BreathSensing.breathDetected(watched: true))  // never pauses
         let timerLines = [BreathingCueScript.opening(name: "Sam"), BreathingCueScript.opening(name: nil, coach: .jabe),
                           BreathingCueScript.thanks, BreathingCueScript.readyQuestion, BreathingCueScript.readyAgain,
                           BreathingCueScript.declined, BreathingCueScript.timerBegin, BreathingCueScript.congratulations,
@@ -3209,8 +2560,9 @@ struct BreathingGuideTests {
                           BreathingCueScript.goodbye, BreathingCueScript.pickCoachQuestion, BreathingCueScript.pickCoachHint,
                           BreathingCueScript.header]
             + BreathingPhase.allCases.map(BreathingCueScript.cue(for:))
-            + [Lungs3D.accessibilityValue(for: LungsMotion.restScale, listening: false),
-               Lungs3D.accessibilityValue(for: LungsMotion.fullScale, listening: false)]
+            + BreathingCueScript.allSpokenLines(name: "Sam")
+            + [Lungs3D.accessibilityValue(for: LungsMotion.restScale),
+               Lungs3D.accessibilityValue(for: LungsMotion.fullScale)]
         for line in timerLines.map({ $0.lowercased() }) {
             for claim in ["tilt", "motion sensor", "camera", "feel your breath", "feeling your breath", "can feel",
                           "listening to your breathing", "follow along with you", "keep it still"] {
