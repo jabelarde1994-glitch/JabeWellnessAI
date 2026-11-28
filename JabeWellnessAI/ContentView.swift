@@ -1058,15 +1058,40 @@ final class AIService {
     /// The newest messages whose combined text fits in `maxChars`, oldest first. The newest
     /// message is always kept, even alone over budget, so the user's latest words are never
     /// dropped.
-    static func recentHistory(_ history: [ChatMessage], maxChars: Int) -> [ChatMessage] {
+    static func recentHistory(
+        _ history: [ChatMessage],
+        maxChars: Int,
+        maxMessageUnits: Int = AIService.maxMessageUnits
+    ) -> [ChatMessage] {
         var kept: [ChatMessage] = []
         var used = 0
         for message in history.reversed() {
-            used += message.content.count
+            let capped = cappedMessage(message, maxUnits: maxMessageUnits)
+            used += capped.content.utf16.count
             if used > maxChars && !kept.isEmpty { break }
-            kept.append(message)
+            kept.append(capped)
         }
         return kept.reversed()
+    }
+
+    /// Largest single message sent to the model, in UTF-16 units (what the Worker counts against
+    /// its 20,000 limit). The newest message is always kept, so without this one huge paste
+    /// could cross the limit by itself.
+    static let maxMessageUnits = 12_000
+
+    /// The message with its text cut to `maxUnits` UTF-16 units, never splitting a character.
+    private static func cappedMessage(_ message: ChatMessage, maxUnits: Int) -> ChatMessage {
+        guard message.content.utf16.count > maxUnits else { return message }
+        var text = ""
+        var units = 0
+        for ch in message.content {
+            let n = String(ch).utf16.count
+            if units + n > maxUnits { break }
+            text.append(ch)
+            units += n
+        }
+        // Only used to build the request, never saved, so a fresh id is harmless.
+        return ChatMessage(content: text, isUser: message.isUser, mood: message.mood, timestamp: message.timestamp)
     }
 
     func send(

@@ -907,6 +907,30 @@ struct RecentHistoryTests {
     @Test func emptyHistoryStaysEmpty() {
         #expect(AIService.recentHistory([], maxChars: 10).isEmpty)
     }
+
+    // L4 (2026-10-11 review): the Worker counts UTF-16 units and rejects bodies over 20,000,
+    // so one huge pasted message must be capped even though the newest message is always kept.
+    @Test func aHugeNewestMessageIsCappedBelowTheWorkerLimit() {
+        let h = [msg(String(repeating: "x", count: 30_000))]
+        let kept = AIService.recentHistory(h, maxChars: 8_000)
+        #expect(kept.count == 1)
+        #expect((kept.first?.content.utf16.count ?? 0) <= 12_000)
+    }
+
+    @Test func aHugeEmojiMessageIsCappedByUTF16UnitsAndStaysValid() {
+        let h = [msg(String(repeating: "😀", count: 30_000))]
+        let kept = AIService.recentHistory(h, maxChars: 8_000)
+        let text = kept.first?.content ?? ""
+        #expect(text.utf16.count <= 12_000)
+        #expect(!text.isEmpty)
+        #expect(text.allSatisfy { $0 == "😀" })
+    }
+
+    @Test func historyBudgetCountsUTF16UnitsNotCharacters() {
+        // Each emoji is 1 Character but 2 UTF-16 units: 3 x 3 = 9 units each message.
+        let h = [msg("😀😀😀"), msg("😀😀😀", user: false), msg("😀😀😀")]
+        #expect(AIService.recentHistory(h, maxChars: 12).count == 2)
+    }
 }
 
 // MARK: - SafetyChecker
