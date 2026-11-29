@@ -3440,11 +3440,23 @@ struct JabeWellnessAIApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if hasSeenOnboarding {
-                SplashScreen()
+            #if DEBUG
+            if MicBreathSpike.requested {
+                MicBreathSpikeView()           // the microphone breath spike, `-breathSpike mic` only (MicBreathSpike.swift)
             } else {
-                OnboardingView()
+                appContent
             }
+            #else
+            appContent
+            #endif
+        }
+    }
+
+    @ViewBuilder private var appContent: some View {
+        if hasSeenOnboarding {
+            SplashScreen()
+        } else {
+            OnboardingView()
         }
     }
 }
