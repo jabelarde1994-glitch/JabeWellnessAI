@@ -1163,7 +1163,7 @@ struct CrisisMessageMoodTests {
 
 // MARK: - Microphone breath spike (DEBUG only, prototype)
 // The spike screen (`-breathSpike mic`) turns microphone sound into one loudness number per 50 ms (RMS),
-// smooths it (EMA, 0.3 s), and logs it against a 4 s in / 4 s out pacer. These pin the maths on made-up
+// smooths it (EMA, 0.3 s), and logs it against a 3 s in / 3 s out pacer. These pin the maths on made-up
 // sound, so no microphone is needed.
 #if DEBUG
 struct MicBreathEnvelopeTests {
@@ -1271,35 +1271,35 @@ struct MicBreathEnvelopeTests {
         #expect(abs((second.first?.t ?? 0) - 1.05) < 1e-9)
     }
 
-    @Test func thePacerIsFiveSecondsStillThenSixCyclesOfFourInFourOut() {
-        #expect(MicBreathPacer.totalSeconds == 53)
+    @Test func thePacerIsFiveSecondsStillThenSixCyclesOfThreeInThreeOut() {
+        #expect(MicBreathPacer.totalSeconds == 41)
         #expect(MicBreathPacer.phase(at: -1) == .still)
         #expect(MicBreathPacer.phase(at: 0) == .still)
         #expect(MicBreathPacer.phase(at: 4.99) == .still)
         #expect(MicBreathPacer.phase(at: 5) == .breatheIn(1))
-        #expect(MicBreathPacer.phase(at: 8.99) == .breatheIn(1))
-        #expect(MicBreathPacer.phase(at: 9) == .breatheOut(1))
-        #expect(MicBreathPacer.phase(at: 12.99) == .breatheOut(1))
-        #expect(MicBreathPacer.phase(at: 13) == .breatheIn(2))
-        #expect(MicBreathPacer.phase(at: 45) == .breatheIn(6))
-        #expect(MicBreathPacer.phase(at: 49) == .breatheOut(6))
-        #expect(MicBreathPacer.phase(at: 52.99) == .breatheOut(6))
-        #expect(MicBreathPacer.phase(at: 53) == .done)
+        #expect(MicBreathPacer.phase(at: 7.99) == .breatheIn(1))
+        #expect(MicBreathPacer.phase(at: 8) == .breatheOut(1))
+        #expect(MicBreathPacer.phase(at: 10.99) == .breatheOut(1))
+        #expect(MicBreathPacer.phase(at: 11) == .breatheIn(2))
+        #expect(MicBreathPacer.phase(at: 35) == .breatheIn(6))
+        #expect(MicBreathPacer.phase(at: 38) == .breatheOut(6))
+        #expect(MicBreathPacer.phase(at: 40.99) == .breatheOut(6))
+        #expect(MicBreathPacer.phase(at: 41) == .done)
         #expect(MicBreathPacer.phase(at: 500) == .done)
         #expect(MicBreathPacer.Phase.breatheIn(3).label == "in")
         #expect(MicBreathPacer.Phase.breatheOut(3).cycle == 3)
         #expect(MicBreathPacer.Phase.still.cycle == nil)
 
-        // The pacer bar fills over each 4 s in-breath and empties over each 4 s out-breath.
+        // The pacer bar fills over each 3 s in-breath and empties over each 3 s out-breath.
         #expect(MicBreathPacer.level(at: 2) == 0)
-        #expect(abs(MicBreathPacer.level(at: 7) - 0.5) < 1e-9)
-        #expect(abs(MicBreathPacer.level(at: 9) - 1) < 1e-9)
-        #expect(abs(MicBreathPacer.level(at: 11) - 0.5) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 6.5) - 0.5) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 8) - 1) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 9.5) - 0.5) < 1e-9)
         #expect(MicBreathPacer.level(at: 60) == 0)
 
         let events = MicBreathPacer.events
         #expect(events.count == 14)
-        #expect(events.map(\.t) == [0, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53])
+        #expect(events.map(\.t) == [0, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41])
         #expect(events.first?.label == "pace still")
         #expect(events.count > 2 && events[1].label == "pace in" && events[2].label == "pace out")
         #expect(events.last?.label == "pace end")

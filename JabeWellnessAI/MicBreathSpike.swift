@@ -21,7 +21,7 @@ import Accelerate
 nonisolated enum MicBreathSpike {
     static let micLabel = "Microphone on: Jabe is listening to how loud your breathing is. No sound is saved or sent."
     static let testBuildNote = "Test build: only loudness numbers (never sound) go to a CSV on this phone, for Share CSV."
-    static let instructions = "Hold the phone 30 to 60 cm from your face. Press Start and stay quiet for 5 seconds, then breathe with the pacer: 4 seconds in, 4 seconds out, 6 times. It stops by itself at the end. Then press Share CSV."
+    static let instructions = "Hold the phone 30 to 60 cm from your face. Press Start and stay quiet for 5 seconds, then breathe with the pacer: 3 seconds in, 3 seconds out, 6 times. It stops by itself at the end. Then press Share CSV."
 
     static func isRequested(from raw: String?) -> Bool { raw == "mic" }
     static var requested: Bool { isRequested(from: UserDefaults.standard.string(forKey: "breathSpike")) }
@@ -126,12 +126,12 @@ nonisolated struct MicBreathEnvelopeFollower {
     }
 }
 
-/// 5 s still (a quiet baseline), then 6 cycles of 4 s in and 4 s out. Times are seconds from the first
+/// 5 s still (a quiet baseline), then 6 cycles of 3 s in and 3 s out. Times are seconds from the first
 /// microphone sample.
 nonisolated enum MicBreathPacer {
     static let stillSeconds = 5.0
-    static let inSeconds = 4.0
-    static let outSeconds = 4.0
+    static let inSeconds = 3.0
+    static let outSeconds = 3.0
     static let cycles = 6
     static var cycleSeconds: Double { inSeconds + outSeconds }
     static var totalSeconds: Double { stillSeconds + Double(cycles) * cycleSeconds }
@@ -494,7 +494,7 @@ struct MicBreathSpikeView: View {
     }
 
     private var promptDetail: String {
-        guard model.state == .on else { return model.finished ? "6 of 6 cycles" : "4 s in, 4 s out, 6 times" }
+        guard model.state == .on else { return model.finished ? "6 of 6 cycles" : "3 s in, 3 s out, 6 times" }
         let t = model.t
         switch model.phase {
         case .still:
