@@ -21,7 +21,11 @@ import Accelerate
 nonisolated enum MicBreathSpike {
     static let micLabel = "Microphone on: Jabe is listening to how loud your breathing is. No sound is saved or sent."
     static let testBuildNote = "Test build: only loudness numbers (never sound) go to a CSV on this phone, for Share CSV."
-    static let instructions = "Hold the phone 30 to 60 cm from your face. Press Start and stay quiet for 5 seconds, then breathe with the pacer: 3 seconds in, 3 seconds out, 6 times. It stops by itself at the end. Then press Share CSV."
+    static let instructions = "Hold the phone 30 to 60 cm from your face. Press Start and stay quiet for 5 seconds, then breathe with the pacer: 3 seconds in, 3 seconds out, 3 times. It stops by itself at the end. Then press Share CSV."
+    /// Under the pacer word before a run, under it after a run, and the status line once a run has finished.
+    static let planDetail = "3 s in, 3 s out, 3 times"
+    static let finishedDetail = "3 of 3 cycles"
+    static let finishedStatus = "Done: 3 cycles logged. Press Share CSV, then do the second run."
 
     static func isRequested(from raw: String?) -> Bool { raw == "mic" }
     static var requested: Bool { isRequested(from: UserDefaults.standard.string(forKey: "breathSpike")) }
@@ -126,13 +130,13 @@ nonisolated struct MicBreathEnvelopeFollower {
     }
 }
 
-/// 5 s still (a quiet baseline), then 6 cycles of 3 s in and 3 s out. Times are seconds from the first
-/// microphone sample.
+/// 5 s still (a quiet baseline), then 3 cycles of 3 s in and 3 s out: 23 s in all. Times are seconds from
+/// the first microphone sample.
 nonisolated enum MicBreathPacer {
     static let stillSeconds = 5.0
     static let inSeconds = 3.0
     static let outSeconds = 3.0
-    static let cycles = 6
+    static let cycles = 3
     static var cycleSeconds: Double { inSeconds + outSeconds }
     static var totalSeconds: Double { stillSeconds + Double(cycles) * cycleSeconds }
 
@@ -506,7 +510,7 @@ final class MicBreathSpikeModel: ObservableObject {
         recorder?.end()
         recorder = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        status = finished ? "Done: 6 cycles logged. Press Share CSV, then do the second run."
+        status = finished ? MicBreathSpike.finishedStatus
                           : "Stopped before the end. Press Start to run it again."
     }
 
@@ -584,7 +588,7 @@ struct MicBreathSpikeView: View {
     }
 
     private var promptDetail: String {
-        guard model.state == .on else { return model.finished ? "6 of 6 cycles" : "3 s in, 3 s out, 6 times" }
+        guard model.state == .on else { return model.finished ? MicBreathSpike.finishedDetail : MicBreathSpike.planDetail }
         let t = model.t
         switch model.phase {
         case .still:

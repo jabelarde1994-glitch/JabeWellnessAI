@@ -1271,8 +1271,14 @@ struct MicBreathEnvelopeTests {
         #expect(abs((second.first?.t ?? 0) - 1.05) < 1e-9)
     }
 
-    @Test func thePacerIsFiveSecondsStillThenSixCyclesOfThreeInThreeOut() {
-        #expect(MicBreathPacer.totalSeconds == 41)
+    @Test func thePacerIsFiveSecondsStillThenThreeCyclesOfThreeInThreeOut() {
+        // 5 s still + 3 cycles × (3 s in + 3 s out) = 23 s.
+        #expect(MicBreathPacer.stillSeconds == 5)
+        #expect(MicBreathPacer.inSeconds == 3)
+        #expect(MicBreathPacer.outSeconds == 3)
+        #expect(MicBreathPacer.cycles == 3)
+        #expect(MicBreathPacer.cycleSeconds == 6)
+        #expect(MicBreathPacer.totalSeconds == 23)
         #expect(MicBreathPacer.phase(at: -1) == .still)
         #expect(MicBreathPacer.phase(at: 0) == .still)
         #expect(MicBreathPacer.phase(at: 4.99) == .still)
@@ -1281,10 +1287,12 @@ struct MicBreathEnvelopeTests {
         #expect(MicBreathPacer.phase(at: 8) == .breatheOut(1))
         #expect(MicBreathPacer.phase(at: 10.99) == .breatheOut(1))
         #expect(MicBreathPacer.phase(at: 11) == .breatheIn(2))
-        #expect(MicBreathPacer.phase(at: 35) == .breatheIn(6))
-        #expect(MicBreathPacer.phase(at: 38) == .breatheOut(6))
-        #expect(MicBreathPacer.phase(at: 40.99) == .breatheOut(6))
-        #expect(MicBreathPacer.phase(at: 41) == .done)
+        #expect(MicBreathPacer.phase(at: 14) == .breatheOut(2))
+        #expect(MicBreathPacer.phase(at: 17) == .breatheIn(3))
+        #expect(MicBreathPacer.phase(at: 20) == .breatheOut(3))
+        #expect(MicBreathPacer.phase(at: 22.99) == .breatheOut(3))
+        #expect(MicBreathPacer.phase(at: 23) == .done)            // no fourth cycle
+        #expect(MicBreathPacer.phase(at: 26) == .done)
         #expect(MicBreathPacer.phase(at: 500) == .done)
         #expect(MicBreathPacer.Phase.breatheIn(3).label == "in")
         #expect(MicBreathPacer.Phase.breatheOut(3).cycle == 3)
@@ -1295,14 +1303,30 @@ struct MicBreathEnvelopeTests {
         #expect(abs(MicBreathPacer.level(at: 6.5) - 0.5) < 1e-9)
         #expect(abs(MicBreathPacer.level(at: 8) - 1) < 1e-9)
         #expect(abs(MicBreathPacer.level(at: 9.5) - 0.5) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 21.5) - 0.5) < 1e-9)     // last out-breath, halfway
+        #expect(MicBreathPacer.level(at: 24) == 0)                    // past the end: no fourth in-breath
         #expect(MicBreathPacer.level(at: 60) == 0)
 
+        // Pace marks: still at 0, then in/out every 3 s for three cycles, then the end mark at 23 s.
         let events = MicBreathPacer.events
-        #expect(events.count == 14)
-        #expect(events.map(\.t) == [0, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41])
-        #expect(events.first?.label == "pace still")
-        #expect(events.count > 2 && events[1].label == "pace in" && events[2].label == "pace out")
-        #expect(events.last?.label == "pace end")
+        #expect(events.count == 8)
+        #expect(events.map(\.t) == [0, 5, 8, 11, 14, 17, 20, 23])
+        #expect(events.map(\.label) == ["pace still", "pace in", "pace out", "pace in", "pace out",
+                                        "pace in", "pace out", "pace end"])
+    }
+
+    @Test func theRunStopsByItselfTwoSecondsAfterTheThirdOutBreath() {
+        // Listening ends 2 s after the last out-breath: 23 + 2 = 25 s from the first sample.
+        #expect(MicBreathSpikeModel.tailSeconds == 2)
+        #expect(MicBreathPacer.totalSeconds + MicBreathSpikeModel.tailSeconds == 25)
+    }
+
+    @Test func theOnScreenTextSaysThreeCycles() {
+        #expect(MicBreathSpike.instructions.contains("3 seconds in, 3 seconds out, 3 times."))
+        #expect(!MicBreathSpike.instructions.contains("6 times"))
+        #expect(MicBreathSpike.planDetail == "3 s in, 3 s out, 3 times")
+        #expect(MicBreathSpike.finishedDetail == "3 of 3 cycles")
+        #expect(MicBreathSpike.finishedStatus == "Done: 3 cycles logged. Press Share CSV, then do the second run.")
     }
 
     @Test func theCSVHoldsOnlyTimesLoudnessAndPhaseUnderItsOwnPrefix() {
@@ -1383,6 +1407,19 @@ struct MicBreathPeakLogTests {
         }
     }
 
+    @Test func threeCyclesGiveExactlySixPhaseWindowsThreeInAndThreeOut() {
+        #expect(MicBreathPeak.windows == [
+            MicBreathPeak.Window(phase: .breatheIn(1), start: 5, end: 8),
+            MicBreathPeak.Window(phase: .breatheOut(1), start: 8, end: 11),
+            MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14),
+            MicBreathPeak.Window(phase: .breatheOut(2), start: 14, end: 17),
+            MicBreathPeak.Window(phase: .breatheIn(3), start: 17, end: 20),
+            MicBreathPeak.Window(phase: .breatheOut(3), start: 20, end: 23),
+        ])
+        #expect(MicBreathPeak.windows.filter { $0.phase.label == "in" }.count == 3)
+        #expect(MicBreathPeak.windows.filter { $0.phase.label == "out" }.count == 3)
+    }
+
     @Test func thePeakRowKeepsTheEightColumnsAndCarriesTheWindowInTheNote() {
         let breatheIn = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
         let row = MicBreathCSV.peakRow(clock: "c", window: breatheIn,
@@ -1396,7 +1433,7 @@ struct MicBreathPeakLogTests {
     }
 
     @Test func aFullRunWritesOnePeakRowPerPhaseAndLeavesTheOtherRowsAsTheyWere() {
-        // 50 ms values from 0.05 s to 43 s (the run plus its 2 s tail). Quiet, except one loud value
+        // 50 ms values from 0.05 s to 25 s (the 23 s run plus its 2 s tail). Quiet, except one loud value
         // 1 s into each in-breath and 2 s into each out-breath.
         let pacer = MicBreathPacer.self
         var loud: [Double: Float] = [:]
@@ -1436,9 +1473,11 @@ struct MicBreathPeakLogTests {
             return MicBreathCSV.peakRow(clock: "c", window: window,
                                         peak: MicBreathPeak.Peak(t: t, envelope: loud[t] ?? 0))
         }
-        #expect(peaks.count == pacer.cycles * 2)
+        #expect(peaks.count == 6)
         #expect(peaks == expected)
         #expect(peaks.first == "c,6.000,peak,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1")
+        #expect(peaks.last == "c,22.000,peak,,0.320000,,,expected=out; start=20.000; end=23.000; cycle=3")
+        #expect(lines.filter { Self.kind(of: $0) == "pace" }.last == "c,23.000,pace,,,,,pace end")
 
         // Each is written when its phase ends: after the phase's last env row, just before the next pace mark.
         for (window, row) in zip(MicBreathPeak.windows, peaks) {
