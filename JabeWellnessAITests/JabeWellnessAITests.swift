@@ -1339,4 +1339,126 @@ struct MicBreathEnvelopeTests {
         #expect(MicBreathRecorder(directory: nil).begin(at: Date()) == nil)
     }
 }
+
+/// The peak rows: when each breath phase ends, one "peak" row with the time and value of the loudest
+/// 50 ms envelope value inside that phase. Pure logic on made-up values, so no microphone is needed.
+struct MicBreathPeakLogTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    static func point(_ t: Double, _ envelope: Float) -> Point { Point(t: t, rms: envelope, envelope: envelope) }
+
+    static func kind(of line: String) -> String {
+        let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+        return fields.count > 2 ? String(fields[2]) : ""
+    }
+
+    @Test func thePeakIsTheLoudestEnvelopeValueInsideThePhaseWindow() {
+        let points = [Self.point(4.95, 0.9), Self.point(5, 0.1), Self.point(6.5, 0.4),
+                      Self.point(7.95, 0.3), Self.point(8, 0.8)]
+        #expect(MicBreathPeak.peak(of: points, from: 5, to: 8) == MicBreathPeak.Peak(t: 6.5, envelope: 0.4))
+        // The start counts and the end does not: the same rule as the env rows' phase column.
+        #expect(MicBreathPeak.peak(of: [Self.point(5, 0.2), Self.point(8, 0.9)], from: 5, to: 8)
+                == MicBreathPeak.Peak(t: 5, envelope: 0.2))
+        // Two equal values: the earlier one wins, so the result never depends on order of ties.
+        #expect(MicBreathPeak.peak(of: [Self.point(6, 0.5), Self.point(7, 0.5)], from: 5, to: 8)?.t == 6)
+    }
+
+    @Test func aWindowWithNoSamplesHasNoPeakAndDoesNotCrash() {
+        #expect(MicBreathPeak.peak(of: [], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.peak(of: [Self.point(1, 0.5), Self.point(9, 0.5)], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.peak(of: [Self.point(6, 0.5)], from: 8, to: 5) == nil)      // a backwards window
+        #expect(MicBreathPeak.peak(of: [Self.point(6, .nan)], from: 5, to: 8) == nil)     // not a number
+    }
+
+    @Test func thePhaseWindowsFollowThePacer() {
+        let windows = MicBreathPeak.windows
+        #expect(windows.count == MicBreathPacer.cycles * 2)
+        #expect(windows.first == MicBreathPeak.Window(phase: .breatheIn(1), start: 5, end: 8))
+        #expect(windows.count > 1 && windows[1] == MicBreathPeak.Window(phase: .breatheOut(1), start: 8, end: 11))
+        #expect(windows.last?.phase == .breatheOut(MicBreathPacer.cycles))
+        #expect(windows.last?.end == MicBreathPacer.totalSeconds)
+        for window in windows {
+            #expect(MicBreathPacer.phase(at: window.start) == window.phase)
+            #expect(MicBreathPacer.phase(at: window.end - 0.001) == window.phase)
+        }
+    }
+
+    @Test func thePeakRowKeepsTheEightColumnsAndCarriesTheWindowInTheNote() {
+        let breatheIn = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
+        let row = MicBreathCSV.peakRow(clock: "c", window: breatheIn,
+                                       peak: MicBreathPeak.Peak(t: 12.35, envelope: 0.0012346))
+        #expect(row == "c,12.350,peak,,0.001235,,,expected=in; start=11.000; end=14.000; cycle=2")
+        #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
+        // A phase with no 50 ms values (sound went missing) still gets its row, with t and envelope empty.
+        let breatheOut = MicBreathPeak.Window(phase: .breatheOut(2), start: 14, end: 17)
+        #expect(MicBreathCSV.peakRow(clock: "c", window: breatheOut, peak: nil)
+                == "c,,peak,,,,,expected=out; start=14.000; end=17.000; cycle=2")
+    }
+
+    @Test func aFullRunWritesOnePeakRowPerPhaseAndLeavesTheOtherRowsAsTheyWere() {
+        // 50 ms values from 0.05 s to 43 s (the run plus its 2 s tail). Quiet, except one loud value
+        // 1 s into each in-breath and 2 s into each out-breath.
+        let pacer = MicBreathPacer.self
+        var loud: [Double: Float] = [:]
+        for k in 0..<pacer.cycles {
+            let start = pacer.stillSeconds + Double(k) * pacer.cycleSeconds
+            loud[start + 1] = 0.5 + Float(k) / 100
+            loud[start + pacer.inSeconds + 2] = 0.3 + Float(k) / 100
+        }
+        let count = Int((pacer.totalSeconds + MicBreathSpikeModel.tailSeconds) * 20)
+        let points = (1...count).map { i in
+            let t = Double(i) / 20
+            return Self.point(t, loud[t] ?? 0.01)
+        }
+
+        // Fed in uneven batches, as the microphone delivers them (including an empty one).
+        var logger = MicBreathLogger()
+        var lines: [String] = []
+        var start = 0
+        let sizes = [1, 0, 3, 20, 7, 64]
+        var k = 0
+        while start < points.count {
+            let end = min(points.count, start + sizes[k % sizes.count])
+            lines += logger.lines(for: Array(points[start..<end]), clock: "c")
+            start = end
+            k += 1
+        }
+
+        // The existing rows are exactly what they were before peak rows existed.
+        #expect(lines.filter { Self.kind(of: $0) == "env" } == points.map { MicBreathCSV.envelopeRow(clock: "c", point: $0) })
+        #expect(lines.filter { Self.kind(of: $0) == "pace" }
+                == MicBreathPacer.events.map { MicBreathCSV.paceRow(clock: "c", t: $0.t, label: $0.label) })
+
+        // One peak row per phase, in order, each at its loud value.
+        let peaks = lines.filter { Self.kind(of: $0) == "peak" }
+        let expected = MicBreathPeak.windows.map { window -> String in
+            let t = window.start + (window.phase.label == "in" ? 1 : 2)
+            return MicBreathCSV.peakRow(clock: "c", window: window,
+                                        peak: MicBreathPeak.Peak(t: t, envelope: loud[t] ?? 0))
+        }
+        #expect(peaks.count == pacer.cycles * 2)
+        #expect(peaks == expected)
+        #expect(peaks.first == "c,6.000,peak,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1")
+
+        // Each is written when its phase ends: after the phase's last env row, just before the next pace mark.
+        for (window, row) in zip(MicBreathPeak.windows, peaks) {
+            guard let i = lines.firstIndex(of: row) else { Issue.record("missing \(row)"); continue }
+            #expect(i > 0 && lines[i - 1].hasPrefix(String(format: "c,%.3f,env,", window.end - 0.05)))
+            #expect(i + 1 < lines.count && lines[i + 1].hasPrefix(String(format: "c,%.3f,pace,", window.end)))
+        }
+    }
+
+    @Test func aGapStillGivesEachEndedPhaseOneRowAndAnUnfinishedPhaseNone() {
+        var logger = MicBreathLogger()
+        // Sound from 0.05 s to 6 s, then nothing until 15 s: out-breath 1 and in-breath 2 got no values.
+        var lines = logger.lines(for: (1...120).map { Self.point(Double($0) / 20, $0 == 110 ? 0.4 : 0.01) }, clock: "c")
+        lines += logger.lines(for: [Self.point(15, 0.2), Self.point(15.05, 0.2)], clock: "c")
+        let peaks = lines.filter { Self.kind(of: $0) == "peak" }
+        #expect(peaks == ["c,5.500,peak,,0.400000,,,expected=in; start=5.000; end=8.000; cycle=1",
+                          "c,,peak,,,,,expected=out; start=8.000; end=11.000; cycle=1",
+                          "c,,peak,,,,,expected=in; start=11.000; end=14.000; cycle=2"])
+        // Out-breath 2 (14 to 17 s) has not ended, so it has no row yet.
+        #expect(!lines.contains { $0.contains("start=14.000") })
+    }
+}
 #endif

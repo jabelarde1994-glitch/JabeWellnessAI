@@ -195,7 +195,102 @@ nonisolated enum MicBreathPacer {
     }()
 }
 
+/// The loudest moment of each breath phase, for the "peak" rows. Only reads the 50 ms values already
+/// worked out above; it changes nothing about how they are made.
+nonisolated enum MicBreathPeak {
+    struct Peak: Equatable, Sendable {
+        let t: Double          // same clock as the env rows' t
+        let envelope: Float
+    }
+
+    /// One breath phase: from `start` (counted) to `end` (not counted), the same rule as the env rows' phase column.
+    struct Window: Equatable, Sendable {
+        let phase: MicBreathPacer.Phase
+        let start: Double
+        let end: Double
+    }
+
+    /// Every in-breath and out-breath of the pacer, in order.
+    static let windows: [Window] = (0..<MicBreathPacer.cycles).flatMap { k -> [Window] in
+        let start = MicBreathPacer.stillSeconds + Double(k) * MicBreathPacer.cycleSeconds
+        let middle = start + MicBreathPacer.inSeconds
+        return [Window(phase: .breatheIn(k + 1), start: start, end: middle),
+                Window(phase: .breatheOut(k + 1), start: middle, end: start + MicBreathPacer.cycleSeconds)]
+    }
+
+    /// The loudest smoothed value with `start <= t < end`; the earliest one on a tie. nil when the window
+    /// holds no values (sound went missing, or the window is empty or backwards).
+    static func peak(of points: [MicBreathEnvelopeFollower.Point], from start: Double, to end: Double) -> Peak? {
+        var best: Peak?
+        for point in points where point.t >= start && point.t < end && point.envelope.isFinite {
+            if let current = best, point.envelope <= current.envelope { continue }
+            best = Peak(t: point.t, envelope: point.envelope)
+        }
+        return best
+    }
+}
+
+/// Keeps the 50 ms values of the phase in progress and hands back each phase's peak once it has ended.
+nonisolated struct MicBreathPeakTracker {
+    private var next = 0
+    private var current: [MicBreathEnvelopeFollower.Point] = []
+
+    /// Call before logging the value at `t`: returns every phase that ended at or before `t` (once each),
+    /// with its peak (nil if it got no values).
+    mutating func close(before t: Double) -> [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?)] {
+        let windows = MicBreathPeak.windows
+        var ended: [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?)] = []
+        while next < windows.count, windows[next].end <= t {
+            let window = windows[next]
+            ended.append((window, MicBreathPeak.peak(of: current, from: window.start, to: window.end)))
+            current.removeAll(keepingCapacity: true)
+            next += 1
+        }
+        return ended
+    }
+
+    mutating func add(_ point: MicBreathEnvelopeFollower.Point) {
+        let windows = MicBreathPeak.windows
+        guard next < windows.count, point.t >= windows[next].start, point.t < windows[next].end else { return }
+        current.append(point)
+    }
+}
+
+/// Turns each batch of 50 ms values into CSV lines: for each value, the peak rows of any phase that has
+/// just ended, then the pace rows due by then, then the value's env row.
+nonisolated struct MicBreathLogger {
+    private var nextEvent = 0
+    private var peaks = MicBreathPeakTracker()
+
+    mutating func lines(for points: [MicBreathEnvelopeFollower.Point], clock: String) -> [String] {
+        var lines: [String] = []
+        let events = MicBreathPacer.events
+        for point in points {
+            for ended in peaks.close(before: point.t) {
+                lines.append(MicBreathCSV.peakRow(clock: clock, window: ended.window, peak: ended.peak))
+            }
+            while nextEvent < events.count, events[nextEvent].t <= point.t {
+                lines.append(MicBreathCSV.paceRow(clock: clock, t: events[nextEvent].t, label: events[nextEvent].label))
+                nextEvent += 1
+            }
+            lines.append(MicBreathCSV.envelopeRow(clock: clock, point: point))
+            peaks.add(point)
+        }
+        return lines
+    }
+}
+
 nonisolated enum MicBreathCSV {
+    /// One row per breath phase, written when it ends: t and envelope are the phase's loudest 50 ms value
+    /// (both empty if it got none); the note names the phase. rms, phase and cycle stay empty, so the env
+    /// rows remain the only rows with a phase column.
+    static func peakRow(clock: String, window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?) -> String {
+        let note = String(format: "expected=%@; start=%.3f; end=%.3f; cycle=%d",
+                          window.phase.label, window.start, window.end, window.phase.cycle ?? 0)
+        return [clock, peak.map { time($0.t) } ?? "", "peak", "", peak.map { String(format: "%.6f", $0.envelope) } ?? "",
+                "", "", note].joined(separator: ",")
+    }
+
     static let prefix = "breath-mic"
     static let columns = ["clock", "t", "kind", "rms", "envelope", "phase", "cycle", "note"]
     static var header: String { columns.joined(separator: ",") }
@@ -340,7 +435,7 @@ final class MicBreathSpikeModel: ObservableObject {
     private let microphone = MicBreathMicrophone()
     private let directory: URL?
     private var recorder: MicBreathRecorder?
-    private var nextEvent = 0
+    private var logger = MicBreathLogger()
 
     init(directory: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first) {
         self.directory = directory
@@ -380,7 +475,7 @@ final class MicBreathSpikeModel: ObservableObject {
         envelope = 0
         history = []
         gapCount = 0
-        nextEvent = 0
+        logger = MicBreathLogger()
         let recorder = MicBreathRecorder(directory: directory)
         fileURL = recorder.begin(at: Date())
         self.recorder = recorder
@@ -424,13 +519,8 @@ final class MicBreathSpikeModel: ObservableObject {
                                                  note: String(format: "gap %.3f s of sound missing", gap)))
         }
         guard let last = points.last else { return }               // a buffer shorter than 50 ms
-        let events = MicBreathPacer.events
-        for point in points {
-            while nextEvent < events.count, events[nextEvent].t <= point.t {
-                recorder.write(MicBreathCSV.paceRow(clock: clock, t: events[nextEvent].t, label: events[nextEvent].label))
-                nextEvent += 1
-            }
-            recorder.write(MicBreathCSV.envelopeRow(clock: clock, point: point))
+        for line in logger.lines(for: points, clock: clock) {
+            recorder.write(line)
         }
         history.append(contentsOf: points.map(\.envelope))
         if history.count > Self.historyLength { history.removeFirst(history.count - Self.historyLength) }
