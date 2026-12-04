@@ -1,0 +1,593 @@
+//
+//  BreathingSession.swift
+//  JabeWellnessAI
+//
+//*======================================================================*//
+// MARK: - Breathing exercise: fixed timer, optional breathing activity detection
+//*======================================================================*//
+// Joel, 2026-12-05 (agreed design). The Breathing exercise runs on a FIXED TIMER: 3 s in / 3 s out, 4 s / 4 s
+// (slower), or natural breathing with no in/out cues. The microphone is OPTIONAL. When the user turns on
+// "breathing activity detection", the microphone only lights a small "Breathing activity detected" sign.
+// Nothing here lets sound change, delay, pause or end the timer: the timeline is a pure function of the
+// clock (BreathingPlan.phase(at:)), and the clock only moves with Start, Pause, Resume and End.
+//
+// Sound is turned into one loudness number per 50 ms on the audio thread (MicBreathMicrophone) and dropped;
+// only the last few seconds of those numbers are kept in memory, and nothing is saved or sent. The rise test
+// is the spike's MicBreathOnset (validated on device, docs/agent-logs/2026-11-30-microphone-breath-spike.md).
+//
+// Wording rules (pinned by BreathingCopyTests): no deep or forced breathing, no holds, no scores or sound
+// numbers, no inhale/exhale claims about what the microphone heard, never say a breath was wrong or missed,
+// no medical claims.
+
+import SwiftUI
+import Combine
+import AVFoundation
+
+// MARK: Pace
+
+nonisolated enum BreathingPace: String, CaseIterable, Identifiable, Sendable {
+    case standard, slower, natural
+
+    var id: String { rawValue }
+
+    /// Seconds per in-breath and per out-breath; nil for natural breathing (no cues).
+    var phaseSeconds: Double? {
+        switch self {
+        case .standard: return 3
+        case .slower:   return 4
+        case .natural:  return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .standard: return "Standard"
+        case .slower:   return "Slower"
+        case .natural:  return "Natural"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .standard: return "3 seconds in, 3 seconds out, for about 2 minutes"
+        case .slower:   return "4 seconds in, 4 seconds out, for about 2 minutes"
+        case .natural:  return "Breathe at your own pace for 2 minutes, with no in and out cues"
+        }
+    }
+}
+
+// MARK: Phase
+
+nonisolated enum BreathingPhase: Equatable, Sendable {
+    case gettingReady
+    case breatheIn(Int)        // cycle number, from 1
+    case breatheOut(Int)
+    case natural
+    case finished
+
+    var label: String {
+        switch self {
+        case .gettingReady: return "Get comfortable"
+        case .breatheIn:    return "Breathe in"
+        case .breatheOut:   return "Breathe out"
+        case .natural:      return "Breathe naturally"
+        case .finished:     return "Well done"
+        }
+    }
+
+    /// A shape for each phase, so the phase never depends on colour alone.
+    var symbol: String {
+        switch self {
+        case .gettingReady: return "circle.dotted"
+        case .breatheIn:    return "arrow.up.circle"
+        case .breatheOut:   return "arrow.down.circle"
+        case .natural:      return "wind"
+        case .finished:     return "checkmark.circle"
+        }
+    }
+}
+
+nonisolated struct BreathingWindow: Equatable, Sendable {
+    let start: Double
+    let end: Double
+}
+
+/// One spoken or VoiceOver cue, given `BreathingPlan.cueLeadSeconds` before its phase starts.
+nonisolated struct BreathingCue: Equatable, Sendable {
+    let t: Double
+    let phase: BreathingPhase
+    let phaseStart: Double
+    let announcement: String
+}
+
+// MARK: Plan (the fixed timeline)
+
+nonisolated struct BreathingPlan: Equatable, Sendable {
+    /// "Get comfortable" before the first breath. With the microphone on, this is also where the room's quiet
+    /// level is learned. Same length with or without the microphone.
+    static let leadInSeconds = 3.0
+    /// About two minutes of breathing, matching the exercise list's "2 minutes".
+    static let breathingSeconds = 120.0
+    /// Each phase is announced this long before it starts.
+    static let cueLeadSeconds = 0.5
+    /// Natural breathing has no phases, so activity is looked for in 4-second stretches instead.
+    static let naturalWindowSeconds = 4.0
+    /// Largest circle size, relative to its resting size.
+    static let fullScale = 1.5
+
+    let pace: BreathingPace
+
+    var cycleSeconds: Double? { pace.phaseSeconds.map { $0 * 2 } }
+
+    var cycles: Int? {
+        guard let cycle = cycleSeconds else { return nil }
+        return Int((Self.breathingSeconds / cycle).rounded(.down))
+    }
+
+    var totalSeconds: Double {
+        guard let cycles, let cycle = cycleSeconds else { return Self.leadInSeconds + Self.breathingSeconds }
+        return Self.leadInSeconds + Double(cycles) * cycle
+    }
+
+    func phase(at t: Double) -> BreathingPhase {
+        guard t.isFinite, t >= Self.leadInSeconds else { return .gettingReady }
+        guard t < totalSeconds else { return .finished }
+        guard let half = pace.phaseSeconds, let cycle = cycleSeconds else { return .natural }
+        let offset = t - Self.leadInSeconds
+        let index = Int((offset / cycle).rounded(.down))
+        let within = offset - Double(index) * cycle
+        return within < half ? .breatheIn(index + 1) : .breatheOut(index + 1)
+    }
+
+    /// Where the phase holding `t` starts and ends. Finished runs to infinity.
+    func phaseWindow(at t: Double) -> BreathingWindow {
+        switch phase(at: t) {
+        case .gettingReady:
+            return BreathingWindow(start: 0, end: Self.leadInSeconds)
+        case .natural:
+            return BreathingWindow(start: Self.leadInSeconds, end: totalSeconds)
+        case .finished:
+            return BreathingWindow(start: totalSeconds, end: .infinity)
+        case .breatheIn(let n):
+            let start = cycleStart(n)
+            return BreathingWindow(start: start, end: start + (pace.phaseSeconds ?? 0))
+        case .breatheOut(let n):
+            let start = cycleStart(n) + (pace.phaseSeconds ?? 0)
+            return BreathingWindow(start: start, end: start + (pace.phaseSeconds ?? 0))
+        }
+    }
+
+    private func cycleStart(_ n: Int) -> Double {
+        Self.leadInSeconds + Double(n - 1) * (cycleSeconds ?? 0)
+    }
+
+    /// Whole seconds left in the phase, rounded up, so it never reads 0 while the phase is still running.
+    func secondsLeftInPhase(at t: Double) -> Int {
+        let window = phaseWindow(at: t)
+        guard window.end.isFinite else { return 0 }
+        return max(1, Int((window.end - max(0, t)).rounded(.up)))
+    }
+
+    func secondsLeftInSession(at t: Double) -> Int {
+        guard t < totalSeconds else { return 0 }
+        return max(1, Int((totalSeconds - max(0, t)).rounded(.up)))
+    }
+
+    /// Every cue of the session, in order.
+    var cues: [BreathingCue] {
+        let lead = Self.cueLeadSeconds
+        guard let half = pace.phaseSeconds, let cycles else {
+            return [BreathingCue(t: Self.leadInSeconds - lead, phase: .natural, phaseStart: Self.leadInSeconds,
+                                 announcement: "Breathe naturally, at your own pace")]
+        }
+        let seconds = Int(half)
+        return (1...max(1, cycles)).flatMap { n -> [BreathingCue] in
+            let start = cycleStart(n)
+            return [BreathingCue(t: start - lead, phase: .breatheIn(n), phaseStart: start,
+                                 announcement: "Breathe in, \(seconds) seconds"),
+                    BreathingCue(t: start + half - lead, phase: .breatheOut(n), phaseStart: start + half,
+                                 announcement: "Breathe out, \(seconds) seconds")]
+        }
+    }
+
+    /// The cues due after `from` and up to and including `to`: each one comes back exactly once across ticks.
+    func cues(after from: Double, through to: Double) -> [BreathingCue] {
+        cues.filter { $0.t > from && $0.t <= to }
+    }
+
+    /// The stretch of time in which breathing activity is looked for; nil before the first breath and after
+    /// the last one.
+    func detectionWindow(at t: Double) -> BreathingWindow? {
+        switch phase(at: t) {
+        case .gettingReady, .finished:
+            return nil
+        case .breatheIn, .breatheOut:
+            return phaseWindow(at: t)
+        case .natural:
+            let size = Self.naturalWindowSeconds
+            let index = ((t - Self.leadInSeconds) / size).rounded(.down)
+            let start = Self.leadInSeconds + index * size
+            return BreathingWindow(start: start, end: min(start + size, totalSeconds))
+        }
+    }
+}
+
+// MARK: Clock
+
+/// Time spent breathing. Paused time does not count.
+nonisolated struct BreathingClock: Equatable, Sendable {
+    private(set) var accumulated: Double = 0
+    private(set) var runningSince: Date?
+
+    var isRunning: Bool { runningSince != nil }
+
+    /// Starts or resumes; does nothing if already running.
+    mutating func start(at now: Date) {
+        if runningSince == nil { runningSince = now }
+    }
+
+    mutating func pause(at now: Date) {
+        guard let since = runningSince else { return }
+        accumulated += max(0, now.timeIntervalSince(since))
+        runningSince = nil
+    }
+
+    func elapsed(at now: Date) -> Double {
+        guard let since = runningSince else { return accumulated }
+        return accumulated + max(0, now.timeIntervalSince(since))
+    }
+}
+
+// MARK: Display (what the screen and VoiceOver show)
+
+nonisolated struct BreathingDisplay: Equatable, Sendable {
+    let phase: BreathingPhase
+    let label: String
+    let symbol: String
+    let countdown: Int
+    /// The circle's size. Always 1 under Reduce Motion, and for natural breathing (nothing to pace).
+    let circleScale: Double
+    let accessibilityValue: String
+
+    init(plan: BreathingPlan, elapsed t: Double, reduceMotion: Bool) {
+        let phase = plan.phase(at: t)
+        self.phase = phase
+        label = phase.label
+        symbol = phase.symbol
+        countdown = plan.secondsLeftInPhase(at: t)
+        if reduceMotion {
+            circleScale = 1
+        } else {
+            let window = plan.phaseWindow(at: t)
+            let length = window.end - window.start
+            let progress = length.isFinite && length > 0 ? min(1, max(0, (t - window.start) / length)) : 0
+            let eased = (1 - cos(Double.pi * progress)) / 2
+            let growth = BreathingPlan.fullScale - 1
+            switch phase {
+            case .breatheIn:  circleScale = 1 + growth * eased
+            case .breatheOut: circleScale = BreathingPlan.fullScale - growth * eased
+            case .gettingReady, .natural, .finished: circleScale = 1
+            }
+        }
+        accessibilityValue = phase == .finished
+            ? phase.label
+            : "\(phase.label), \(BreathingDisplay.spoken(seconds: countdown)) left"
+    }
+
+    /// "1 second", "3 seconds", "1 minute 57 seconds".
+    static func spoken(seconds: Int) -> String {
+        func unit(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+        guard seconds >= 60 else { return unit(seconds, "second") }
+        let minutes = seconds / 60, rest = seconds % 60
+        return rest == 0 ? unit(minutes, "minute") : "\(unit(minutes, "minute")) \(unit(rest, "second"))"
+    }
+
+    /// "1:57".
+    static func clock(seconds: Int) -> String {
+        String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+// MARK: Activity detector
+
+/// Looks for a rise in sound above the lead-in's quiet level, with the spike's MicBreathOnset rule. It only
+/// answers "was there breathing activity in this stretch?"; it never says what kind of breath it was.
+nonisolated struct BreathingActivityDetector: Sendable {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    /// How much recent sound is kept in memory (as 50 ms numbers, never sound).
+    static let keepSeconds = 10.0
+
+    let leadInSeconds: Double
+    private var leadIn: [Point] = []
+    private var recent: [Point] = []
+
+    init(leadInSeconds: Double) {
+        self.leadInSeconds = leadInSeconds
+    }
+
+    /// The room's quiet level, from the lead-in only. nil until any lead-in value arrives.
+    var baseline: Float? { MicBreathOnset.baseline(of: leadIn, stillSeconds: leadInSeconds) }
+
+    var keptCount: Int { recent.count }
+
+    /// `point.t` is on the session clock.
+    mutating func add(_ point: Point) {
+        guard point.t.isFinite else { return }
+        if point.t >= 0, point.t < leadInSeconds { leadIn.append(point) }
+        recent.append(point)
+        let cutoff = point.t - Self.keepSeconds
+        if let first = recent.first, first.t < cutoff { recent.removeAll { $0.t < cutoff } }
+    }
+
+    func activityDetected(in window: BreathingWindow) -> Bool {
+        MicBreathOnset.onset(of: recent, from: window.start, to: window.end, baseline: baseline) != nil
+    }
+}
+
+// MARK: Copy
+
+nonisolated enum BreathingCopy {
+    static let title = "Paced Breathing"
+    static let intro = "Breathe gently, in a way that feels comfortable. Follow the circle, or choose Natural to breathe at your own pace."
+    static let safety = "You can stop at any time. If you feel dizzy or light-headed, stop and breathe normally."
+    static let ready = "Ready"
+    static let paused = "Paused"
+    static let finishedDetail = "You took a couple of minutes for yourself."
+
+    static let micToggleTitle = "Breathing activity detection"
+    static let micToggleDetail = "Optional. Uses the microphone to show a small sign when it notices breathing. The timer is the same either way."
+    static let explainerTitle = "Use the microphone?"
+    static let explainerBody = "Jabe can listen for the sound of breathing and show a small sign when it notices breathing activity. The timer and the exercise stay the same either way.\n\nSound is processed on your iPhone only. It is never saved or sent. The microphone turns off when you pause or end."
+    static let explainerContinue = "Continue"
+    static let explainerNotNow = "Not now"
+
+    static let micOn = "Microphone on"
+    static let micTurnOff = "Turn off"
+    static let detected = "Breathing activity detected"
+    static let deniedNotice = "Microphone access is off, so Breathing uses the timer only. You can turn it on in Settings, under Jabe, then Microphone."
+    static let unavailableNotice = "The microphone isn't available right now, so Breathing uses the timer only."
+    static let openSettings = "Open Settings"
+
+    /// Everything the user can read or hear about the breathing and the microphone (BreathingCopyTests).
+    static var all: [String] {
+        [title, intro, safety, ready, paused, finishedDetail, micToggleTitle, micToggleDetail, explainerTitle,
+         explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, deniedNotice,
+         unavailableNotice, openSettings]
+    }
+}
+
+// MARK: Microphone and permission (injectable for tests)
+
+nonisolated enum BreathingMicPermission: Sendable { case undetermined, denied, granted }
+
+@MainActor
+protocol BreathingMicPermissionProviding: AnyObject {
+    var current: BreathingMicPermission { get }
+    /// Shows the system prompt (only ever after the user chose detection and read the explanation).
+    func request() async -> Bool
+}
+
+@MainActor
+protocol BreathingMicrophoneControlling: AnyObject {
+    /// `onPoints` runs on the audio thread with each buffer's 50 ms values; t is seconds from this start.
+    func start(onPoints: @escaping @Sendable ([MicBreathEnvelopeFollower.Point]) -> Void) throws
+    func stop()
+}
+
+final class SystemBreathingMicPermission: BreathingMicPermissionProviding {
+    var current: BreathingMicPermission {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:      return .granted
+        case .denied:       return .denied
+        case .undetermined: return .undetermined
+        @unknown default:   return .undetermined
+        }
+    }
+
+    func request() async -> Bool { await AVAudioApplication.requestRecordPermission() }
+}
+
+final class SystemBreathingMicrophone: BreathingMicrophoneControlling {
+    private let microphone = MicBreathMicrophone()
+    private var running = false
+
+    func start(onPoints: @escaping @Sendable ([MicBreathEnvelopeFollower.Point]) -> Void) throws {
+        guard !running else { return }
+        let session = AVAudioSession.sharedInstance()
+        // Same settings as the device-tested spike: measurement mode turns off automatic volume, so a rise
+        // in sound is a real rise.
+        try session.setCategory(.record, mode: .measurement, options: [])
+        try session.setActive(true)
+        do {
+            try microphone.start { points, _ in onPoints(points) }
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw error
+        }
+        running = true
+    }
+
+    func stop() {
+        guard running else { return }
+        running = false
+        microphone.stop()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+// MARK: Session model
+
+final class BreathingSessionModel: ObservableObject {
+    enum Status: Equatable { case setup, running, paused, finished }
+    enum MicNotice: Equatable { case denied, unavailable }
+
+    /// The first 50 ms values after the microphone starts are skipped: the smoothing climbs from zero there,
+    /// which could look like a rise.
+    static let micWarmupSeconds = 0.25
+
+    @Published var pace: BreathingPace = .standard
+    @Published var showMicExplainer = false
+    @Published private(set) var micAssistOn = false
+    @Published private(set) var micNotice: MicNotice?
+    @Published private(set) var status: Status = .setup
+    @Published private(set) var elapsed: Double = 0
+    @Published private(set) var micActive = false
+    @Published private(set) var activityDetected = false
+    @Published private(set) var plan = BreathingPlan(pace: .standard)
+
+    var phase: BreathingPhase { plan.phase(at: elapsed) }
+
+    private let microphone: BreathingMicrophoneControlling
+    private let permission: BreathingMicPermissionProviding
+    private let now: () -> Date
+    private var clock = BreathingClock()
+    private var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
+    private var lastCueCheck = -Double.infinity
+    private var micOffset: Double?
+
+    /// nil means the real microphone and permission; tests pass fakes.
+    init(microphone: BreathingMicrophoneControlling? = nil,
+         permission: BreathingMicPermissionProviding? = nil,
+         now: @escaping () -> Date = { Date() }) {
+        self.microphone = microphone ?? SystemBreathingMicrophone()
+        self.permission = permission ?? SystemBreathingMicPermission()
+        self.now = now
+    }
+
+    // MARK: Microphone choice
+
+    /// Turning detection off works at any time. Turning it on works before a session starts, and never shows
+    /// the system prompt straight away: first the explanation, or the Settings note if access was refused.
+    func setMicAssist(_ wanted: Bool) {
+        guard wanted else {
+            micAssistOn = false
+            stopMic()
+            return
+        }
+        guard status == .setup || status == .finished else { return }
+        switch permission.current {
+        case .granted:
+            micAssistOn = true
+            micNotice = nil
+        case .undetermined:
+            showMicExplainer = true
+        case .denied:
+            micAssistOn = false
+            micNotice = .denied
+        }
+    }
+
+    func confirmMicExplainer() async {
+        showMicExplainer = false
+        let granted = await permission.request()
+        micAssistOn = granted
+        micNotice = granted ? nil : .denied
+    }
+
+    func declineMicExplainer() {
+        showMicExplainer = false
+        micAssistOn = false
+    }
+
+    // MARK: Session
+
+    func start() {
+        guard status == .setup || status == .finished else { return }
+        plan = BreathingPlan(pace: pace)
+        clock = BreathingClock()
+        detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
+        lastCueCheck = -Double.infinity
+        elapsed = 0
+        activityDetected = false
+        if micNotice == .unavailable { micNotice = nil }
+        clock.start(at: now())
+        status = .running
+        if micAssistOn { startMic() }
+    }
+
+    func pause() {
+        guard status == .running else { return }
+        clock.pause(at: now())
+        elapsed = min(clock.elapsed(at: now()), plan.totalSeconds)
+        status = .paused
+        stopMic()
+    }
+
+    func resume() {
+        guard status == .paused else { return }
+        clock.start(at: now())
+        status = .running
+        if micAssistOn { startMic() }
+    }
+
+    /// Ends the session and goes back to the setup screen. Also used when the screen closes.
+    func end() {
+        stopMic()
+        clock = BreathingClock()
+        elapsed = 0
+        activityDetected = false
+        status = .setup
+    }
+
+    /// Moves the timeline to the clock's time and returns the cues that came due since the last tick.
+    /// Only the clock decides the time; the microphone has no say.
+    func tick() -> [BreathingCue] {
+        guard status == .running else { return [] }
+        let t = min(clock.elapsed(at: now()), plan.totalSeconds)
+        let due = plan.cues(after: lastCueCheck, through: t)
+        lastCueCheck = t
+        elapsed = t
+        if t >= plan.totalSeconds {
+            clock.pause(at: now())
+            stopMic()
+            status = .finished
+        } else {
+            refreshActivity()
+        }
+        return due
+    }
+
+    // MARK: Microphone
+
+    /// 50 ms values from the microphone (t from the microphone's start). They feed the detector only.
+    func receive(_ points: [MicBreathEnvelopeFollower.Point]) {
+        guard status == .running, micActive, let last = points.last else { return }
+        let offset = micOffset ?? (clock.elapsed(at: now()) - last.t)
+        micOffset = offset
+        for point in points where point.t >= Self.micWarmupSeconds {
+            detector.add(MicBreathEnvelopeFollower.Point(t: point.t + offset, rms: point.rms, envelope: point.envelope))
+        }
+        refreshActivity()
+    }
+
+    private func refreshActivity() {
+        guard micActive, let window = plan.detectionWindow(at: elapsed) else {
+            activityDetected = false
+            return
+        }
+        activityDetected = detector.activityDetected(in: window)
+    }
+
+    private func startMic() {
+        guard !micActive else { return }
+        micOffset = nil
+        do {
+            try microphone.start { [weak self] points in
+                DispatchQueue.main.async { self?.receive(points) }
+            }
+            micActive = true
+        } catch {
+            micActive = false
+            micNotice = .unavailable
+        }
+    }
+
+    private func stopMic() {
+        activityDetected = false
+        guard micActive else { return }
+        microphone.stop()
+        micActive = false
+        micOffset = nil
+    }
+}

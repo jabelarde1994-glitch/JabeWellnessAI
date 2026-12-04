@@ -11,13 +11,18 @@
 // is turned into one loudness number per 50 ms and dropped. Only numbers go to a CSV in the app's
 // Documents (breath-mic-YYYYMMDD-HHMMSS-mmm.csv; Share CSV, or Xcode → Devices and Simulators → Download
 // Container). It uses the microphone permission the app already declares for voice input.
+//
+// 2026-12-05: the sound maths (MicBreathEnvelope, MicBreathEnvelopeFollower, MicBreathPacer, MicBreathPeak,
+// MicBreathOnset) and the microphone wrapper (MicBreathMicrophone) now ship, because the Breathing exercise's
+// optional breathing activity detection reuses them (BreathingSession.swift). The spike screen, its model,
+// the CSV and the recorder stay DEBUG only, so the spike can never appear in an App Store build.
 
-#if DEBUG
 import SwiftUI
 import Combine
 import AVFoundation
 import Accelerate
 
+#if DEBUG
 nonisolated enum MicBreathSpike {
     static let micLabel = "Microphone on: Jabe is listening to how loud your breathing is. No sound is saved or sent."
     static let testBuildNote = "Test build: only loudness numbers (never sound) go to a CSV on this phone, for Share CSV."
@@ -30,6 +35,7 @@ nonisolated enum MicBreathSpike {
     static func isRequested(from raw: String?) -> Bool { raw == "mic" }
     static var requested: Bool { isRequested(from: UserDefaults.standard.string(forKey: "breathSpike")) }
 }
+#endif
 
 /// Loudness of one stretch of sound.
 nonisolated enum MicBreathEnvelope {
@@ -291,6 +297,7 @@ nonisolated enum MicBreathOnset {
     }
 }
 
+#if DEBUG
 /// Keeps the 50 ms values of the phase in progress and hands back each phase's peak once it has ended.
 nonisolated struct MicBreathPeakTracker {
     typealias Ended = (window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?, mean: Float?,
@@ -460,6 +467,7 @@ final class MicBreathRecorder {
         handle = nil
     }
 }
+#endif
 
 /// The microphone. Each buffer is turned into 50 ms loudness values on the audio thread and then dropped:
 /// no sound is stored anywhere.
@@ -512,6 +520,7 @@ nonisolated final class MicBreathMicrophone: @unchecked Sendable {
     }
 }
 
+#if DEBUG
 final class MicBreathSpikeModel: ObservableObject {
     enum State: Equatable { case off, starting, on }
 

@@ -2534,7 +2534,7 @@ struct WeeklyInsightCard: View {
 struct GuidedExercisesView: View {
 
     enum ExerciseType: String, CaseIterable, Identifiable {
-        case breathing = "Box Breathing"
+        case breathing = "Paced Breathing"
         case grounding = "5-4-3-2-1 Grounding"
         case cbt       = "Reframe Your Thoughts"
 
@@ -2558,7 +2558,7 @@ struct GuidedExercisesView: View {
 
         var subtitle: String {
             switch self {
-            case .breathing: return "Calm your nervous system in 2 minutes"
+            case .breathing: return "Gentle, steady breathing for 2 minutes"
             case .grounding: return "Anchor yourself to the present moment"
             case .cbt:       return "Challenge and reframe negative thoughts"
             }
@@ -2599,100 +2599,261 @@ struct GuidedExercisesView: View {
     }
 }
 
-// MARK: Box Breathing
+// MARK: Paced Breathing
+// A fixed timer (BreathingSession.swift). The optional microphone only shows "Breathing activity detected";
+// it never changes the timer. Pause, Resume and End are always on screen while a session runs.
 
 struct BreathingExerciseView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.requestReview) private var requestReview
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
 
-    @State private var phase      = "Tap to Begin"
-    @State private var scale: CGFloat = 1.0
-    @State private var isRunning  = false
-    @State private var isActive   = true
-    @State private var cycleCount = 0
+    @StateObject private var model = BreathingSessionModel()
+
+    private var display: BreathingDisplay {
+        BreathingDisplay(plan: model.plan, elapsed: model.elapsed, reduceMotion: reduceMotion)
+    }
+
+    private var inSession: Bool { model.status == .running || model.status == .paused }
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 40) {
-                Spacer()
+            ScrollView {
+                VStack(spacing: 20) {
+                    if model.micActive { micIndicator }
 
-                ZStack {
-                    Circle()
-                        .fill(LinearGradient(
-                            colors: [.teal.opacity(0.25), .blue.opacity(0.25)],
-                            startPoint: .top, endPoint: .bottom
-                        ))
-                        .frame(width: 220, height: 220)
-                        .scaleEffect(scale)
-                    Circle()
-                        .stroke(Color.teal.opacity(0.5), lineWidth: 2)
-                        .frame(width: 220, height: 220)
-                        .scaleEffect(scale)
-                    Text(phase)
-                        .font(.title2).fontWeight(.semibold)
-                        .multilineTextAlignment(.center)
-                }
-                .onTapGesture { if !isRunning { startCycles() } }
+                    breathingCircle
 
-                VStack(spacing: 8) {
-                    Text("Box Breathing").font(.headline)
-                    Text("Inhale 4s · Hold 4s · Exhale 4s · Hold 4s\nRepeat 4 cycles for best results")
-                        .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
-                    if cycleCount > 0 {
-                        Text("Cycle \(min(cycleCount, 4)) of 4").font(.subheadline).foregroundColor(.teal)
+                    if inSession {
+                        if model.micAssistOn { activityLine }
+                        Text("\(BreathingDisplay.clock(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
+                            .font(.subheadline.monospacedDigit()).foregroundColor(.secondary)
+                            .accessibilityLabel("\(BreathingDisplay.spoken(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
                     }
-                }
 
-                Spacer()
+                    controls
+
+                    if !inSession { options }
+
+                    Text(BreathingCopy.safety)
+                        .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("breathingSafety")
+                }
+                .padding(24)
             }
-            .padding(24)
             .navigationTitle("Breathing")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") { isActive = false; dismiss() }
+                    Button("Done") { model.end(); dismiss() }
                 }
             }
-            .onDisappear { isActive = false }
-        }
-    }
-
-    private func startCycles() {
-        isRunning  = true
-        cycleCount = 0
-        runPhases(remaining: 4)
-    }
-
-    private func runPhases(remaining: Int) {
-        guard remaining > 0 else {
-            phase     = "Well done! 🎉"
-            isRunning = false
-            // A calm, finished moment: let the celebration land, then maybe ask. Skipped if closed.
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard isActive else { return }
-                ReviewPrompt.askIfEligible { requestReview() }
+            .sheet(isPresented: $model.showMicExplainer) { micExplainer }
+            .task(id: model.status) {
+                // The fixed timer: ten ticks a second while running, nothing else moves it.
+                while model.status == .running, !Task.isCancelled {
+                    announce(model.tick())
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
             }
-            return
+            .onChange(of: model.status) { _, status in
+                if status == .finished { finished() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { model.pause() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                if raw == AVAudioSession.InterruptionType.began.rawValue { model.pause() }
+            }
+            .onDisappear { model.end() }
         }
-        animate("Inhale", toScale: 1.5, duration: 4) {
-            animate("Hold", toScale: 1.5, duration: 4) {
-                animate("Exhale", toScale: 1.0, duration: 4) {
-                    animate("Hold", toScale: 1.0, duration: 4) {
-                        cycleCount += 1
-                        runPhases(remaining: remaining - 1)
+    }
+
+    // MARK: Pieces
+
+    private var breathingCircle: some View {
+        let showing = inSession || model.status == .finished
+        let label = model.status == .paused ? BreathingCopy.paused
+                  : model.status == .setup ? BreathingCopy.ready : display.label
+        let symbol = model.status == .paused ? "pause.circle"
+                   : model.status == .setup ? "circle" : display.symbol
+        return ZStack {
+            Circle()
+                .fill(LinearGradient(colors: [.teal.opacity(0.25), .blue.opacity(0.25)],
+                                     startPoint: .top, endPoint: .bottom))
+                .frame(width: 190, height: 190)
+                .scaleEffect(showing ? display.circleScale : 1)
+            Circle()
+                .stroke(Color.teal.opacity(0.5), lineWidth: 2)
+                .frame(width: 190, height: 190)
+                .scaleEffect(showing ? display.circleScale : 1)
+            VStack(spacing: 6) {
+                Image(systemName: symbol).font(.title2).foregroundColor(.teal)
+                Text(label).font(.title2).fontWeight(.semibold).multilineTextAlignment(.center)
+                if inSession && model.status == .running {
+                    Text(model.plan.pace == .natural && display.phase == .natural
+                         ? BreathingDisplay.clock(seconds: display.countdown) : "\(display.countdown)")
+                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundColor(.secondary)
+                } else if model.status == .finished {
+                    Text(BreathingCopy.finishedDetail).font(.caption).foregroundColor(.secondary)
+                        .multilineTextAlignment(.center).frame(maxWidth: 160)
+                }
+            }
+        }
+        .frame(width: 290, height: 290)
+        .animation(reduceMotion ? nil : .linear(duration: 0.1), value: display.circleScale)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Breathing")
+        .accessibilityValue(model.status == .running ? display.accessibilityValue : label)
+        .accessibilityIdentifier("breathingCircle")
+    }
+
+    private var micIndicator: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "mic.fill").foregroundColor(.orange)
+            Text(BreathingCopy.micOn).font(.subheadline).fontWeight(.semibold)
+            Spacer()
+            Button(BreathingCopy.micTurnOff) { model.setMicAssist(false) }
+                .font(.subheadline)
+                .accessibilityLabel("Turn off the microphone")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Capsule().fill(Color.orange.opacity(0.12)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("breathingMicIndicator")
+    }
+
+    /// Light feedback only: a sign when activity is noticed, and nothing at all when it isn't.
+    private var activityLine: some View {
+        Label(BreathingCopy.detected, systemImage: "waveform")
+            .font(.subheadline).foregroundColor(.teal)
+            .opacity(model.activityDetected ? 1 : 0)
+            .accessibilityHidden(!model.activityDetected)
+            .animation(.easeInOut(duration: 0.2), value: model.activityDetected)
+            .accessibilityIdentifier("breathingActivity")
+    }
+
+    @ViewBuilder private var controls: some View {
+        switch model.status {
+        case .setup, .finished:
+            Button { model.start() } label: {
+                Text(model.status == .finished ? "Start again" : "Start")
+                    .fontWeight(.semibold).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).tint(.teal).controlSize(.large)
+            .accessibilityIdentifier("breathingStart")
+        case .running, .paused:
+            HStack(spacing: 12) {
+                Button {
+                    if model.status == .running {
+                        model.pause()
+                        announce(text: BreathingCopy.paused)
+                    } else {
+                        model.resume()
+                    }
+                } label: {
+                    Label(model.status == .running ? "Pause" : "Resume",
+                          systemImage: model.status == .running ? "pause.fill" : "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).tint(.teal).controlSize(.large)
+                .accessibilityIdentifier("breathingPauseResume")
+                Button { model.end() } label: {
+                    Label("End", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered).tint(.secondary).controlSize(.large)
+                .accessibilityIdentifier("breathingEnd")
+            }
+        }
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(BreathingCopy.title).font(.headline)
+            Text(BreathingCopy.intro).font(.subheadline).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Picker("Pace", selection: $model.pace) {
+                ForEach(BreathingPace.allCases) { pace in Text(pace.title).tag(pace) }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("breathingPace")
+            Text(model.pace.summary).font(.caption).foregroundColor(.secondary)
+
+            Divider()
+
+            Toggle(isOn: Binding(get: { model.micAssistOn }, set: { model.setMicAssist($0) })) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(BreathingCopy.micToggleTitle, systemImage: "mic").font(.subheadline).fontWeight(.semibold)
+                    Text(BreathingCopy.micToggleDetail).font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(.teal)
+            .accessibilityIdentifier("breathingMicToggle")
+
+            if let notice = model.micNotice {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(notice == .denied ? BreathingCopy.deniedNotice : BreathingCopy.unavailableNotice)
+                        .font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if notice == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                        Button(BreathingCopy.openSettings) { openURL(url) }.font(.caption)
                     }
                 }
+                .accessibilityIdentifier("breathingMicNotice")
             }
         }
+        .padding(16)
+        .background(Color(.systemGray6))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
-    private func animate(_ label: String, toScale s: CGFloat, duration: Double, then: @escaping () -> Void) {
-        guard isActive else { return }
-        phase = label
-        withAnimation(.easeInOut(duration: duration)) { scale = s }
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { then() }
+    private var micExplainer: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "mic.circle").font(.system(size: 44)).foregroundColor(.teal)
+            Text(BreathingCopy.explainerTitle).font(.title3).fontWeight(.bold)
+            Text(BreathingCopy.explainerBody).font(.subheadline).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button { Task { await model.confirmMicExplainer() } } label: {
+                Text(BreathingCopy.explainerContinue).fontWeight(.semibold).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).tint(.teal).controlSize(.large)
+            .accessibilityIdentifier("breathingMicContinue")
+            Button(BreathingCopy.explainerNotNow) { model.declineMicExplainer() }
+                .accessibilityIdentifier("breathingMicNotNow")
+        }
+        .padding(24)
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: Helpers
+
+    /// VoiceOver hears each phase half a second before it starts ("Breathe in, 3 seconds").
+    private func announce(_ cues: [BreathingCue]) {
+        guard let cue = cues.last else { return }
+        announce(text: cue.announcement)
+    }
+
+    private func announce(text: String) {
+        guard UIAccessibility.isVoiceOverRunning else { return }
+        AccessibilityNotification.Announcement(text).post()
+    }
+
+    private func finished() {
+        announce(text: "\(BreathingPhase.finished.label). \(BreathingCopy.finishedDetail)")
+        // A calm, finished moment: let it land, then maybe ask. Skipped if closed or restarted.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard model.status == .finished else { return }
+            ReviewPrompt.askIfEligible { requestReview() }
+        }
     }
 }
 

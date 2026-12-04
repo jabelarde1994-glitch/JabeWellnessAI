@@ -1684,3 +1684,464 @@ struct MicBreathPeakLogTests {
     }
 }
 #endif
+
+// MARK: - Breathing with optional breathing activity detection (2026-12-05)
+// The Breathing exercise runs on a fixed timer (3 s in / 3 s out, 4 s / 4 s slower, or natural breathing).
+// The microphone is optional: it only lights a small "Breathing activity detected" sign and can never
+// change, delay or stop the timer. These pin the pacing, the permission fallback, Reduce Motion and the wording.
+
+struct BreathingPlanTests {
+
+    @Test func standardPaceIsThreeInThreeOutForTwoMinutesAfterAThreeSecondLeadIn() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(BreathingPlan.leadInSeconds == 3)
+        #expect(plan.cycles == 20)
+        #expect(plan.totalSeconds == 123)
+        #expect(plan.phase(at: 0) == .gettingReady)
+        #expect(plan.phase(at: 2.99) == .gettingReady)
+        #expect(plan.phase(at: 3) == .breatheIn(1))
+        #expect(plan.phase(at: 5.99) == .breatheIn(1))
+        #expect(plan.phase(at: 6) == .breatheOut(1))
+        #expect(plan.phase(at: 8.99) == .breatheOut(1))
+        #expect(plan.phase(at: 9) == .breatheIn(2))
+        #expect(plan.phase(at: 122.99) == .breatheOut(20))
+        #expect(plan.phase(at: 123) == .finished)
+        #expect(plan.phase(at: 500) == .finished)
+    }
+
+    @Test func slowerPaceIsFourInFourOut() {
+        let plan = BreathingPlan(pace: .slower)
+        #expect(plan.cycles == 15)
+        #expect(plan.totalSeconds == 123)
+        #expect(plan.phase(at: 3) == .breatheIn(1))
+        #expect(plan.phase(at: 6.99) == .breatheIn(1))
+        #expect(plan.phase(at: 7) == .breatheOut(1))
+        #expect(plan.phase(at: 11) == .breatheIn(2))
+        #expect(plan.phase(at: 122.99) == .breatheOut(15))
+    }
+
+    @Test func naturalBreathingHasNoPacedPhases() {
+        let plan = BreathingPlan(pace: .natural)
+        #expect(plan.cycles == nil)
+        #expect(plan.totalSeconds == 123)
+        #expect(plan.phase(at: 1) == .gettingReady)
+        #expect(plan.phase(at: 3) == .natural)
+        #expect(plan.phase(at: 100) == .natural)
+        #expect(plan.phase(at: 123) == .finished)
+        // One cue only: the start.
+        #expect(plan.cues.count == 1)
+        #expect(plan.cues.first?.phase == .natural)
+    }
+
+    @Test func noPhaseIsEverAHoldAtAnyPace() {
+        for pace in BreathingPace.allCases {
+            let plan = BreathingPlan(pace: pace)
+            var t = 0.0
+            while t < plan.totalSeconds + 1 {
+                let label = plan.phase(at: t).label.lowercased()
+                #expect(!label.contains("hold"), "\(pace) at \(t): \(label)")
+                t += 0.05
+            }
+        }
+    }
+
+    @Test func eachPhaseIsAnnouncedHalfASecondBeforeItStarts() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(BreathingPlan.cueLeadSeconds == 0.5)
+        #expect(plan.cues.count == 40)
+        #expect(plan.cues[0] == BreathingCue(t: 2.5, phase: .breatheIn(1), phaseStart: 3,
+                                             announcement: "Breathe in, 3 seconds"))
+        #expect(plan.cues[1] == BreathingCue(t: 5.5, phase: .breatheOut(1), phaseStart: 6,
+                                             announcement: "Breathe out, 3 seconds"))
+        #expect(plan.cues[2].t == 8.5)
+        let slower = BreathingPlan(pace: .slower)
+        #expect(slower.cues[0].announcement == "Breathe in, 4 seconds")
+        #expect(slower.cues[1].t == 6.5)
+        // Every cue comes before its phase, by the same lead.
+        for cue in plan.cues + slower.cues {
+            #expect(abs(cue.phaseStart - cue.t - BreathingPlan.cueLeadSeconds) < 1e-9)
+            #expect(plan.phase(at: cue.phaseStart) == cue.phase || slower.phase(at: cue.phaseStart) == cue.phase)
+        }
+    }
+
+    @Test func cuesBetweenTwoTicksAreReturnedOnceEach() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(plan.cues(after: 2.4, through: 2.6).map(\.phase) == [.breatheIn(1)])
+        #expect(plan.cues(after: 2.5, through: 2.6).isEmpty)                // already given at 2.5
+        #expect(plan.cues(after: 0, through: 6).map(\.phase) == [.breatheIn(1), .breatheOut(1)])
+        #expect(plan.cues(after: 200, through: 300).isEmpty)
+    }
+
+    @Test func countdownsRoundUpAndNeverShowZeroMidPhase() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(plan.secondsLeftInPhase(at: 0.1) == 3)                     // lead-in
+        #expect(plan.secondsLeftInPhase(at: 3.0) == 3)
+        #expect(plan.secondsLeftInPhase(at: 4.2) == 2)
+        #expect(plan.secondsLeftInPhase(at: 5.95) == 1)
+        #expect(plan.secondsLeftInPhase(at: 123) == 0)
+        #expect(plan.secondsLeftInSession(at: 3) == 120)
+        #expect(plan.secondsLeftInSession(at: 122.5) == 1)
+        #expect(plan.secondsLeftInSession(at: 130) == 0)
+    }
+
+    @Test func detectionWindowsFollowThePhasesAndNaturalUsesFourSecondStretches() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(plan.detectionWindow(at: 1) == nil)
+        #expect(plan.detectionWindow(at: 4) == BreathingWindow(start: 3, end: 6))
+        #expect(plan.detectionWindow(at: 6) == BreathingWindow(start: 6, end: 9))
+        #expect(plan.detectionWindow(at: 124) == nil)
+        let natural = BreathingPlan(pace: .natural)
+        #expect(natural.detectionWindow(at: 3) == BreathingWindow(start: 3, end: 7))
+        #expect(natural.detectionWindow(at: 8) == BreathingWindow(start: 7, end: 11))
+        #expect(natural.detectionWindow(at: 122) == BreathingWindow(start: 119, end: 123))
+    }
+}
+
+struct BreathingClockTests {
+    @Test func pausedTimeDoesNotCount() {
+        let zero = Date(timeIntervalSince1970: 1_000)
+        var clock = BreathingClock()
+        #expect(clock.elapsed(at: zero) == 0)
+        clock.start(at: zero)
+        #expect(clock.elapsed(at: zero.addingTimeInterval(5)) == 5)
+        clock.pause(at: zero.addingTimeInterval(5))
+        #expect(clock.elapsed(at: zero.addingTimeInterval(60)) == 5)
+        clock.start(at: zero.addingTimeInterval(60))
+        #expect(clock.elapsed(at: zero.addingTimeInterval(62)) == 7)
+        clock.pause(at: zero.addingTimeInterval(62))
+        clock.pause(at: zero.addingTimeInterval(70))                       // a second pause changes nothing
+        #expect(clock.elapsed(at: zero.addingTimeInterval(80)) == 7)
+    }
+}
+
+struct BreathingDisplayTests {
+    @Test func reduceMotionKeepsTheCircleStillAndShowsTheLabelAndCountdown() {
+        for pace in BreathingPace.allCases {
+            let plan = BreathingPlan(pace: pace)
+            var t = 0.0
+            while t < plan.totalSeconds {
+                let still = BreathingDisplay(plan: plan, elapsed: t, reduceMotion: true)
+                #expect(still.circleScale == 1, "\(pace) at \(t)")
+                #expect(!still.label.isEmpty)
+                #expect(still.countdown == plan.secondsLeftInPhase(at: t))
+                t += 0.25
+            }
+        }
+        let held = BreathingDisplay(plan: BreathingPlan(pace: .standard), elapsed: 4.5, reduceMotion: true)
+        #expect(held.label == "Breathe in")
+        #expect(held.countdown == 2)
+    }
+
+    @Test func withoutReduceMotionTheCircleGrowsOnTheWayInAndShrinksOnTheWayOut() {
+        let plan = BreathingPlan(pace: .standard)
+        func scale(_ t: Double) -> Double { BreathingDisplay(plan: plan, elapsed: t, reduceMotion: false).circleScale }
+        #expect(abs(scale(3) - 1) < 1e-9)
+        #expect(scale(4.5) > 1.2 && scale(4.5) < 1.3)
+        #expect(abs(scale(5.999) - 1.5) < 0.01)
+        #expect(abs(scale(6) - 1.5) < 1e-9)
+        #expect(abs(scale(8.999) - 1) < 0.01)
+        // Natural breathing is not paced, so the circle does not pace it either.
+        let natural = BreathingPlan(pace: .natural)
+        #expect(BreathingDisplay(plan: natural, elapsed: 50, reduceMotion: false).circleScale == 1)
+    }
+
+    @Test func phasesUseAShapeAndWordsNotColourAlone() {
+        #expect(BreathingPhase.breatheIn(1).symbol != BreathingPhase.breatheOut(1).symbol)
+        #expect(BreathingPhase.breatheIn(1).label == "Breathe in")
+        #expect(BreathingPhase.breatheOut(1).label == "Breathe out")
+    }
+
+    @Test func voiceOverReadsThePhaseAndTimeLeft() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(BreathingDisplay(plan: plan, elapsed: 4.2, reduceMotion: false).accessibilityValue
+                == "Breathe in, 2 seconds left")
+        #expect(BreathingDisplay(plan: plan, elapsed: 8.5, reduceMotion: true).accessibilityValue
+                == "Breathe out, 1 second left")
+    }
+}
+
+struct BreathingActivityDetectorTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    static func point(_ t: Double, _ envelope: Float) -> Point { Point(t: t, rms: envelope, envelope: envelope) }
+
+    /// 50 ms values: quiet (0.01) until `riseAt`, then 0.05.
+    static func points(from: Double, to: Double, riseAt: Double? = nil) -> [Point] {
+        stride(from: from, to: to, by: 0.05).map { t in point(t, (riseAt.map { t >= $0 } ?? false) ? 0.05 : 0.01) }
+    }
+
+    @Test func aRiseAboveTheLeadInLevelIsBreathingActivity() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 6, riseAt: 3.6) { detector.add(p) }
+        #expect(detector.baseline != nil)
+        #expect(detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+    }
+
+    @Test func aQuietRoomIsNotBreathingActivity() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 9) { detector.add(p) }
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 6, end: 9)))
+    }
+
+    @Test func withNoLeadInSoundThereIsNoFeedbackAtAll() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 3, to: 6, riseAt: 3.6) { detector.add(p) }
+        #expect(detector.baseline == nil)
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+    }
+
+    @Test func oldValuesAreDropped() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 60) { detector.add(p) }
+        #expect(detector.keptCount <= Int(BreathingActivityDetector.keepSeconds / 0.05) + 1)
+        #expect(detector.baseline != nil)                                   // the lead-in level is kept
+    }
+}
+
+/// A microphone that never touches the hardware.
+final class FakeBreathingMicrophone: BreathingMicrophoneControlling {
+    var startCount = 0
+    var stopCount = 0
+    var failToStart = false
+    var isOn = false
+    func start(onPoints: @escaping @Sendable ([MicBreathEnvelopeFollower.Point]) -> Void) throws {
+        startCount += 1
+        if failToStart { throw MicBreathMicrophone.Failure.noInput }
+        isOn = true
+    }
+    func stop() {
+        stopCount += 1
+        isOn = false
+    }
+}
+
+final class FakeBreathingPermission: BreathingMicPermissionProviding {
+    var current: BreathingMicPermission
+    var answer: Bool
+    var requestCount = 0
+    init(_ current: BreathingMicPermission, answer: Bool = false) {
+        self.current = current
+        self.answer = answer
+    }
+    func request() async -> Bool {
+        requestCount += 1
+        current = answer ? .granted : .denied
+        return answer
+    }
+}
+
+final class FakeBreathingNow {
+    var date = Date(timeIntervalSince1970: 10_000)
+    func advance(_ seconds: Double) { date = date.addingTimeInterval(seconds) }
+}
+
+@MainActor
+struct BreathingSessionModelTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    static func make(_ permission: FakeBreathingPermission, _ mic: FakeBreathingMicrophone? = nil,
+                     _ now: FakeBreathingNow = FakeBreathingNow()) -> BreathingSessionModel {
+        BreathingSessionModel(microphone: mic ?? FakeBreathingMicrophone(), permission: permission, now: { now.date })
+    }
+
+    @Test func micIsOffByDefaultAndTheTimerRunsWithoutAnyPermission() {
+        let mic = FakeBreathingMicrophone()
+        let permission = FakeBreathingPermission(.undetermined)
+        let now = FakeBreathingNow()
+        let model = Self.make(permission, mic, now)
+        #expect(!model.micAssistOn)
+        model.start()
+        #expect(model.status == .running)
+        now.advance(4); _ = model.tick()
+        #expect(model.phase == .breatheIn(1))
+        #expect(mic.startCount == 0)
+        #expect(permission.requestCount == 0)                               // never asked unless chosen
+    }
+
+    @Test func choosingDetectionFirstShowsTheExplanationNotTheSystemPrompt() async {
+        let permission = FakeBreathingPermission(.undetermined, answer: true)
+        let model = Self.make(permission)
+        model.setMicAssist(true)
+        #expect(model.showMicExplainer)
+        #expect(!model.micAssistOn)
+        #expect(permission.requestCount == 0)
+        await model.confirmMicExplainer()
+        #expect(permission.requestCount == 1)
+        #expect(model.micAssistOn)
+        #expect(!model.showMicExplainer)
+    }
+
+    @Test func notNowLeavesTheMicrophoneOffAndNeverAsks() {
+        let permission = FakeBreathingPermission(.undetermined, answer: true)
+        let model = Self.make(permission)
+        model.setMicAssist(true)
+        model.declineMicExplainer()
+        #expect(!model.micAssistOn)
+        #expect(!model.showMicExplainer)
+        #expect(permission.requestCount == 0)
+    }
+
+    @Test func deniedPermissionFallsBackToTheTimerWithAGentleNote() async {
+        let mic = FakeBreathingMicrophone()
+        let now = FakeBreathingNow()
+        // Refused at the system prompt.
+        let refused = FakeBreathingPermission(.undetermined, answer: false)
+        let model = Self.make(refused, mic, now)
+        model.setMicAssist(true)
+        await model.confirmMicExplainer()
+        #expect(!model.micAssistOn)
+        #expect(model.micNotice == .denied)
+        model.start()
+        now.advance(7); _ = model.tick()
+        #expect(model.status == .running)
+        #expect(model.phase == .breatheOut(1))
+        #expect(mic.startCount == 0)
+        // Already denied earlier: no explanation, no prompt, same note.
+        let denied = FakeBreathingPermission(.denied)
+        let second = Self.make(denied)
+        second.setMicAssist(true)
+        #expect(!second.showMicExplainer)
+        #expect(!second.micAssistOn)
+        #expect(second.micNotice == .denied)
+        #expect(denied.requestCount == 0)
+    }
+
+    @Test func theMicrophoneRunsOnlyWhileTheExerciseRuns() {
+        let mic = FakeBreathingMicrophone()
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), mic, now)
+        model.setMicAssist(true)
+        #expect(model.micAssistOn)
+        #expect(mic.startCount == 0)                                         // not before Start
+        model.start()
+        #expect(mic.isOn && model.micActive)
+        model.pause()
+        #expect(!mic.isOn && !model.micActive)
+        model.resume()
+        #expect(mic.isOn && model.micActive)
+        #expect(mic.startCount == 2)
+        model.end()
+        #expect(!mic.isOn && !model.micActive)
+        #expect(model.status == .setup)
+        // Running to the end stops it too.
+        model.start()
+        #expect(mic.isOn)
+        now.advance(200); _ = model.tick()
+        #expect(model.status == .finished)
+        #expect(!mic.isOn && !model.micActive)
+    }
+
+    @Test func turningDetectionOffMidExerciseStopsTheMicrophoneAndKeepsTheTimer() {
+        let mic = FakeBreathingMicrophone()
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), mic, now)
+        model.setMicAssist(true)
+        model.start()
+        now.advance(4); _ = model.tick()
+        model.setMicAssist(false)
+        #expect(!mic.isOn && !model.micActive)
+        #expect(model.status == .running)
+        now.advance(3); _ = model.tick()
+        #expect(model.phase == .breatheOut(1))
+    }
+
+    @Test func aMicrophoneThatCannotStartLeavesTheTimerRunning() {
+        let mic = FakeBreathingMicrophone()
+        mic.failToStart = true
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), mic, now)
+        model.setMicAssist(true)
+        model.start()
+        #expect(model.status == .running)
+        #expect(!model.micActive)
+        #expect(model.micNotice == .unavailable)
+        now.advance(4); _ = model.tick()
+        #expect(model.phase == .breatheIn(1))
+    }
+
+    @Test func soundNeverChangesTheTimer() {
+        // Same clock, one model hears loud breathing all the way, one hears nothing: same phases, same cues.
+        let quietNow = FakeBreathingNow(), loudNow = FakeBreathingNow()
+        let quiet = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), quietNow)
+        let loud = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), loudNow)
+        loud.setMicAssist(true)
+        quiet.start(); loud.start()
+        var micT = 0.0
+        var step = 0
+        while quiet.status == .running {
+            quietNow.advance(0.1); loudNow.advance(0.1); step += 1
+            let points = (0..<2).map { i -> Point in
+                let t = micT + Double(i) * 0.05
+                return Point(t: t, rms: 0, envelope: step % 30 < 15 ? 0.2 : 0.001)
+            }
+            micT += 0.1
+            loud.receive(points)
+            let a = quiet.tick(), b = loud.tick()
+            #expect(a == b)
+            #expect(quiet.phase == loud.phase)
+            #expect(quiet.elapsed == loud.elapsed)
+        }
+        #expect(loud.status == .finished)
+        #expect(step >= 1_230)
+    }
+
+    @Test func breathingActivityIsShownOnlyWhileTheMicrophoneIsOnAndResetsEachPhase() {
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+        model.setMicAssist(true)
+        model.start()
+        var micT = 0.0
+        func feed(seconds: Double, envelope: Float) {
+            var left = seconds
+            while left > 1e-9 {
+                now.advance(0.05)
+                model.receive([Point(t: micT, rms: envelope, envelope: envelope)])
+                micT += 0.05
+                left -= 0.05
+                _ = model.tick()
+            }
+        }
+        feed(seconds: 3.05, envelope: 0.01)                                  // the lead-in: quiet
+        #expect(model.phase == .breatheIn(1))
+        #expect(!model.activityDetected)
+        feed(seconds: 1, envelope: 0.01)
+        #expect(!model.activityDetected)                                     // nothing yet, and no complaint
+        feed(seconds: 1, envelope: 0.05)                                     // breathing sound
+        #expect(model.activityDetected)
+        feed(seconds: 1.2, envelope: 0.05)                                   // into "Breathe out", still loud
+        #expect(model.phase == .breatheOut(1))
+        #expect(!model.activityDetected)                                     // carry-over is not a new breath
+        model.pause()
+        #expect(!model.activityDetected)
+    }
+}
+
+struct BreathingCopyTests {
+    /// Words the agreed design rules out: no deep or forced breathing, no holds, no scores or numbers on the
+    /// sound, no telling anyone they breathed wrong, no inhale/exhale claims about what the mic heard, no
+    /// medical claims.
+    static let banned = ["deep", "hold", "score", "%", "wrong", "incorrect", "missed", "fail", "inhale", "exhale",
+                         "loud", "decibel", "db ", "accura", "lag", "anxiety", "heart", "nervous system", "treat",
+                         "therap", "diagnos", "cure", "medical", "lung"]
+
+    @Test func noCopyBreaksTheWordingRules() {
+        var all = BreathingCopy.all
+        all += BreathingPace.allCases.flatMap { [$0.title, $0.summary] }
+        all += [BreathingPhase.gettingReady, .breatheIn(1), .breatheOut(1), .natural, .finished].map(\.label)
+        all += BreathingPlan(pace: .standard).cues.map(\.announcement)
+        all += BreathingPlan(pace: .natural).cues.map(\.announcement)
+        for text in all {
+            for word in Self.banned {
+                #expect(!text.lowercased().contains(word), "\"\(word)\" in: \(text)")
+            }
+        }
+    }
+
+    @Test func theSafetyLineSaysStopAnyTimeAndStopIfDizzy() {
+        #expect(BreathingCopy.safety.contains("stop at any time"))
+        #expect(BreathingCopy.safety.contains("dizzy"))
+        #expect(BreathingCopy.explainerBody.contains("never saved or sent"))
+        #expect(BreathingCopy.explainerBody.contains("on your iPhone"))
+        #expect(BreathingCopy.detected == "Breathing activity detected")
+    }
+}

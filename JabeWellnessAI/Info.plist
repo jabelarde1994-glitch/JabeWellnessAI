@@ -7,7 +7,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Jabe Wellness AI needs microphone access for voice input.</string>
+	<string>Jabe uses the microphone for voice input and, only if you turn it on, to notice breathing activity during Breathing. Breathing sound stays on your iPhone and is never saved or sent.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Jabe Wellness AI uses speech recognition to let you speak your thoughts.</string>
 	<key>UILaunchScreen</key>
