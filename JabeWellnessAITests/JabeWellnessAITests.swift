@@ -1779,6 +1779,7 @@ struct BreathingPlanTests {
         #expect(plan.secondsLeftInPhase(at: 4.2) == 2)
         #expect(plan.secondsLeftInPhase(at: 5.95) == 1)
         #expect(plan.secondsLeftInPhase(at: 123) == 0)
+        #expect(plan.secondsLeftInSession(at: 0) == 120)                  // the lead-in is not counted
         #expect(plan.secondsLeftInSession(at: 3) == 120)
         #expect(plan.secondsLeftInSession(at: 122.5) == 1)
         #expect(plan.secondsLeftInSession(at: 130) == 0)

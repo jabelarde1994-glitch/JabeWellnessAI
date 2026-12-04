@@ -2629,6 +2629,9 @@ struct BreathingExerciseView: View {
 
                     if inSession {
                         if model.micAssistOn { activityLine }
+                    }
+                    // Natural breathing already shows the time left inside the circle.
+                    if inSession && model.plan.pace != .natural {
                         Text("\(BreathingDisplay.clock(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
                             .font(.subheadline.monospacedDigit()).foregroundColor(.secondary)
                             .accessibilityLabel("\(BreathingDisplay.spoken(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")

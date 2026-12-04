@@ -168,9 +168,10 @@ nonisolated struct BreathingPlan: Equatable, Sendable {
         return max(1, Int((window.end - max(0, t)).rounded(.up)))
     }
 
+    /// Breathing time left, not counting the lead-in, so it starts at 2:00.
     func secondsLeftInSession(at t: Double) -> Int {
         guard t < totalSeconds else { return 0 }
-        return max(1, Int((totalSeconds - max(0, t)).rounded(.up)))
+        return max(1, Int((totalSeconds - max(Self.leadInSeconds, t)).rounded(.up)))
     }
 
     /// Every cue of the session, in order.

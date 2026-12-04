@@ -150,6 +150,102 @@ final class JabeWellnessAIUITests: XCTestCase {
                       "Tapping a locked premium feature should open the paywall from a non-Settings tab")
     }
 
+    // Breathing runs on its fixed timer with the microphone off (the default), and Pause, Resume and End
+    // are on screen. No chat message is sent, so this does not use the AI service. The screenshots are
+    // attached to the result bundle for the task log.
+    func testBreathingRunsOnTheTimerWithoutTheMicrophone() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "The Exercises list should show Paced Breathing")
+        row.tap()
+
+        let start = app.buttons["breathingStart"]
+        XCTAssertTrue(start.waitForExistence(timeout: 10), "Breathing should open on its setup screen")
+        XCTAssertTrue(app.staticTexts["breathingSafety"].exists, "The stop-any-time line should be on screen")
+        XCTAssertFalse(app.otherElements["breathingMicIndicator"].exists, "The microphone is off by default")
+        attach(app, "1-setup")
+
+        start.tap()
+        let circle = app.otherElements["breathingCircle"]
+        XCTAssertTrue(circle.waitForExistence(timeout: 5))
+        let breatheIn = NSPredicate(format: "value BEGINSWITH 'Breathe in'")
+        expectation(for: breatheIn, evaluatedWith: circle)
+        waitForExpectations(timeout: 8)
+        XCTAssertFalse(app.otherElements["breathingMicIndicator"].exists, "No microphone unless chosen")
+        attach(app, "2-breathe-in")
+
+        let breatheOut = NSPredicate(format: "value BEGINSWITH 'Breathe out'")
+        expectation(for: breatheOut, evaluatedWith: circle)
+        waitForExpectations(timeout: 6)
+        attach(app, "3-breathe-out")
+
+        app.buttons["breathingPauseResume"].tap()
+        XCTAssertTrue(app.buttons["breathingEnd"].exists, "End stays available while paused")
+        XCTAssertEqual(circle.value as? String, "Paused")
+        attach(app, "4-paused")
+
+        app.buttons["breathingEnd"].tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5), "End returns to the setup screen")
+
+        // Choosing detection explains the microphone before any system prompt (unless access was already given).
+        app.switches["breathingMicToggle"].firstMatch.tap()
+        let notNow = app.buttons["breathingMicNotNow"]
+        if notNow.waitForExistence(timeout: 5) {
+            attach(app, "5-mic-explainer")
+            notNow.tap()
+        }
+    }
+
+    // Choosing breathing activity detection: explanation, then the system prompt, then the timer runs whether
+    // or not the simulator has a working microphone. Pause must take the microphone indicator away.
+    func testBreathingMicrophoneIsOptionalAndNeverHoldsUpTheTimer() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+
+        app.buttons["Natural"].tap()
+        app.switches["breathingMicToggle"].firstMatch.tap()
+        let proceed = app.buttons["breathingMicContinue"]
+        if proceed.waitForExistence(timeout: 5) {
+            proceed.tap()
+            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+            if allow.waitForExistence(timeout: 5) { allow.tap() }
+        }
+        attach(app, "6-setup-natural-mic-chosen")
+
+        app.buttons["breathingStart"].tap()
+        let circle = app.otherElements["breathingCircle"]
+        expectation(for: NSPredicate(format: "value BEGINSWITH 'Breathe naturally'"), evaluatedWith: circle)
+        waitForExpectations(timeout: 8)                                    // the timer never waits for the microphone
+        let indicator = app.otherElements["breathingMicIndicator"]
+        attach(app, indicator.exists ? "7-running-mic-on" : "7-running-mic-unavailable")
+
+        app.buttons["breathingPauseResume"].tap()
+        XCTAssertFalse(indicator.exists, "Pause turns the microphone off")
+        app.buttons["breathingEnd"].tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
+        attach(app, "8-after-end")
+    }
+
+    private func attach(_ app: XCUIApplication, _ name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     // The mirror image, and the more damaging failure: over-gating would put a blur in
     // front of paying and trialling users alike.
     func testTrialUsersSeeNoLocks() throws {
