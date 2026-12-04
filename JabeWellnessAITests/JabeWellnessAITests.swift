@@ -1163,7 +1163,7 @@ struct CrisisMessageMoodTests {
 
 // MARK: - Microphone breath spike (DEBUG only, prototype)
 // The spike screen (`-breathSpike mic`) turns microphone sound into one loudness number per 50 ms (RMS),
-// smooths it (EMA, 0.3 s), and logs it against a 3 s in / 3 s out pacer. These pin the maths on made-up
+// smooths it (EMA, 0.1 s), and logs it against a 3 s in / 3 s out pacer. These pin the maths on made-up
 // sound, so no microphone is needed.
 #if DEBUG
 struct MicBreathEnvelopeTests {
@@ -1233,7 +1233,9 @@ struct MicBreathEnvelopeTests {
         let rawPeak = points.map(\.rms).max() ?? 0
         let smoothPeak = points.map(\.envelope).max() ?? 1
         #expect(rawPeak > 0.7)                                          // the window itself is loud
-        #expect(smoothPeak < rawPeak * 0.2)                             // the smoothed line barely moves
+        // With a 0.1 s time constant one 50 ms click moves the line about 39% of the way (1 - e^-0.5).
+        #expect(smoothPeak < rawPeak * 0.5)                             // the smoothed line still only part-moves
+        #expect(smoothPeak > rawPeak * 0.3)
         #expect((points.filter { $0.t > 5 }.map(\.envelope).max() ?? 1) < 0.01)
 
         // A steady 3 s sound is followed all the way up, so the smoothing is not just turning it down.
@@ -1269,6 +1271,11 @@ struct MicBreathEnvelopeTests {
         let second = follower.add(Self.tone(seconds: 0.1, amplitude: 0.1), startingAt: 1_000_000 + 48_000)
         #expect(abs((follower.lastGapSeconds ?? 0) - 0.9) < 1e-9)
         #expect(abs((second.first?.t ?? 0) - 1.05) < 1e-9)
+    }
+
+    @Test func theSmoothingTimeConstantIsATenthOfASecond() {
+        #expect(MicBreathEnvelope.smoothingSeconds == 0.1)
+        #expect(abs(MicBreathEnvelope.alpha() - Float(1 - exp(-0.5))) < 1e-6)
     }
 
     @Test func thePacerIsFiveSecondsStillThenThreeCyclesOfThreeInThreeOut() {
@@ -1387,6 +1394,41 @@ struct MicBreathPeakLogTests {
         #expect(MicBreathPeak.peak(of: [Self.point(6, 0.5), Self.point(7, 0.5)], from: 5, to: 8)?.t == 6)
     }
 
+    @Test func theMeanIsTheAverageEnvelopeValueInsideThePhaseWindow() {
+        let points = [Self.point(4.95, 0.9), Self.point(5, 0.1), Self.point(6.5, 0.4),
+                      Self.point(7.95, 0.7), Self.point(8, 0.8)]
+        // 4.95 and 8 are outside: (0.1 + 0.4 + 0.7) / 3.
+        #expect(abs((MicBreathPeak.mean(of: points, from: 5, to: 8) ?? 0) - 0.4) < 1e-6)
+        // The start counts and the end does not.
+        #expect(MicBreathPeak.mean(of: [Self.point(5, 0.2), Self.point(8, 0.9)], from: 5, to: 8) == 0.2)
+        // Not-a-number values are skipped, not averaged in.
+        let withNaN = [Self.point(6, .nan), Self.point(7, 0.5)]
+        #expect(MicBreathPeak.mean(of: withNaN, from: 5, to: 8) == 0.5)
+    }
+
+    @Test func aWindowWithNoSamplesHasNoMean() {
+        #expect(MicBreathPeak.mean(of: [], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.mean(of: [Self.point(1, 0.5), Self.point(9, 0.5)], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.mean(of: [Self.point(6, 0.5)], from: 8, to: 5) == nil)      // a backwards window
+        #expect(MicBreathPeak.mean(of: [Self.point(6, 0.5)], from: 6, to: 6) == nil)      // an empty window
+        #expect(MicBreathPeak.mean(of: [Self.point(6, .nan)], from: 5, to: 8) == nil)     // not a number
+    }
+
+    @Test func theMeanRowKeepsTheEightColumnsAndUsesThePeakRowsNote() {
+        let breatheIn = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
+        let row = MicBreathCSV.meanRow(clock: "c", window: breatheIn, mean: 0.0012346)
+        #expect(row == "c,,mean,,0.001235,,,expected=in; start=11.000; end=14.000; cycle=2")
+        #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
+        let breatheOut = MicBreathPeak.Window(phase: .breatheOut(2), start: 14, end: 17)
+        #expect(MicBreathCSV.meanRow(clock: "c", window: breatheOut, mean: nil)
+                == "c,,mean,,,,,expected=out; start=14.000; end=17.000; cycle=2")
+        // Same note as the peak row for the same window.
+        let peak = MicBreathCSV.peakRow(clock: "c", window: breatheOut, peak: nil)
+        #expect(peak.split(separator: ",", omittingEmptySubsequences: false).last
+                == row.replacingOccurrences(of: "in; start=11.000; end=14.000; cycle=2", with: "out; start=14.000; end=17.000; cycle=2")
+                    .split(separator: ",", omittingEmptySubsequences: false).last)
+    }
+
     @Test func aWindowWithNoSamplesHasNoPeakAndDoesNotCrash() {
         #expect(MicBreathPeak.peak(of: [], from: 5, to: 8) == nil)
         #expect(MicBreathPeak.peak(of: [Self.point(1, 0.5), Self.point(9, 0.5)], from: 5, to: 8) == nil)
@@ -1479,11 +1521,26 @@ struct MicBreathPeakLogTests {
         #expect(peaks.last == "c,22.000,peak,,0.320000,,,expected=out; start=20.000; end=23.000; cycle=3")
         #expect(lines.filter { Self.kind(of: $0) == "pace" }.last == "c,23.000,pace,,,,,pace end")
 
-        // Each is written when its phase ends: after the phase's last env row, just before the next pace mark.
-        for (window, row) in zip(MicBreathPeak.windows, peaks) {
-            guard let i = lines.firstIndex(of: row) else { Issue.record("missing \(row)"); continue }
+        // One mean row per phase, in order: the average of the phase's 60 values (one loud, 59 quiet).
+        let means = lines.filter { Self.kind(of: $0) == "mean" }
+        let expectedMeans = MicBreathPeak.windows.map { window -> String in
+            let loudT = window.start + (window.phase.label == "in" ? 1 : 2)
+            let inWindow = points.filter { $0.t >= window.start && $0.t < window.end }
+            #expect(inWindow.count == 60)
+            let mean = MicBreathPeak.mean(of: inWindow, from: window.start, to: window.end)
+            #expect(abs((mean ?? 0) - (59 * 0.01 + (loud[loudT] ?? 0)) / 60) < 1e-5)
+            return MicBreathCSV.meanRow(clock: "c", window: window, mean: mean)
+        }
+        #expect(means.count == 6)
+        #expect(means == expectedMeans)
+
+        // Each peak row is written when its phase ends: after the phase's last env row, then its mean row,
+        // then the next pace mark.
+        for (window, (peakRow, meanRow)) in zip(MicBreathPeak.windows, zip(peaks, means)) {
+            guard let i = lines.firstIndex(of: peakRow) else { Issue.record("missing \(peakRow)"); continue }
             #expect(i > 0 && lines[i - 1].hasPrefix(String(format: "c,%.3f,env,", window.end - 0.05)))
-            #expect(i + 1 < lines.count && lines[i + 1].hasPrefix(String(format: "c,%.3f,pace,", window.end)))
+            #expect(i + 1 < lines.count && lines[i + 1] == meanRow)
+            #expect(i + 2 < lines.count && lines[i + 2].hasPrefix(String(format: "c,%.3f,pace,", window.end)))
         }
     }
 
@@ -1498,6 +1555,10 @@ struct MicBreathPeakLogTests {
                           "c,,peak,,,,,expected=in; start=11.000; end=14.000; cycle=2"])
         // Out-breath 2 (14 to 17 s) has not ended, so it has no row yet.
         #expect(!lines.contains { $0.contains("start=14.000") })
+        let means = lines.filter { Self.kind(of: $0) == "mean" }
+        #expect(means.count == 3)
+        #expect(means[1] == "c,,mean,,,,,expected=out; start=8.000; end=11.000; cycle=1")
+        #expect(means[2] == "c,,mean,,,,,expected=in; start=11.000; end=14.000; cycle=2")
     }
 }
 #endif

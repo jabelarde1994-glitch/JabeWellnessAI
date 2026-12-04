@@ -36,7 +36,7 @@ nonisolated enum MicBreathEnvelope {
     /// One loudness value per 50 ms of sound (20 a second).
     static let windowSeconds = 0.05
     /// The moving average's time constant: a sound must last about this long to move the line most of the way.
-    static let smoothingSeconds = 0.3
+    static let smoothingSeconds = 0.1
 
     /// Root mean square of the samples with their average (a steady offset, not sound) taken out.
     /// 0 for no samples or for any sample that is not a number.
@@ -232,6 +232,18 @@ nonisolated enum MicBreathPeak {
         }
         return best
     }
+
+    /// The average smoothed value with `start <= t < end`. nil when the window holds no values (sound went
+    /// missing, or the window is empty or backwards). Values that are not numbers are skipped.
+    static func mean(of points: [MicBreathEnvelopeFollower.Point], from start: Double, to end: Double) -> Float? {
+        var sum = 0.0
+        var count = 0
+        for point in points where point.t >= start && point.t < end && point.envelope.isFinite {
+            sum += Double(point.envelope)
+            count += 1
+        }
+        return count > 0 ? Float(sum / Double(count)) : nil
+    }
 }
 
 /// Keeps the 50 ms values of the phase in progress and hands back each phase's peak once it has ended.
@@ -241,12 +253,14 @@ nonisolated struct MicBreathPeakTracker {
 
     /// Call before logging the value at `t`: returns every phase that ended at or before `t` (once each),
     /// with its peak (nil if it got no values).
-    mutating func close(before t: Double) -> [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?)] {
+    mutating func close(before t: Double) -> [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?, mean: Float?)] {
         let windows = MicBreathPeak.windows
-        var ended: [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?)] = []
+        var ended: [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?, mean: Float?)] = []
         while next < windows.count, windows[next].end <= t {
             let window = windows[next]
-            ended.append((window, MicBreathPeak.peak(of: current, from: window.start, to: window.end)))
+            ended.append((window,
+                          MicBreathPeak.peak(of: current, from: window.start, to: window.end),
+                          MicBreathPeak.mean(of: current, from: window.start, to: window.end)))
             current.removeAll(keepingCapacity: true)
             next += 1
         }
@@ -260,7 +274,7 @@ nonisolated struct MicBreathPeakTracker {
     }
 }
 
-/// Turns each batch of 50 ms values into CSV lines: for each value, the peak rows of any phase that has
+/// Turns each batch of 50 ms values into CSV lines: for each value, the peak and mean rows of any phase that has
 /// just ended, then the pace rows due by then, then the value's env row.
 nonisolated struct MicBreathLogger {
     private var nextEvent = 0
@@ -272,6 +286,7 @@ nonisolated struct MicBreathLogger {
         for point in points {
             for ended in peaks.close(before: point.t) {
                 lines.append(MicBreathCSV.peakRow(clock: clock, window: ended.window, peak: ended.peak))
+                lines.append(MicBreathCSV.meanRow(clock: clock, window: ended.window, mean: ended.mean))
             }
             while nextEvent < events.count, events[nextEvent].t <= point.t {
                 lines.append(MicBreathCSV.paceRow(clock: clock, t: events[nextEvent].t, label: events[nextEvent].label))
@@ -292,6 +307,15 @@ nonisolated enum MicBreathCSV {
         let note = String(format: "expected=%@; start=%.3f; end=%.3f; cycle=%d",
                           window.phase.label, window.start, window.end, window.phase.cycle ?? 0)
         return [clock, peak.map { time($0.t) } ?? "", "peak", "", peak.map { String(format: "%.6f", $0.envelope) } ?? "",
+                "", "", note].joined(separator: ",")
+    }
+
+    /// One row per breath phase, written right after its peak row: envelope is the average of the phase's
+    /// 50 ms values (empty if it got none); t is empty; the note is the same as the peak row's.
+    static func meanRow(clock: String, window: MicBreathPeak.Window, mean: Float?) -> String {
+        let note = String(format: "expected=%@; start=%.3f; end=%.3f; cycle=%d",
+                          window.phase.label, window.start, window.end, window.phase.cycle ?? 0)
+        return [clock, "", "mean", "", mean.map { String(format: "%.6f", $0) } ?? "",
                 "", "", note].joined(separator: ",")
     }
 
