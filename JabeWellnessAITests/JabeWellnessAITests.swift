@@ -1534,13 +1534,26 @@ struct MicBreathPeakLogTests {
         #expect(means.count == 6)
         #expect(means == expectedMeans)
 
+        // One onset row per phase: the still stretch is 0.01 everywhere, so the threshold is 0.02 and the
+        // first value to reach it is the loud one.
+        let onsets = lines.filter { Self.kind(of: $0) == "onset" }
+        let expectedOnsets = MicBreathPeak.windows.map { window -> String in
+            let t = window.start + (window.phase.label == "in" ? 1 : 2)
+            return MicBreathCSV.onsetRow(clock: "c", window: window,
+                                         onset: MicBreathPeak.Peak(t: t, envelope: loud[t] ?? 0), baseline: 0.01)
+        }
+        #expect(onsets.count == 6)
+        #expect(onsets == expectedOnsets)
+        #expect(onsets.first == "c,6.000,onset,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1; baseline=0.010000; threshold=0.020000")
+
         // Each peak row is written when its phase ends: after the phase's last env row, then its mean row,
-        // then the next pace mark.
-        for (window, (peakRow, meanRow)) in zip(MicBreathPeak.windows, zip(peaks, means)) {
+        // then its onset row, then the next pace mark.
+        for (window, (peakRow, (meanRow, onsetRow))) in zip(MicBreathPeak.windows, zip(peaks, zip(means, onsets))) {
             guard let i = lines.firstIndex(of: peakRow) else { Issue.record("missing \(peakRow)"); continue }
             #expect(i > 0 && lines[i - 1].hasPrefix(String(format: "c,%.3f,env,", window.end - 0.05)))
             #expect(i + 1 < lines.count && lines[i + 1] == meanRow)
-            #expect(i + 2 < lines.count && lines[i + 2].hasPrefix(String(format: "c,%.3f,pace,", window.end)))
+            #expect(i + 2 < lines.count && lines[i + 2] == onsetRow)
+            #expect(i + 3 < lines.count && lines[i + 3].hasPrefix(String(format: "c,%.3f,pace,", window.end)))
         }
     }
 
@@ -1559,6 +1572,52 @@ struct MicBreathPeakLogTests {
         #expect(means.count == 3)
         #expect(means[1] == "c,,mean,,,,,expected=out; start=8.000; end=11.000; cycle=1")
         #expect(means[2] == "c,,mean,,,,,expected=in; start=11.000; end=14.000; cycle=2")
+        // Still stretch is 0.01 and in-breath 1 peaks at 0.4, so it has an onset; the two empty phases do not.
+        let onsets = lines.filter { Self.kind(of: $0) == "onset" }
+        #expect(onsets.count == 3)
+        #expect(onsets[0].hasPrefix("c,5.500,onset,,0.400000,,,"))
+        #expect(onsets[1] == "c,,onset,,,,,expected=out; start=8.000; end=11.000; cycle=1; baseline=0.010000; threshold=0.020000")
+    }
+
+    @Test func theBaselineIsTheAverageOfTheStillValues() {
+        let points = [Self.point(0, 0.1), Self.point(2, 0.3), Self.point(4.95, 0.2),
+                      Self.point(5, 0.9), Self.point(6, 0.9)]
+        #expect(abs((MicBreathOnset.baseline(of: points, stillSeconds: 5) ?? 0) - 0.2) < 1e-6)
+        #expect(MicBreathOnset.baseline(of: [], stillSeconds: 5) == nil)
+        #expect(MicBreathOnset.baseline(of: [Self.point(6, 0.5)], stillSeconds: 5) == nil)
+        #expect(MicBreathOnset.baseline(of: [Self.point(1, .nan), Self.point(2, .infinity)], stillSeconds: 5) == nil)
+        #expect(MicBreathOnset.baseline(of: [Self.point(1, .nan), Self.point(2, 0.4)], stillSeconds: 5) == 0.4)
+        #expect(MicBreathOnset.baseline(of: [Self.point(-1, 0.9), Self.point(1, 0.4)], stillSeconds: 5) == 0.4)
+    }
+
+    @Test func theOnsetIsTheFirstValueAtTwiceTheBaseline() {
+        #expect(MicBreathOnset.thresholdMultiple == 2.0)
+        // First crossing wins even though a later value is louder.
+        let points = [Self.point(5.5, 0.1), Self.point(6, 0.25), Self.point(6.5, 0.9)]
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1) == MicBreathPeak.Peak(t: 6, envelope: 0.25))
+        // Exactly at the threshold counts.
+        #expect(MicBreathOnset.onset(of: [Self.point(6, 0.25)], from: 5, to: 8, baseline: 0.125)?.t == 6)
+        // Nothing reaches it, or no baseline.
+        #expect(MicBreathOnset.onset(of: [Self.point(6, 0.19)], from: 5, to: 8, baseline: 0.1) == nil)
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: nil) == nil)
+        // Start included, end excluded.
+        #expect(MicBreathOnset.onset(of: [Self.point(5, 0.5)], from: 5, to: 8, baseline: 0.1)?.t == 5)
+        #expect(MicBreathOnset.onset(of: [Self.point(8, 0.5)], from: 5, to: 8, baseline: 0.1) == nil)
+        // A loud value before the window is ignored.
+        #expect(MicBreathOnset.onset(of: [Self.point(4.95, 0.9), Self.point(7, 0.3)], from: 5, to: 8, baseline: 0.1)?.t == 7)
+    }
+
+    @Test func theOnsetRowKeepsTheEightColumnsAndAppendsBaselineAndThreshold() {
+        let window = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
+        let row = MicBreathCSV.onsetRow(clock: "c", window: window,
+                                        onset: MicBreathPeak.Peak(t: 12.35, envelope: 0.0312346), baseline: 0.0123)
+        #expect(row == "c,12.350,onset,,0.031235,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.024600")
+        #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
+        #expect(MicBreathCSV.onsetRow(clock: "c", window: window, onset: nil, baseline: 0.0123)
+                == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.024600")
+        // No baseline: the two extra note fields are left out.
+        #expect(MicBreathCSV.onsetRow(clock: "c", window: window, onset: nil, baseline: nil)
+                == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2")
     }
 }
 #endif

@@ -246,21 +246,59 @@ nonisolated enum MicBreathPeak {
     }
 }
 
+/// When each breath starts: the first 50 ms value that rises well above the quiet level of the still stretch.
+nonisolated enum MicBreathOnset {
+    /// How many times the still-stretch average a value must reach to count as a breath starting (about +6 dB).
+    static let thresholdMultiple: Float = 2.0
+
+    /// The average smoothed value over the still stretch (`t >= 0` and `t < stillSeconds`). Values that are not
+    /// numbers are skipped; nil when there are none.
+    static func baseline(of points: [MicBreathEnvelopeFollower.Point], stillSeconds: Double) -> Float? {
+        var sum = 0.0
+        var count = 0
+        for point in points where point.t >= 0 && point.t < stillSeconds && point.envelope.isFinite {
+            sum += Double(point.envelope)
+            count += 1
+        }
+        return count > 0 ? Float(sum / Double(count)) : nil
+    }
+
+    /// The first value with `start <= t < end` whose envelope is at least `thresholdMultiple` times `baseline`
+    /// (in time order). nil when `baseline` is nil or nothing in the window reaches it.
+    static func onset(of points: [MicBreathEnvelopeFollower.Point], from start: Double, to end: Double,
+                      baseline: Float?) -> MicBreathPeak.Peak? {
+        guard let baseline, baseline.isFinite else { return nil }
+        let threshold = baseline * thresholdMultiple
+        var best: MicBreathPeak.Peak?
+        for point in points where point.t >= start && point.t < end && point.envelope.isFinite && point.envelope >= threshold {
+            if let current = best, point.t >= current.t { continue }
+            best = MicBreathPeak.Peak(t: point.t, envelope: point.envelope)
+        }
+        return best
+    }
+}
+
 /// Keeps the 50 ms values of the phase in progress and hands back each phase's peak once it has ended.
 nonisolated struct MicBreathPeakTracker {
+    typealias Ended = (window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?, mean: Float?,
+                       onset: MicBreathPeak.Peak?, baseline: Float?)
     private var next = 0
     private var current: [MicBreathEnvelopeFollower.Point] = []
+    private var still: [MicBreathEnvelopeFollower.Point] = []
 
     /// Call before logging the value at `t`: returns every phase that ended at or before `t` (once each),
     /// with its peak (nil if it got no values).
-    mutating func close(before t: Double) -> [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?, mean: Float?)] {
+    mutating func close(before t: Double) -> [Ended] {
         let windows = MicBreathPeak.windows
-        var ended: [(window: MicBreathPeak.Window, peak: MicBreathPeak.Peak?, mean: Float?)] = []
+        var ended: [Ended] = []
         while next < windows.count, windows[next].end <= t {
             let window = windows[next]
+            let baseline = MicBreathOnset.baseline(of: still, stillSeconds: MicBreathPacer.stillSeconds)
             ended.append((window,
                           MicBreathPeak.peak(of: current, from: window.start, to: window.end),
-                          MicBreathPeak.mean(of: current, from: window.start, to: window.end)))
+                          MicBreathPeak.mean(of: current, from: window.start, to: window.end),
+                          MicBreathOnset.onset(of: current, from: window.start, to: window.end, baseline: baseline),
+                          baseline))
             current.removeAll(keepingCapacity: true)
             next += 1
         }
@@ -268,6 +306,7 @@ nonisolated struct MicBreathPeakTracker {
     }
 
     mutating func add(_ point: MicBreathEnvelopeFollower.Point) {
+        if point.t >= 0, point.t < MicBreathPacer.stillSeconds { still.append(point) }
         let windows = MicBreathPeak.windows
         guard next < windows.count, point.t >= windows[next].start, point.t < windows[next].end else { return }
         current.append(point)
@@ -287,6 +326,7 @@ nonisolated struct MicBreathLogger {
             for ended in peaks.close(before: point.t) {
                 lines.append(MicBreathCSV.peakRow(clock: clock, window: ended.window, peak: ended.peak))
                 lines.append(MicBreathCSV.meanRow(clock: clock, window: ended.window, mean: ended.mean))
+                lines.append(MicBreathCSV.onsetRow(clock: clock, window: ended.window, onset: ended.onset, baseline: ended.baseline))
             }
             while nextEvent < events.count, events[nextEvent].t <= point.t {
                 lines.append(MicBreathCSV.paceRow(clock: clock, t: events[nextEvent].t, label: events[nextEvent].label))
@@ -316,6 +356,19 @@ nonisolated enum MicBreathCSV {
         let note = String(format: "expected=%@; start=%.3f; end=%.3f; cycle=%d",
                           window.phase.label, window.start, window.end, window.phase.cycle ?? 0)
         return [clock, "", "mean", "", mean.map { String(format: "%.6f", $0) } ?? "",
+                "", "", note].joined(separator: ",")
+    }
+
+    /// One row per breath phase, written right after its mean row: t and envelope are the first 50 ms value that
+    /// reached the onset threshold (both empty if none did); the note is the peak row's, plus the baseline and
+    /// threshold used (left out when there was no still stretch to measure).
+    static func onsetRow(clock: String, window: MicBreathPeak.Window, onset: MicBreathPeak.Peak?, baseline: Float?) -> String {
+        var note = String(format: "expected=%@; start=%.3f; end=%.3f; cycle=%d",
+                          window.phase.label, window.start, window.end, window.phase.cycle ?? 0)
+        if let baseline {
+            note += String(format: "; baseline=%.6f; threshold=%.6f", baseline, baseline * MicBreathOnset.thresholdMultiple)
+        }
+        return [clock, onset.map { time($0.t) } ?? "", "onset", "", onset.map { String(format: "%.6f", $0.envelope) } ?? "",
                 "", "", note].joined(separator: ",")
     }
 
