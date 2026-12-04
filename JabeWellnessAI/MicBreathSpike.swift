@@ -263,18 +263,27 @@ nonisolated enum MicBreathOnset {
         return count > 0 ? Float(sum / Double(count)) : nil
     }
 
-    /// The first value with `start <= t < end` whose envelope is at least `thresholdMultiple` times `baseline`
-    /// (in time order). nil when `baseline` is nil or nothing in the window reaches it.
+    /// How far before a phase starts the search reaches, so a breath taken a little early shows as a negative lag.
+    static let lookbackSeconds = 0.5
+
+    /// The first genuine rising crossing in `start - lookbackSeconds <= t < end`: a value at least
+    /// `thresholdMultiple` times `baseline` whose previous value (even one before the window) was below it.
+    /// If the signal is already above the threshold at the phase start (carry-over from the last breath),
+    /// it must fall below and rise again to count. nil when `baseline` is nil or there is no such crossing.
     static func onset(of points: [MicBreathEnvelopeFollower.Point], from start: Double, to end: Double,
                       baseline: Float?) -> MicBreathPeak.Peak? {
         guard let baseline, baseline.isFinite else { return nil }
         let threshold = baseline * thresholdMultiple
-        var best: MicBreathPeak.Peak?
-        for point in points where point.t >= start && point.t < end && point.envelope.isFinite && point.envelope >= threshold {
-            if let current = best, point.t >= current.t { continue }
-            best = MicBreathPeak.Peak(t: point.t, envelope: point.envelope)
+        let searchStart = start - lookbackSeconds
+        let ordered = points.filter { $0.t < end && $0.envelope.isFinite }.sorted { $0.t < $1.t }
+        var previous: Float?
+        for point in ordered {
+            defer { previous = point.envelope }
+            guard point.t >= searchStart, point.envelope >= threshold else { continue }
+            if let previous, previous >= threshold { continue }
+            return MicBreathPeak.Peak(t: point.t, envelope: point.envelope)
         }
-        return best
+        return nil
     }
 }
 
@@ -299,8 +308,10 @@ nonisolated struct MicBreathPeakTracker {
                           MicBreathPeak.mean(of: current, from: window.start, to: window.end),
                           MicBreathOnset.onset(of: current, from: window.start, to: window.end, baseline: baseline),
                           baseline))
-            current.removeAll(keepingCapacity: true)
             next += 1
+            // Keep the last half second: it is the lookback for the next phase's onset.
+            let keepFrom = (next < windows.count ? windows[next].start : window.end) - MicBreathOnset.lookbackSeconds
+            current.removeAll { $0.t < keepFrom }
         }
         return ended
     }
@@ -308,7 +319,8 @@ nonisolated struct MicBreathPeakTracker {
     mutating func add(_ point: MicBreathEnvelopeFollower.Point) {
         if point.t >= 0, point.t < MicBreathPacer.stillSeconds { still.append(point) }
         let windows = MicBreathPeak.windows
-        guard next < windows.count, point.t >= windows[next].start, point.t < windows[next].end else { return }
+        guard next < windows.count, point.t >= windows[next].start - MicBreathOnset.lookbackSeconds,
+              point.t < windows[next].end else { return }
         current.append(point)
     }
 }

@@ -1603,8 +1603,43 @@ struct MicBreathPeakLogTests {
         // Start included, end excluded.
         #expect(MicBreathOnset.onset(of: [Self.point(5, 0.5)], from: 5, to: 8, baseline: 0.1)?.t == 5)
         #expect(MicBreathOnset.onset(of: [Self.point(8, 0.5)], from: 5, to: 8, baseline: 0.1) == nil)
-        // A loud value before the window is ignored.
-        #expect(MicBreathOnset.onset(of: [Self.point(4.95, 0.9), Self.point(7, 0.3)], from: 5, to: 8, baseline: 0.1)?.t == 7)
+        // A loud value well before the window (outside the half-second lookback), already fallen, is ignored.
+        #expect(MicBreathOnset.onset(of: [Self.point(4.0, 0.9), Self.point(4.2, 0.05), Self.point(7, 0.3)], from: 5, to: 8, baseline: 0.1)?.t == 7)
+    }
+
+    @Test func carryOverFromThePreviousBreathIsNotAnOnset() {
+        // Threshold 0.2. Still loud at the start (previous breath's tail), falls, then a real rise at 6.5.
+        let points = [Self.point(4.3, 0.5), Self.point(4.8, 0.5), Self.point(5, 0.4), Self.point(5.5, 0.1), Self.point(6.5, 0.3)]
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1)?.t == 6.5)
+        // Carry-over that never falls and rises again: not scored.
+        let stuck = [Self.point(4.3, 0.5), Self.point(4.8, 0.5), Self.point(5, 0.4), Self.point(5.5, 0.45), Self.point(6.5, 0.3)]
+        #expect(MicBreathOnset.onset(of: stuck, from: 5, to: 8, baseline: 0.1) == nil)
+    }
+
+    @Test func aBreathStartingJustBeforeThePhaseShowsAsNegativeLag() {
+        let points = [Self.point(4.4, 0.05), Self.point(4.95, 0.3), Self.point(5, 0.35), Self.point(6, 0.4)]
+        let onset = MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1)
+        #expect(onset?.t == 4.95)
+        #expect(abs((onset?.t ?? 0) - 5 + 0.05) < 1e-9)
+        // Further back than the lookback does not count.
+        #expect(MicBreathOnset.onset(of: [Self.point(4.3, 0.05), Self.point(4.4, 0.3), Self.point(4.6, 0.05)],
+                                     from: 5, to: 8, baseline: 0.1) == nil)
+    }
+
+    @Test func aCleanRiseAtThePhaseStartKeepsItsLag() {
+        let points = [Self.point(4.9, 0.05), Self.point(5, 0.05), Self.point(5.05, 0.3), Self.point(5.1, 0.5)]
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1)?.t == 5.05)
+    }
+
+    @Test func theTrackerKeepsTheHalfSecondBeforeEachPhaseForTheOnset() {
+        var tracker = MicBreathPeakTracker()
+        for i in 0..<40 {   // 0 ... 9.75 s at 0.25 s steps
+            let t = Double(i) * 0.25
+            tracker.add(Self.point(t, t >= 4.75 && t < 5.5 ? 0.3 : 0.01))
+        }
+        let ended = tracker.close(before: 8.0)
+        #expect(ended.count == 1)
+        #expect(ended.first?.onset?.t == 4.75)
     }
 
     @Test func theOnsetRowKeepsTheEightColumnsAndAppendsBaselineAndThreshold() {
