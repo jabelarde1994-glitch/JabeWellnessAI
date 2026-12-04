@@ -1534,7 +1534,7 @@ struct MicBreathPeakLogTests {
         #expect(means.count == 6)
         #expect(means == expectedMeans)
 
-        // One onset row per phase: the still stretch is 0.01 everywhere, so the threshold is 0.02 and the
+        // One onset row per phase: the still stretch is 0.01 everywhere, so the threshold is 0.012 and the
         // first value to reach it is the loud one.
         let onsets = lines.filter { Self.kind(of: $0) == "onset" }
         let expectedOnsets = MicBreathPeak.windows.map { window -> String in
@@ -1544,7 +1544,7 @@ struct MicBreathPeakLogTests {
         }
         #expect(onsets.count == 6)
         #expect(onsets == expectedOnsets)
-        #expect(onsets.first == "c,6.000,onset,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1; baseline=0.010000; threshold=0.020000")
+        #expect(onsets.first == "c,6.000,onset,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1; baseline=0.010000; threshold=0.012000")
 
         // Each peak row is written when its phase ends: after the phase's last env row, then its mean row,
         // then its onset row, then the next pace mark.
@@ -1576,7 +1576,7 @@ struct MicBreathPeakLogTests {
         let onsets = lines.filter { Self.kind(of: $0) == "onset" }
         #expect(onsets.count == 3)
         #expect(onsets[0].hasPrefix("c,5.500,onset,,0.400000,,,"))
-        #expect(onsets[1] == "c,,onset,,,,,expected=out; start=8.000; end=11.000; cycle=1; baseline=0.010000; threshold=0.020000")
+        #expect(onsets[1] == "c,,onset,,,,,expected=out; start=8.000; end=11.000; cycle=1; baseline=0.010000; threshold=0.012000")
     }
 
     @Test func theBaselineIsTheAverageOfTheStillValues() {
@@ -1590,15 +1590,22 @@ struct MicBreathPeakLogTests {
         #expect(MicBreathOnset.baseline(of: [Self.point(-1, 0.9), Self.point(1, 0.4)], stillSeconds: 5) == 0.4)
     }
 
-    @Test func theOnsetIsTheFirstValueAtTwiceTheBaseline() {
-        #expect(MicBreathOnset.thresholdMultiple == 2.0)
+    @Test func aFaintRiseAboveBaselineIsTheOnset() {
+        // Option 2 (Joel, 2026-12-05): the onset is the first rise to 1.2 x the still baseline, not 2 x.
+        #expect(MicBreathOnset.thresholdMultiple == 1.2)
+        // A slow, faint breath: 1.3 x baseline after a quiet point.
+        #expect(MicBreathOnset.onset(of: [Self.point(5.4, 0.10), Self.point(5.6, 0.13)], from: 5, to: 8, baseline: 0.1)?.t == 5.6)
+    }
+
+    @Test func theOnsetIsTheFirstValueAboveTheThreshold() {
+        #expect(MicBreathOnset.thresholdMultiple == 1.2)
         // First crossing wins even though a later value is louder.
         let points = [Self.point(5.5, 0.1), Self.point(6, 0.25), Self.point(6.5, 0.9)]
         #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1) == MicBreathPeak.Peak(t: 6, envelope: 0.25))
         // Exactly at the threshold counts.
         #expect(MicBreathOnset.onset(of: [Self.point(6, 0.25)], from: 5, to: 8, baseline: 0.125)?.t == 6)
         // Nothing reaches it, or no baseline.
-        #expect(MicBreathOnset.onset(of: [Self.point(6, 0.19)], from: 5, to: 8, baseline: 0.1) == nil)
+        #expect(MicBreathOnset.onset(of: [Self.point(6, 0.11)], from: 5, to: 8, baseline: 0.1) == nil)
         #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: nil) == nil)
         // Start included, end excluded.
         #expect(MicBreathOnset.onset(of: [Self.point(5, 0.5)], from: 5, to: 8, baseline: 0.1)?.t == 5)
@@ -1642,14 +1649,35 @@ struct MicBreathPeakLogTests {
         #expect(ended.first?.onset?.t == 4.75)
     }
 
+    @Test func aLoudTailAcrossTheLookbackEdgeIsNotMistakenForTheNextBreathsOnset() {
+        // Device bug: the In 1 tail was still above threshold at 7.45 s, just before the lookback edge (7.5 s),
+        // so the 7.5 s value looked like a fresh rise. The real Out 1 rise is at 8.25 s.
+        var tracker = MicBreathPeakTracker()
+        var ended: [MicBreathPeakTracker.Ended] = []
+        for i in 0..<240 {   // 0 ... 11.95 s at 50 ms steps
+            let t = Double(i) * 0.05
+            let envelope: Float
+            if t < 5 { envelope = 0.0025 }                    // still: baseline 0.0025, threshold 0.005
+            else if t >= 7.0 && t < 7.55 { envelope = 0.006 } // In 1 tail, above threshold across 7.5 s
+            else if t >= 8.25 && t < 9.0 { envelope = 0.02 }  // the real Out 1 rise
+            else { envelope = 0.001 }
+            ended += tracker.close(before: t)   // as the logger does: close finished phases, then add
+            tracker.add(Self.point(t, envelope))
+        }
+        ended += tracker.close(before: 11.0)
+        let out1 = ended.first { $0.window.phase == .breatheOut(1) }
+        #expect(out1?.onset != nil)
+        #expect(abs((out1?.onset?.t ?? 0) - 8.25) < 1e-6)
+    }
+
     @Test func theOnsetRowKeepsTheEightColumnsAndAppendsBaselineAndThreshold() {
         let window = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
         let row = MicBreathCSV.onsetRow(clock: "c", window: window,
                                         onset: MicBreathPeak.Peak(t: 12.35, envelope: 0.0312346), baseline: 0.0123)
-        #expect(row == "c,12.350,onset,,0.031235,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.024600")
+        #expect(row == "c,12.350,onset,,0.031235,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.014760")
         #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
         #expect(MicBreathCSV.onsetRow(clock: "c", window: window, onset: nil, baseline: 0.0123)
-                == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.024600")
+                == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.014760")
         // No baseline: the two extra note fields are left out.
         #expect(MicBreathCSV.onsetRow(clock: "c", window: window, onset: nil, baseline: nil)
                 == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2")

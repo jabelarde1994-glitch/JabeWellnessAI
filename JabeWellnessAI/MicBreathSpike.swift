@@ -249,7 +249,7 @@ nonisolated enum MicBreathPeak {
 /// When each breath starts: the first 50 ms value that rises well above the quiet level of the still stretch.
 nonisolated enum MicBreathOnset {
     /// How many times the still-stretch average a value must reach to count as a breath starting (about +6 dB).
-    static let thresholdMultiple: Float = 2.0
+    static let thresholdMultiple: Float = 1.2
 
     /// The average smoothed value over the still stretch (`t >= 0` and `t < stillSeconds`). Values that are not
     /// numbers are skipped; nil when there are none.
@@ -265,6 +265,10 @@ nonisolated enum MicBreathOnset {
 
     /// How far before a phase starts the search reaches, so a breath taken a little early shows as a negative lag.
     static let lookbackSeconds = 0.5
+
+    /// One 50 ms sample kept before the lookback edge, so the first sample the search can reach always has a
+    /// predecessor. Without it, a loud tail sitting right at the edge looked like a fresh rise (device run 230153).
+    static let predecessorSeconds = 0.05
 
     /// The first genuine rising crossing in `start - lookbackSeconds <= t < end`: a value at least
     /// `thresholdMultiple` times `baseline` whose previous value (even one before the window) was below it.
@@ -310,7 +314,8 @@ nonisolated struct MicBreathPeakTracker {
                           baseline))
             next += 1
             // Keep the last half second: it is the lookback for the next phase's onset.
-            let keepFrom = (next < windows.count ? windows[next].start : window.end) - MicBreathOnset.lookbackSeconds
+            let keepFrom = (next < windows.count ? windows[next].start : window.end)
+                - MicBreathOnset.lookbackSeconds - MicBreathOnset.predecessorSeconds
             current.removeAll { $0.t < keepFrom }
         }
         return ended
@@ -319,7 +324,8 @@ nonisolated struct MicBreathPeakTracker {
     mutating func add(_ point: MicBreathEnvelopeFollower.Point) {
         if point.t >= 0, point.t < MicBreathPacer.stillSeconds { still.append(point) }
         let windows = MicBreathPeak.windows
-        guard next < windows.count, point.t >= windows[next].start - MicBreathOnset.lookbackSeconds,
+        guard next < windows.count,
+              point.t >= windows[next].start - MicBreathOnset.lookbackSeconds - MicBreathOnset.predecessorSeconds,
               point.t < windows[next].end else { return }
         current.append(point)
     }
