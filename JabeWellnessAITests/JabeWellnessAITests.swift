@@ -907,6 +907,30 @@ struct RecentHistoryTests {
     @Test func emptyHistoryStaysEmpty() {
         #expect(AIService.recentHistory([], maxChars: 10).isEmpty)
     }
+
+    // L4 (2026-10-11 review): the Worker counts UTF-16 units and rejects bodies over 20,000,
+    // so one huge pasted message must be capped even though the newest message is always kept.
+    @Test func aHugeNewestMessageIsCappedBelowTheWorkerLimit() {
+        let h = [msg(String(repeating: "x", count: 30_000))]
+        let kept = AIService.recentHistory(h, maxChars: 8_000)
+        #expect(kept.count == 1)
+        #expect((kept.first?.content.utf16.count ?? 0) <= 12_000)
+    }
+
+    @Test func aHugeEmojiMessageIsCappedByUTF16UnitsAndStaysValid() {
+        let h = [msg(String(repeating: "😀", count: 30_000))]
+        let kept = AIService.recentHistory(h, maxChars: 8_000)
+        let text = kept.first?.content ?? ""
+        #expect(text.utf16.count <= 12_000)
+        #expect(!text.isEmpty)
+        #expect(text.allSatisfy { $0 == "😀" })
+    }
+
+    @Test func historyBudgetCountsUTF16UnitsNotCharacters() {
+        // Each emoji is 1 Character but 2 UTF-16 units: 3 x 3 = 9 units each message.
+        let h = [msg("😀😀😀"), msg("😀😀😀", user: false), msg("😀😀😀")]
+        #expect(AIService.recentHistory(h, maxChars: 12).count == 2)
+    }
 }
 
 // MARK: - SafetyChecker
@@ -1136,3 +1160,527 @@ struct CrisisMessageMoodTests {
         #expect(vm.messages.last?.mood == nil)
     }
 }
+
+// MARK: - Microphone breath spike (DEBUG only, prototype)
+// The spike screen (`-breathSpike mic`) turns microphone sound into one loudness number per 50 ms (RMS),
+// smooths it (EMA, 0.1 s), and logs it against a 3 s in / 3 s out pacer. These pin the maths on made-up
+// sound, so no microphone is needed.
+#if DEBUG
+struct MicBreathEnvelopeTests {
+    static let rate = 48_000.0
+
+    static func silence(seconds: Double) -> [Float] {
+        [Float](repeating: 0, count: Int(seconds * rate))
+    }
+
+    static func tone(seconds: Double, amplitude: Float, hz: Double = 1_000) -> [Float] {
+        (0..<Int(seconds * rate)).map { i in
+            amplitude * Float(sin(2 * .pi * hz * Double(i) / rate))
+        }
+    }
+
+    /// A breath-like burst: a few mixed tones under a smooth swell that rises and falls over `seconds`.
+    static func breath(seconds: Double, amplitude: Float) -> [Float] {
+        (0..<Int(seconds * rate)).map { i in
+            let t = Double(i) / rate
+            let swell = sin(.pi * t / seconds)
+            let mix = (sin(2 * .pi * 310 * t) + sin(2 * .pi * 730 * t) + sin(2 * .pi * 1_130 * t)) / 3
+            return amplitude * Float(swell * mix)
+        }
+    }
+
+    @Test func rmsOfASineIsItsAmplitudeOverRootTwoAndIgnoresAnOffset() {
+        let sine = Self.tone(seconds: 0.05, amplitude: 0.5)
+        #expect(abs(MicBreathEnvelope.rms(sine) - 0.5 / Float(2).squareRoot()) < 0.002)
+        #expect(MicBreathEnvelope.rms([]) == 0)
+        // A steady offset (DC) is not sound, so it must not read as loudness.
+        #expect(MicBreathEnvelope.rms([Float](repeating: 0.3, count: 2_400)) < 1e-4)
+        #expect(MicBreathEnvelope.rms([.nan, 0.1]) == 0)
+    }
+
+    @Test func silenceStaysNearZero() {
+        let points = MicBreathEnvelopeFollower.envelope(of: Self.silence(seconds: 10), sampleRate: Self.rate)
+        #expect(points.count == 200)                                   // one value per 50 ms
+        #expect(points.allSatisfy { $0.envelope == 0 })
+        // A faint hum, far below a breath, stays near zero too.
+        let hum = MicBreathEnvelopeFollower.envelope(of: Self.tone(seconds: 10, amplitude: 1e-4, hz: 50),
+                                                     sampleRate: Self.rate)
+        #expect(!hum.isEmpty)
+        #expect((hum.map(\.envelope).max() ?? 1) < 1e-3)
+    }
+
+    @Test func aFourSecondBreathBurstRaisesTheEnvelopeAndItFallsBackAfter() {
+        let samples = Self.silence(seconds: 2) + Self.breath(seconds: 4, amplitude: 0.2) + Self.silence(seconds: 3)
+        let points = MicBreathEnvelopeFollower.envelope(of: samples, sampleRate: Self.rate)
+        let before = points.filter { $0.t <= 2 }.map(\.envelope)
+        let during = points.filter { $0.t > 2 && $0.t <= 6 }.map(\.envelope)
+        let after = points.filter { $0.t >= 8.5 }.map(\.envelope)
+        let peak = during.max() ?? 0
+        #expect(!before.isEmpty && !after.isEmpty)
+        #expect(before.allSatisfy { $0 == 0 })
+        #expect(peak > 0.05)
+        // The loudest moment is in the middle of the burst (the swell's top at 4 s), not at an edge.
+        let loudest = points.max { $0.envelope < $1.envelope }?.t ?? 0
+        #expect(loudest > 3.5 && loudest < 4.8)
+        #expect((after.max() ?? 1) < peak * 0.1)
+    }
+
+    @Test func theMovingAverageSmoothsASpikeButStillFollowsASteadySound() {
+        // One 50 ms click, lined up with one window, between two quiet stretches.
+        let click = Self.tone(seconds: 0.05, amplitude: 1)
+        let samples = Self.silence(seconds: 3) + click + Self.silence(seconds: 3)
+        let points = MicBreathEnvelopeFollower.envelope(of: samples, sampleRate: Self.rate)
+        let rawPeak = points.map(\.rms).max() ?? 0
+        let smoothPeak = points.map(\.envelope).max() ?? 1
+        #expect(rawPeak > 0.7)                                          // the window itself is loud
+        // With a 0.1 s time constant one 50 ms click moves the line about 39% of the way (1 - e^-0.5).
+        #expect(smoothPeak < rawPeak * 0.5)                             // the smoothed line still only part-moves
+        #expect(smoothPeak > rawPeak * 0.3)
+        #expect((points.filter { $0.t > 5 }.map(\.envelope).max() ?? 1) < 0.01)
+
+        // A steady 3 s sound is followed all the way up, so the smoothing is not just turning it down.
+        let steady = MicBreathEnvelopeFollower.envelope(of: Self.tone(seconds: 3, amplitude: 1), sampleRate: Self.rate)
+        let end = steady.last?.envelope ?? 0
+        #expect(abs(end - 1 / Float(2).squareRoot()) < 0.01)
+    }
+
+    @Test func unevenMicrophoneBuffersGiveTheSameEnvelopeAsOneBlock() {
+        let samples = Self.silence(seconds: 1) + Self.breath(seconds: 4, amplitude: 0.2)
+        let whole = MicBreathEnvelopeFollower.envelope(of: samples, sampleRate: Self.rate)
+        var follower = MicBreathEnvelopeFollower(sampleRate: Self.rate)
+        var pieces: [MicBreathEnvelopeFollower.Point] = []
+        var start = 0
+        let sizes = [1_000, 4_800, 512, 4_096]
+        var k = 0
+        while start < samples.count {
+            let end = min(samples.count, start + sizes[k % sizes.count])
+            pieces += follower.add(Array(samples[start..<end]), startingAt: Int64(start))
+            #expect(follower.lastGapSeconds == nil)
+            start = end
+            k += 1
+        }
+        #expect(whole.count == 100)
+        #expect(pieces == whole)
+    }
+
+    @Test func aMissingStretchOfSoundIsReportedAsAGap() {
+        var follower = MicBreathEnvelopeFollower(sampleRate: Self.rate)
+        let first = follower.add(Self.tone(seconds: 0.1, amplitude: 0.1), startingAt: 1_000_000)
+        #expect(first.first?.t == 0.05)                                 // times count from the first sample
+        #expect(follower.lastGapSeconds == nil)
+        let second = follower.add(Self.tone(seconds: 0.1, amplitude: 0.1), startingAt: 1_000_000 + 48_000)
+        #expect(abs((follower.lastGapSeconds ?? 0) - 0.9) < 1e-9)
+        #expect(abs((second.first?.t ?? 0) - 1.05) < 1e-9)
+    }
+
+    @Test func theSmoothingTimeConstantIsATenthOfASecond() {
+        #expect(MicBreathEnvelope.smoothingSeconds == 0.1)
+        #expect(abs(MicBreathEnvelope.alpha() - Float(1 - exp(-0.5))) < 1e-6)
+    }
+
+    @Test func thePacerIsFiveSecondsStillThenThreeCyclesOfThreeInThreeOut() {
+        // 5 s still + 3 cycles × (3 s in + 3 s out) = 23 s.
+        #expect(MicBreathPacer.stillSeconds == 5)
+        #expect(MicBreathPacer.inSeconds == 3)
+        #expect(MicBreathPacer.outSeconds == 3)
+        #expect(MicBreathPacer.cycles == 3)
+        #expect(MicBreathPacer.cycleSeconds == 6)
+        #expect(MicBreathPacer.totalSeconds == 23)
+        #expect(MicBreathPacer.phase(at: -1) == .still)
+        #expect(MicBreathPacer.phase(at: 0) == .still)
+        #expect(MicBreathPacer.phase(at: 4.99) == .still)
+        #expect(MicBreathPacer.phase(at: 5) == .breatheIn(1))
+        #expect(MicBreathPacer.phase(at: 7.99) == .breatheIn(1))
+        #expect(MicBreathPacer.phase(at: 8) == .breatheOut(1))
+        #expect(MicBreathPacer.phase(at: 10.99) == .breatheOut(1))
+        #expect(MicBreathPacer.phase(at: 11) == .breatheIn(2))
+        #expect(MicBreathPacer.phase(at: 14) == .breatheOut(2))
+        #expect(MicBreathPacer.phase(at: 17) == .breatheIn(3))
+        #expect(MicBreathPacer.phase(at: 20) == .breatheOut(3))
+        #expect(MicBreathPacer.phase(at: 22.99) == .breatheOut(3))
+        #expect(MicBreathPacer.phase(at: 23) == .done)            // no fourth cycle
+        #expect(MicBreathPacer.phase(at: 26) == .done)
+        #expect(MicBreathPacer.phase(at: 500) == .done)
+        #expect(MicBreathPacer.Phase.breatheIn(3).label == "in")
+        #expect(MicBreathPacer.Phase.breatheOut(3).cycle == 3)
+        #expect(MicBreathPacer.Phase.still.cycle == nil)
+
+        // The pacer bar fills over each 3 s in-breath and empties over each 3 s out-breath.
+        #expect(MicBreathPacer.level(at: 2) == 0)
+        #expect(abs(MicBreathPacer.level(at: 6.5) - 0.5) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 8) - 1) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 9.5) - 0.5) < 1e-9)
+        #expect(abs(MicBreathPacer.level(at: 21.5) - 0.5) < 1e-9)     // last out-breath, halfway
+        #expect(MicBreathPacer.level(at: 24) == 0)                    // past the end: no fourth in-breath
+        #expect(MicBreathPacer.level(at: 60) == 0)
+
+        // Pace marks: still at 0, then in/out every 3 s for three cycles, then the end mark at 23 s.
+        let events = MicBreathPacer.events
+        #expect(events.count == 8)
+        #expect(events.map(\.t) == [0, 5, 8, 11, 14, 17, 20, 23])
+        #expect(events.map(\.label) == ["pace still", "pace in", "pace out", "pace in", "pace out",
+                                        "pace in", "pace out", "pace end"])
+    }
+
+    @Test func theRunStopsByItselfTwoSecondsAfterTheThirdOutBreath() {
+        // Listening ends 2 s after the last out-breath: 23 + 2 = 25 s from the first sample.
+        #expect(MicBreathSpikeModel.tailSeconds == 2)
+        #expect(MicBreathPacer.totalSeconds + MicBreathSpikeModel.tailSeconds == 25)
+    }
+
+    @Test func theOnScreenTextSaysThreeCycles() {
+        #expect(MicBreathSpike.instructions.contains("3 seconds in, 3 seconds out, 3 times."))
+        #expect(!MicBreathSpike.instructions.contains("6 times"))
+        #expect(MicBreathSpike.planDetail == "3 s in, 3 s out, 3 times")
+        #expect(MicBreathSpike.finishedDetail == "3 of 3 cycles")
+        #expect(MicBreathSpike.finishedStatus == "Done: 3 cycles logged. Press Share CSV, then do the second run.")
+    }
+
+    @Test func theCSVHoldsOnlyTimesLoudnessAndPhaseUnderItsOwnPrefix() {
+        #expect(MicBreathSpike.isRequested(from: "mic"))
+        #expect(!MicBreathSpike.isRequested(from: "marker"))
+        #expect(!MicBreathSpike.isRequested(from: nil))
+        #expect(MicBreathCSV.header == "clock,t,kind,rms,envelope,phase,cycle,note")
+        let row = MicBreathCSV.envelopeRow(clock: "10:00:00.000",
+                                           point: .init(t: 13.5, rms: 0.0123456, envelope: 0.0012346))
+        #expect(row == "10:00:00.000,13.500,env,0.012346,0.001235,in,2,")
+        #expect(MicBreathCSV.paceRow(clock: "c", t: 5, label: "pace in") == "c,5.000,pace,,,,,pace in")
+        #expect(MicBreathCSV.eventRow(clock: "c", t: 1, note: "gap 0.9, s\nx") == "c,1.000,event,,,,,gap 0.9; s x")
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? .current
+        let date = Date(timeIntervalSince1970: 1_796_000_000.25)
+        let name = MicBreathCSV.fileName(date: date, calendar: utc)
+        #expect(name.hasPrefix("breath-mic-"))
+        #expect(name.hasSuffix("-250.csv"))
+    }
+
+    @MainActor @Test func theRecorderWritesTheCSVToTheGivenFolder() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let recorder = MicBreathRecorder(directory: folder)
+        let url = try #require(recorder.begin(at: Date()))
+        recorder.write(MicBreathCSV.paceRow(clock: "c", t: 0, label: "pace still"))
+        recorder.end()
+        #expect(url.lastPathComponent.hasPrefix("breath-mic-"))
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(text == MicBreathCSV.header + "\nc,0.000,pace,,,,,pace still\n")
+        #expect(recorder.text == text)
+        #expect(MicBreathRecorder(directory: nil).begin(at: Date()) == nil)
+    }
+}
+
+/// The peak rows: when each breath phase ends, one "peak" row with the time and value of the loudest
+/// 50 ms envelope value inside that phase. Pure logic on made-up values, so no microphone is needed.
+struct MicBreathPeakLogTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    static func point(_ t: Double, _ envelope: Float) -> Point { Point(t: t, rms: envelope, envelope: envelope) }
+
+    static func kind(of line: String) -> String {
+        let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+        return fields.count > 2 ? String(fields[2]) : ""
+    }
+
+    @Test func thePeakIsTheLoudestEnvelopeValueInsideThePhaseWindow() {
+        let points = [Self.point(4.95, 0.9), Self.point(5, 0.1), Self.point(6.5, 0.4),
+                      Self.point(7.95, 0.3), Self.point(8, 0.8)]
+        #expect(MicBreathPeak.peak(of: points, from: 5, to: 8) == MicBreathPeak.Peak(t: 6.5, envelope: 0.4))
+        // The start counts and the end does not: the same rule as the env rows' phase column.
+        #expect(MicBreathPeak.peak(of: [Self.point(5, 0.2), Self.point(8, 0.9)], from: 5, to: 8)
+                == MicBreathPeak.Peak(t: 5, envelope: 0.2))
+        // Two equal values: the earlier one wins, so the result never depends on order of ties.
+        #expect(MicBreathPeak.peak(of: [Self.point(6, 0.5), Self.point(7, 0.5)], from: 5, to: 8)?.t == 6)
+    }
+
+    @Test func theMeanIsTheAverageEnvelopeValueInsideThePhaseWindow() {
+        let points = [Self.point(4.95, 0.9), Self.point(5, 0.1), Self.point(6.5, 0.4),
+                      Self.point(7.95, 0.7), Self.point(8, 0.8)]
+        // 4.95 and 8 are outside: (0.1 + 0.4 + 0.7) / 3.
+        #expect(abs((MicBreathPeak.mean(of: points, from: 5, to: 8) ?? 0) - 0.4) < 1e-6)
+        // The start counts and the end does not.
+        #expect(MicBreathPeak.mean(of: [Self.point(5, 0.2), Self.point(8, 0.9)], from: 5, to: 8) == 0.2)
+        // Not-a-number values are skipped, not averaged in.
+        let withNaN = [Self.point(6, .nan), Self.point(7, 0.5)]
+        #expect(MicBreathPeak.mean(of: withNaN, from: 5, to: 8) == 0.5)
+    }
+
+    @Test func aWindowWithNoSamplesHasNoMean() {
+        #expect(MicBreathPeak.mean(of: [], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.mean(of: [Self.point(1, 0.5), Self.point(9, 0.5)], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.mean(of: [Self.point(6, 0.5)], from: 8, to: 5) == nil)      // a backwards window
+        #expect(MicBreathPeak.mean(of: [Self.point(6, 0.5)], from: 6, to: 6) == nil)      // an empty window
+        #expect(MicBreathPeak.mean(of: [Self.point(6, .nan)], from: 5, to: 8) == nil)     // not a number
+    }
+
+    @Test func theMeanRowKeepsTheEightColumnsAndUsesThePeakRowsNote() {
+        let breatheIn = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
+        let row = MicBreathCSV.meanRow(clock: "c", window: breatheIn, mean: 0.0012346)
+        #expect(row == "c,,mean,,0.001235,,,expected=in; start=11.000; end=14.000; cycle=2")
+        #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
+        let breatheOut = MicBreathPeak.Window(phase: .breatheOut(2), start: 14, end: 17)
+        #expect(MicBreathCSV.meanRow(clock: "c", window: breatheOut, mean: nil)
+                == "c,,mean,,,,,expected=out; start=14.000; end=17.000; cycle=2")
+        // Same note as the peak row for the same window.
+        let peak = MicBreathCSV.peakRow(clock: "c", window: breatheOut, peak: nil)
+        #expect(peak.split(separator: ",", omittingEmptySubsequences: false).last
+                == row.replacingOccurrences(of: "in; start=11.000; end=14.000; cycle=2", with: "out; start=14.000; end=17.000; cycle=2")
+                    .split(separator: ",", omittingEmptySubsequences: false).last)
+    }
+
+    @Test func aWindowWithNoSamplesHasNoPeakAndDoesNotCrash() {
+        #expect(MicBreathPeak.peak(of: [], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.peak(of: [Self.point(1, 0.5), Self.point(9, 0.5)], from: 5, to: 8) == nil)
+        #expect(MicBreathPeak.peak(of: [Self.point(6, 0.5)], from: 8, to: 5) == nil)      // a backwards window
+        #expect(MicBreathPeak.peak(of: [Self.point(6, .nan)], from: 5, to: 8) == nil)     // not a number
+    }
+
+    @Test func thePhaseWindowsFollowThePacer() {
+        let windows = MicBreathPeak.windows
+        #expect(windows.count == MicBreathPacer.cycles * 2)
+        #expect(windows.first == MicBreathPeak.Window(phase: .breatheIn(1), start: 5, end: 8))
+        #expect(windows.count > 1 && windows[1] == MicBreathPeak.Window(phase: .breatheOut(1), start: 8, end: 11))
+        #expect(windows.last?.phase == .breatheOut(MicBreathPacer.cycles))
+        #expect(windows.last?.end == MicBreathPacer.totalSeconds)
+        for window in windows {
+            #expect(MicBreathPacer.phase(at: window.start) == window.phase)
+            #expect(MicBreathPacer.phase(at: window.end - 0.001) == window.phase)
+        }
+    }
+
+    @Test func threeCyclesGiveExactlySixPhaseWindowsThreeInAndThreeOut() {
+        #expect(MicBreathPeak.windows == [
+            MicBreathPeak.Window(phase: .breatheIn(1), start: 5, end: 8),
+            MicBreathPeak.Window(phase: .breatheOut(1), start: 8, end: 11),
+            MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14),
+            MicBreathPeak.Window(phase: .breatheOut(2), start: 14, end: 17),
+            MicBreathPeak.Window(phase: .breatheIn(3), start: 17, end: 20),
+            MicBreathPeak.Window(phase: .breatheOut(3), start: 20, end: 23),
+        ])
+        #expect(MicBreathPeak.windows.filter { $0.phase.label == "in" }.count == 3)
+        #expect(MicBreathPeak.windows.filter { $0.phase.label == "out" }.count == 3)
+    }
+
+    @Test func thePeakRowKeepsTheEightColumnsAndCarriesTheWindowInTheNote() {
+        let breatheIn = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
+        let row = MicBreathCSV.peakRow(clock: "c", window: breatheIn,
+                                       peak: MicBreathPeak.Peak(t: 12.35, envelope: 0.0012346))
+        #expect(row == "c,12.350,peak,,0.001235,,,expected=in; start=11.000; end=14.000; cycle=2")
+        #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
+        // A phase with no 50 ms values (sound went missing) still gets its row, with t and envelope empty.
+        let breatheOut = MicBreathPeak.Window(phase: .breatheOut(2), start: 14, end: 17)
+        #expect(MicBreathCSV.peakRow(clock: "c", window: breatheOut, peak: nil)
+                == "c,,peak,,,,,expected=out; start=14.000; end=17.000; cycle=2")
+    }
+
+    @Test func aFullRunWritesOnePeakRowPerPhaseAndLeavesTheOtherRowsAsTheyWere() {
+        // 50 ms values from 0.05 s to 25 s (the 23 s run plus its 2 s tail). Quiet, except one loud value
+        // 1 s into each in-breath and 2 s into each out-breath.
+        let pacer = MicBreathPacer.self
+        var loud: [Double: Float] = [:]
+        for k in 0..<pacer.cycles {
+            let start = pacer.stillSeconds + Double(k) * pacer.cycleSeconds
+            loud[start + 1] = 0.5 + Float(k) / 100
+            loud[start + pacer.inSeconds + 2] = 0.3 + Float(k) / 100
+        }
+        let count = Int((pacer.totalSeconds + MicBreathSpikeModel.tailSeconds) * 20)
+        let points = (1...count).map { i in
+            let t = Double(i) / 20
+            return Self.point(t, loud[t] ?? 0.01)
+        }
+
+        // Fed in uneven batches, as the microphone delivers them (including an empty one).
+        var logger = MicBreathLogger()
+        var lines: [String] = []
+        var start = 0
+        let sizes = [1, 0, 3, 20, 7, 64]
+        var k = 0
+        while start < points.count {
+            let end = min(points.count, start + sizes[k % sizes.count])
+            lines += logger.lines(for: Array(points[start..<end]), clock: "c")
+            start = end
+            k += 1
+        }
+
+        // The existing rows are exactly what they were before peak rows existed.
+        #expect(lines.filter { Self.kind(of: $0) == "env" } == points.map { MicBreathCSV.envelopeRow(clock: "c", point: $0) })
+        #expect(lines.filter { Self.kind(of: $0) == "pace" }
+                == MicBreathPacer.events.map { MicBreathCSV.paceRow(clock: "c", t: $0.t, label: $0.label) })
+
+        // One peak row per phase, in order, each at its loud value.
+        let peaks = lines.filter { Self.kind(of: $0) == "peak" }
+        let expected = MicBreathPeak.windows.map { window -> String in
+            let t = window.start + (window.phase.label == "in" ? 1 : 2)
+            return MicBreathCSV.peakRow(clock: "c", window: window,
+                                        peak: MicBreathPeak.Peak(t: t, envelope: loud[t] ?? 0))
+        }
+        #expect(peaks.count == 6)
+        #expect(peaks == expected)
+        #expect(peaks.first == "c,6.000,peak,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1")
+        #expect(peaks.last == "c,22.000,peak,,0.320000,,,expected=out; start=20.000; end=23.000; cycle=3")
+        #expect(lines.filter { Self.kind(of: $0) == "pace" }.last == "c,23.000,pace,,,,,pace end")
+
+        // One mean row per phase, in order: the average of the phase's 60 values (one loud, 59 quiet).
+        let means = lines.filter { Self.kind(of: $0) == "mean" }
+        let expectedMeans = MicBreathPeak.windows.map { window -> String in
+            let loudT = window.start + (window.phase.label == "in" ? 1 : 2)
+            let inWindow = points.filter { $0.t >= window.start && $0.t < window.end }
+            #expect(inWindow.count == 60)
+            let mean = MicBreathPeak.mean(of: inWindow, from: window.start, to: window.end)
+            #expect(abs((mean ?? 0) - (59 * 0.01 + (loud[loudT] ?? 0)) / 60) < 1e-5)
+            return MicBreathCSV.meanRow(clock: "c", window: window, mean: mean)
+        }
+        #expect(means.count == 6)
+        #expect(means == expectedMeans)
+
+        // One onset row per phase: the still stretch is 0.01 everywhere, so the threshold is 0.012 and the
+        // first value to reach it is the loud one.
+        let onsets = lines.filter { Self.kind(of: $0) == "onset" }
+        let expectedOnsets = MicBreathPeak.windows.map { window -> String in
+            let t = window.start + (window.phase.label == "in" ? 1 : 2)
+            return MicBreathCSV.onsetRow(clock: "c", window: window,
+                                         onset: MicBreathPeak.Peak(t: t, envelope: loud[t] ?? 0), baseline: 0.01)
+        }
+        #expect(onsets.count == 6)
+        #expect(onsets == expectedOnsets)
+        #expect(onsets.first == "c,6.000,onset,,0.500000,,,expected=in; start=5.000; end=8.000; cycle=1; baseline=0.010000; threshold=0.012000")
+
+        // Each peak row is written when its phase ends: after the phase's last env row, then its mean row,
+        // then its onset row, then the next pace mark.
+        for (window, (peakRow, (meanRow, onsetRow))) in zip(MicBreathPeak.windows, zip(peaks, zip(means, onsets))) {
+            guard let i = lines.firstIndex(of: peakRow) else { Issue.record("missing \(peakRow)"); continue }
+            #expect(i > 0 && lines[i - 1].hasPrefix(String(format: "c,%.3f,env,", window.end - 0.05)))
+            #expect(i + 1 < lines.count && lines[i + 1] == meanRow)
+            #expect(i + 2 < lines.count && lines[i + 2] == onsetRow)
+            #expect(i + 3 < lines.count && lines[i + 3].hasPrefix(String(format: "c,%.3f,pace,", window.end)))
+        }
+    }
+
+    @Test func aGapStillGivesEachEndedPhaseOneRowAndAnUnfinishedPhaseNone() {
+        var logger = MicBreathLogger()
+        // Sound from 0.05 s to 6 s, then nothing until 15 s: out-breath 1 and in-breath 2 got no values.
+        var lines = logger.lines(for: (1...120).map { Self.point(Double($0) / 20, $0 == 110 ? 0.4 : 0.01) }, clock: "c")
+        lines += logger.lines(for: [Self.point(15, 0.2), Self.point(15.05, 0.2)], clock: "c")
+        let peaks = lines.filter { Self.kind(of: $0) == "peak" }
+        #expect(peaks == ["c,5.500,peak,,0.400000,,,expected=in; start=5.000; end=8.000; cycle=1",
+                          "c,,peak,,,,,expected=out; start=8.000; end=11.000; cycle=1",
+                          "c,,peak,,,,,expected=in; start=11.000; end=14.000; cycle=2"])
+        // Out-breath 2 (14 to 17 s) has not ended, so it has no row yet.
+        #expect(!lines.contains { $0.contains("start=14.000") })
+        let means = lines.filter { Self.kind(of: $0) == "mean" }
+        #expect(means.count == 3)
+        #expect(means[1] == "c,,mean,,,,,expected=out; start=8.000; end=11.000; cycle=1")
+        #expect(means[2] == "c,,mean,,,,,expected=in; start=11.000; end=14.000; cycle=2")
+        // Still stretch is 0.01 and in-breath 1 peaks at 0.4, so it has an onset; the two empty phases do not.
+        let onsets = lines.filter { Self.kind(of: $0) == "onset" }
+        #expect(onsets.count == 3)
+        #expect(onsets[0].hasPrefix("c,5.500,onset,,0.400000,,,"))
+        #expect(onsets[1] == "c,,onset,,,,,expected=out; start=8.000; end=11.000; cycle=1; baseline=0.010000; threshold=0.012000")
+    }
+
+    @Test func theBaselineIsTheAverageOfTheStillValues() {
+        let points = [Self.point(0, 0.1), Self.point(2, 0.3), Self.point(4.95, 0.2),
+                      Self.point(5, 0.9), Self.point(6, 0.9)]
+        #expect(abs((MicBreathOnset.baseline(of: points, stillSeconds: 5) ?? 0) - 0.2) < 1e-6)
+        #expect(MicBreathOnset.baseline(of: [], stillSeconds: 5) == nil)
+        #expect(MicBreathOnset.baseline(of: [Self.point(6, 0.5)], stillSeconds: 5) == nil)
+        #expect(MicBreathOnset.baseline(of: [Self.point(1, .nan), Self.point(2, .infinity)], stillSeconds: 5) == nil)
+        #expect(MicBreathOnset.baseline(of: [Self.point(1, .nan), Self.point(2, 0.4)], stillSeconds: 5) == 0.4)
+        #expect(MicBreathOnset.baseline(of: [Self.point(-1, 0.9), Self.point(1, 0.4)], stillSeconds: 5) == 0.4)
+    }
+
+    @Test func aFaintRiseAboveBaselineIsTheOnset() {
+        // Option 2 (Joel, 2026-12-05): the onset is the first rise to 1.2 x the still baseline, not 2 x.
+        #expect(MicBreathOnset.thresholdMultiple == 1.2)
+        // A slow, faint breath: 1.3 x baseline after a quiet point.
+        #expect(MicBreathOnset.onset(of: [Self.point(5.4, 0.10), Self.point(5.6, 0.13)], from: 5, to: 8, baseline: 0.1)?.t == 5.6)
+    }
+
+    @Test func theOnsetIsTheFirstValueAboveTheThreshold() {
+        #expect(MicBreathOnset.thresholdMultiple == 1.2)
+        // First crossing wins even though a later value is louder.
+        let points = [Self.point(5.5, 0.1), Self.point(6, 0.25), Self.point(6.5, 0.9)]
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1) == MicBreathPeak.Peak(t: 6, envelope: 0.25))
+        // Exactly at the threshold counts.
+        #expect(MicBreathOnset.onset(of: [Self.point(6, 0.25)], from: 5, to: 8, baseline: 0.125)?.t == 6)
+        // Nothing reaches it, or no baseline.
+        #expect(MicBreathOnset.onset(of: [Self.point(6, 0.11)], from: 5, to: 8, baseline: 0.1) == nil)
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: nil) == nil)
+        // Start included, end excluded.
+        #expect(MicBreathOnset.onset(of: [Self.point(5, 0.5)], from: 5, to: 8, baseline: 0.1)?.t == 5)
+        #expect(MicBreathOnset.onset(of: [Self.point(8, 0.5)], from: 5, to: 8, baseline: 0.1) == nil)
+        // A loud value well before the window (outside the half-second lookback), already fallen, is ignored.
+        #expect(MicBreathOnset.onset(of: [Self.point(4.0, 0.9), Self.point(4.2, 0.05), Self.point(7, 0.3)], from: 5, to: 8, baseline: 0.1)?.t == 7)
+    }
+
+    @Test func carryOverFromThePreviousBreathIsNotAnOnset() {
+        // Threshold 0.2. Still loud at the start (previous breath's tail), falls, then a real rise at 6.5.
+        let points = [Self.point(4.3, 0.5), Self.point(4.8, 0.5), Self.point(5, 0.4), Self.point(5.5, 0.1), Self.point(6.5, 0.3)]
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1)?.t == 6.5)
+        // Carry-over that never falls and rises again: not scored.
+        let stuck = [Self.point(4.3, 0.5), Self.point(4.8, 0.5), Self.point(5, 0.4), Self.point(5.5, 0.45), Self.point(6.5, 0.3)]
+        #expect(MicBreathOnset.onset(of: stuck, from: 5, to: 8, baseline: 0.1) == nil)
+    }
+
+    @Test func aBreathStartingJustBeforeThePhaseShowsAsNegativeLag() {
+        let points = [Self.point(4.4, 0.05), Self.point(4.95, 0.3), Self.point(5, 0.35), Self.point(6, 0.4)]
+        let onset = MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1)
+        #expect(onset?.t == 4.95)
+        #expect(abs((onset?.t ?? 0) - 5 + 0.05) < 1e-9)
+        // Further back than the lookback does not count.
+        #expect(MicBreathOnset.onset(of: [Self.point(4.3, 0.05), Self.point(4.4, 0.3), Self.point(4.6, 0.05)],
+                                     from: 5, to: 8, baseline: 0.1) == nil)
+    }
+
+    @Test func aCleanRiseAtThePhaseStartKeepsItsLag() {
+        let points = [Self.point(4.9, 0.05), Self.point(5, 0.05), Self.point(5.05, 0.3), Self.point(5.1, 0.5)]
+        #expect(MicBreathOnset.onset(of: points, from: 5, to: 8, baseline: 0.1)?.t == 5.05)
+    }
+
+    @Test func theTrackerKeepsTheHalfSecondBeforeEachPhaseForTheOnset() {
+        var tracker = MicBreathPeakTracker()
+        for i in 0..<40 {   // 0 ... 9.75 s at 0.25 s steps
+            let t = Double(i) * 0.25
+            tracker.add(Self.point(t, t >= 4.75 && t < 5.5 ? 0.3 : 0.01))
+        }
+        let ended = tracker.close(before: 8.0)
+        #expect(ended.count == 1)
+        #expect(ended.first?.onset?.t == 4.75)
+    }
+
+    @Test func aLoudTailAcrossTheLookbackEdgeIsNotMistakenForTheNextBreathsOnset() {
+        // Device bug: the In 1 tail was still above threshold at 7.45 s, just before the lookback edge (7.5 s),
+        // so the 7.5 s value looked like a fresh rise. The real Out 1 rise is at 8.25 s.
+        var tracker = MicBreathPeakTracker()
+        var ended: [MicBreathPeakTracker.Ended] = []
+        for i in 0..<240 {   // 0 ... 11.95 s at 50 ms steps
+            let t = Double(i) * 0.05
+            let envelope: Float
+            if t < 5 { envelope = 0.0025 }                    // still: baseline 0.0025, threshold 0.005
+            else if t >= 7.0 && t < 7.55 { envelope = 0.006 } // In 1 tail, above threshold across 7.5 s
+            else if t >= 8.25 && t < 9.0 { envelope = 0.02 }  // the real Out 1 rise
+            else { envelope = 0.001 }
+            ended += tracker.close(before: t)   // as the logger does: close finished phases, then add
+            tracker.add(Self.point(t, envelope))
+        }
+        ended += tracker.close(before: 11.0)
+        let out1 = ended.first { $0.window.phase == .breatheOut(1) }
+        #expect(out1?.onset != nil)
+        #expect(abs((out1?.onset?.t ?? 0) - 8.25) < 1e-6)
+    }
+
+    @Test func theOnsetRowKeepsTheEightColumnsAndAppendsBaselineAndThreshold() {
+        let window = MicBreathPeak.Window(phase: .breatheIn(2), start: 11, end: 14)
+        let row = MicBreathCSV.onsetRow(clock: "c", window: window,
+                                        onset: MicBreathPeak.Peak(t: 12.35, envelope: 0.0312346), baseline: 0.0123)
+        #expect(row == "c,12.350,onset,,0.031235,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.014760")
+        #expect(row.split(separator: ",", omittingEmptySubsequences: false).count == MicBreathCSV.columns.count)
+        #expect(MicBreathCSV.onsetRow(clock: "c", window: window, onset: nil, baseline: 0.0123)
+                == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2; baseline=0.012300; threshold=0.014760")
+        // No baseline: the two extra note fields are left out.
+        #expect(MicBreathCSV.onsetRow(clock: "c", window: window, onset: nil, baseline: nil)
+                == "c,,onset,,,,,expected=in; start=11.000; end=14.000; cycle=2")
+    }
+}
+#endif
