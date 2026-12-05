@@ -8,6 +8,7 @@
 import Testing
 import Foundation
 import DeviceCheck
+import CoreGraphics
 @testable import JabeWellnessAI
 
 struct JabeWellnessAITests {
@@ -2144,5 +2145,313 @@ struct BreathingCopyTests {
         #expect(BreathingCopy.explainerBody.contains("never saved or sent"))
         #expect(BreathingCopy.explainerBody.contains("on your iPhone"))
         #expect(BreathingCopy.detected == "Breathing activity detected")
+    }
+}
+
+// MARK: - Breathing cue sound, timer mode only (Joel, option A, 2026-12-05)
+// Optional and off by default. Plays only with the microphone off AND headphones connected, so the speaker can
+// never feed the microphone. No sound file ships yet (BreathingSound.sourceReady is false).
+
+final class FakeBreathingRoute: BreathingAudioRouteProviding {
+    var headphonesConnected: Bool
+    init(_ connected: Bool) { headphonesConnected = connected }
+}
+
+final class FakeBreathingSoundPlayer: BreathingSoundPlaying {
+    var played: [BreathingCue] = []
+    func play(_ cue: BreathingCue) { played.append(cue) }
+}
+
+@MainActor
+struct BreathingSoundTests {
+
+    static func defaults() -> UserDefaults {
+        let name = "BreathingSoundTests-\(UUID().uuidString)"
+        return UserDefaults(suiteName: name) ?? .standard
+    }
+
+    static func make(headphones: Bool, now: FakeBreathingNow, defaults: UserDefaults,
+                     player: FakeBreathingSoundPlayer) -> BreathingSessionModel {
+        BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                              route: FakeBreathingRoute(headphones), soundPlayer: player,
+                              defaults: defaults, now: { now.date })
+    }
+
+    /// Runs a whole session in 0.1 s ticks and returns every cue the ticks gave back (the VoiceOver text).
+    static func run(_ model: BreathingSessionModel, _ now: FakeBreathingNow) -> [BreathingCue] {
+        model.start()
+        var cues: [BreathingCue] = []
+        while model.status == .running {
+            now.advance(0.1)
+            cues += model.tick()
+        }
+        return cues
+    }
+
+    @Test func theGatePlaysOnlyWithSoundOnNoMicrophoneAndHeadphones() {
+        #expect(BreathingSound.shouldPlay(soundOn: true, micAssistOn: false, headphonesConnected: true))
+        #expect(!BreathingSound.shouldPlay(soundOn: false, micAssistOn: false, headphonesConnected: true))
+        #expect(!BreathingSound.shouldPlay(soundOn: true, micAssistOn: true, headphonesConnected: true))
+        #expect(!BreathingSound.shouldPlay(soundOn: true, micAssistOn: false, headphonesConnected: false))
+        #expect(!BreathingSound.shouldPlay(soundOn: true, micAssistOn: true, headphonesConnected: false))
+    }
+
+    @Test func soundIsOffByDefaultAndSavedAsOneBool() {
+        let defaults = Self.defaults()
+        let player = FakeBreathingSoundPlayer()
+        let model = Self.make(headphones: true, now: FakeBreathingNow(), defaults: defaults, player: player)
+        #expect(BreathingSound.defaultsKey == "breathingCueSoundOn")
+        #expect(!model.soundOn)
+        #expect(defaults.object(forKey: BreathingSound.defaultsKey) == nil)
+        model.soundOn = true
+        #expect(defaults.bool(forKey: BreathingSound.defaultsKey))
+        let reopened = Self.make(headphones: true, now: FakeBreathingNow(), defaults: defaults, player: player)
+        #expect(reopened.soundOn)
+    }
+
+    @Test func noSoundFileShipsYet() {
+        #expect(!BreathingSound.sourceReady)
+        #expect(BreathingSound.makePlayer() is PlaceholderBreathingSoundPlayer)
+    }
+
+    @Test func timerModeWithHeadphonesPlaysOneSoundPerCue() {
+        let now = FakeBreathingNow(), player = FakeBreathingSoundPlayer()
+        let model = Self.make(headphones: true, now: now, defaults: Self.defaults(), player: player)
+        model.soundOn = true
+        let cues = Self.run(model, now)
+        #expect(cues.count == 40)
+        #expect(player.played == cues)
+    }
+
+    @Test func microphoneModeIsAlwaysSilent() {
+        let now = FakeBreathingNow(), player = FakeBreathingSoundPlayer()
+        let model = Self.make(headphones: true, now: now, defaults: Self.defaults(), player: player)
+        model.soundOn = true
+        model.setMicAssist(true)
+        #expect(model.micAssistOn)
+        _ = Self.run(model, now)
+        #expect(player.played.isEmpty)
+    }
+
+    @Test func noHeadphonesIsAlwaysSilent() {
+        let now = FakeBreathingNow(), player = FakeBreathingSoundPlayer()
+        let model = Self.make(headphones: false, now: now, defaults: Self.defaults(), player: player)
+        model.soundOn = true
+        _ = Self.run(model, now)
+        #expect(player.played.isEmpty)
+    }
+
+    @Test func soundOnOrOffLeavesTimerCuesAndVoiceOverUnchanged() {
+        for pace in BreathingPace.allCases {
+            let offNow = FakeBreathingNow(), onNow = FakeBreathingNow()
+            let off = Self.make(headphones: true, now: offNow, defaults: Self.defaults(), player: FakeBreathingSoundPlayer())
+            let on = Self.make(headphones: true, now: onNow, defaults: Self.defaults(), player: FakeBreathingSoundPlayer())
+            off.pace = pace; on.pace = pace
+            on.soundOn = true
+            off.start(); on.start()
+            while off.status == .running || on.status == .running {
+                offNow.advance(0.1); onNow.advance(0.1)
+                let a = off.tick(), b = on.tick()
+                #expect(a == b)                                             // same cues, same VoiceOver text
+                #expect(a.map(\.announcement) == b.map(\.announcement))
+                #expect(off.phase == on.phase)
+                #expect(off.elapsed == on.elapsed)
+                #expect(off.status == on.status)
+            }
+        }
+    }
+}
+
+// MARK: - Breathing airflow overlay (Joel, 2026-12-05)
+// The airflow is drawn by the app over the figure (the video shows no airflow). It follows the fixed cue timer
+// only: in through the nose into both lungs, out from the lungs through the mouth. Under Reduce Motion nothing
+// animates: still arrows and a phase label. The microphone never changes it.
+
+struct BreathingAirflowTests {
+
+    static let pacedPaces: [BreathingPace] = [.standard, .slower]
+
+    @Test func theOverlayPhaseAndProgressMatchTheCuesInTimerMode() {
+        for pace in Self.pacedPaces {
+            let plan = BreathingPlan(pace: pace)
+            let length = pace.phaseSeconds ?? 0
+            for cue in plan.cues {
+                var t = cue.phaseStart
+                while t < cue.phaseStart + length - 1e-9 {
+                    let airflow = BreathingAirflow(plan: plan, elapsed: t, reduceMotion: false)
+                    #expect(airflow.phase == cue.phase, "\(pace) at \(t)")
+                    if case .breatheIn = cue.phase {
+                        #expect(airflow.direction == .inward)
+                    } else {
+                        #expect(airflow.direction == .outward)
+                    }
+                    #expect(abs(airflow.progress - (t - cue.phaseStart) / length) < 1e-9, "\(pace) at \(t)")
+                    t += 0.25
+                }
+            }
+        }
+    }
+
+    @Test func nothingIsDrawnBeforeTheFirstBreathAfterTheLastOrInNaturalBreathing() {
+        let plan = BreathingPlan(pace: .standard)
+        for t in [0, 1, 2.5, 2.99] {                               // "Get comfortable", including the cue's 0.5 s lead
+            #expect(BreathingAirflow(plan: plan, elapsed: t, reduceMotion: false).direction == nil)
+            #expect(BreathingAirflow(plan: plan, elapsed: t, reduceMotion: true).direction == nil)
+        }
+        #expect(BreathingAirflow(plan: plan, elapsed: plan.totalSeconds, reduceMotion: false).direction == nil)
+        let natural = BreathingPlan(pace: .natural)
+        for t in stride(from: 0.0, to: natural.totalSeconds, by: 1) {
+            #expect(BreathingAirflow(plan: natural, elapsed: t, reduceMotion: false).direction == nil)
+        }
+    }
+
+    @Test func thePathDrawsDuringThePhaseAndFadesOutAtItsEnd() {
+        for pace in Self.pacedPaces {
+            let plan = BreathingPlan(pace: pace)
+            let length = pace.phaseSeconds ?? 0
+            for start in [3.0, 3.0 + length] {                      // the first in-breath and the first out-breath
+                func airflow(_ dt: Double) -> BreathingAirflow {
+                    BreathingAirflow(plan: plan, elapsed: start + dt, reduceMotion: false)
+                }
+                #expect(airflow(0).animatesPath)
+                #expect(airflow(0).trimEnd == 0)
+                var last = -1.0
+                for dt in stride(from: 0.0, to: length, by: 0.1) {
+                    #expect(airflow(dt).trimEnd >= last)            // only ever grows within the phase
+                    last = airflow(dt).trimEnd
+                }
+                #expect(abs(airflow(length * BreathingAirflow.drawFraction).trimEnd - 1) < 1e-6)   // fully drawn
+                #expect(airflow(length / 2).opacity == 1)
+                #expect(airflow(length - 0.001).opacity < 0.01)      // faded out by the end of the phase
+                #expect(airflow(length / 2).caption == nil)          // moving path, no extra label
+            }
+        }
+    }
+
+    @Test func arrowsAppearAsThePathReachesThem() {
+        let plan = BreathingPlan(pace: .standard)
+        let early = BreathingAirflow(plan: plan, elapsed: 3.05, reduceMotion: false)
+        let late = BreathingAirflow(plan: plan, elapsed: 5.3, reduceMotion: false)
+        #expect(!early.showsArrow(at: 0.5))
+        #expect(late.showsArrow(at: 0.5))
+        #expect(late.showsArrow(at: 0.95))
+    }
+
+    @Test func reduceMotionGivesNoAnimatedPathOnlyStillArrowsAndThePhaseLabel() {
+        for pace in BreathingPace.allCases {
+            let plan = BreathingPlan(pace: pace)
+            var previous: BreathingAirflow?
+            for t in stride(from: 0.0, to: plan.totalSeconds, by: 0.1) {
+                let still = BreathingAirflow(plan: plan, elapsed: t, reduceMotion: true)
+                #expect(!still.animatesPath, "\(pace) at \(t)")
+                guard let direction = still.direction else { previous = nil; continue }
+                #expect(still.trimEnd == 1)
+                #expect(still.opacity == 1)                          // no fade either
+                for fraction in stride(from: 0.0, through: 1.0, by: 0.05) {
+                    #expect(still.showsArrow(at: fraction))
+                }
+                #expect(still.caption == (direction == .inward ? BreathingCopy.airflowIn : BreathingCopy.airflowOut))
+                // Within a phase nothing on screen changes over time.
+                if let previous, previous.phase == still.phase {
+                    #expect(previous.trimEnd == still.trimEnd && previous.opacity == still.opacity
+                            && previous.caption == still.caption && previous.animatesPath == still.animatesPath)
+                }
+                previous = still
+            }
+        }
+        #expect(BreathingCopy.airflowIn == "Breathe in through your nose")
+        #expect(BreathingCopy.airflowOut == "Breathe out through your mouth")
+        #expect(BreathingCopy.all.contains(BreathingCopy.airflowIn))     // so the wording rules check them
+        #expect(BreathingCopy.all.contains(BreathingCopy.airflowOut))
+    }
+
+    @Test func theAirflowIsBrighterAndThickerThanTheLungVessels() {
+        let style = BreathingAirflowStyle.self
+        #expect(style.luminance(style.pathRGB) > style.luminance(style.vesselRGB) * 3)
+        #expect(style.pathWidth > style.vesselWidth * 2)
+    }
+
+    @Test func theRoutesGoNoseToLungsAndLungsToMouth() {
+        let geometry = BreathingAirflowGeometry.self
+        func near(_ a: CGPoint, _ b: CGPoint) -> Bool { hypot(a.x - b.x, a.y - b.y) < 0.02 }
+        let inRoute = geometry.route(.inward)
+        let outRoute = geometry.route(.outward)
+        #expect(inRoute.contains { near($0, geometry.nose) })
+        #expect(geometry.leftLung.contains(inRoute.last ?? .zero))
+        #expect(geometry.leftLung.contains(outRoute.first ?? .zero))
+        #expect(outRoute.contains { near($0, geometry.mouth) })
+        #expect(!geometry.head.contains(outRoute.last ?? .zero))           // the air leaves the face
+        #expect(!geometry.head.contains(inRoute.first ?? .zero))           // and comes from outside it
+        // The second lung's route shares the nose, windpipe and mouth, and only branches into the other lung.
+        let rightIn = geometry.route(.inward, rightLung: true)
+        let rightOut = geometry.route(.outward, rightLung: true)
+        #expect(geometry.rightLung.contains(rightIn.last ?? .zero))
+        #expect(geometry.rightLung.contains(rightOut.first ?? .zero))
+        #expect(rightIn.first == inRoute.first)
+        #expect(rightOut.last == outRoute.last)
+    }
+
+    @Test func thePlaceholderFigureIsInUseUntilTheVideoIsAdded() {
+        #expect(BreathingFigure.videoFileName == nil)
+    }
+}
+
+@MainActor
+struct BreathingAirflowSessionTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    @Test func theOverlayFollowsTheCuesTickByTickInTimerMode() {
+        let now = FakeBreathingNow()
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(),
+                                          permission: FakeBreathingPermission(.undetermined), now: { now.date })
+        model.start()
+        var pending: [BreathingCue] = []
+        var current: BreathingCue?
+        while model.status == .running {
+            now.advance(0.1)
+            pending += model.tick()
+            while let next = pending.first, next.phaseStart <= model.elapsed + 1e-9 {
+                current = next
+                pending.removeFirst()
+            }
+            let airflow = model.airflow(reduceMotion: false)
+            if model.status == .finished {
+                #expect(airflow.direction == nil)
+            } else if let current {
+                #expect(airflow.phase == current.phase, "at \(model.elapsed)")
+                #expect(abs(airflow.progress - (model.elapsed - current.phaseStart) / 3) < 1e-6)
+            } else {
+                #expect(airflow.direction == nil)                    // before the first breath
+            }
+        }
+        #expect(current?.phase == .breatheOut(20))
+    }
+
+    @Test func microphoneModeDoesNotChangeTheOverlayTiming() {
+        for pace in BreathingPace.allCases {
+            let offNow = FakeBreathingNow(), onNow = FakeBreathingNow()
+            let off = BreathingSessionModel(microphone: FakeBreathingMicrophone(),
+                                            permission: FakeBreathingPermission(.granted), now: { offNow.date })
+            let on = BreathingSessionModel(microphone: FakeBreathingMicrophone(),
+                                           permission: FakeBreathingPermission(.granted), now: { onNow.date })
+            off.pace = pace; on.pace = pace
+            on.setMicAssist(true)
+            #expect(on.micAssistOn)
+            off.start(); on.start()
+            #expect(on.micActive && !off.micActive)
+            var micT = 0.0, step = 0
+            while off.status == .running || on.status == .running {
+                offNow.advance(0.1); onNow.advance(0.1)
+                // Loud, quiet, loud: plenty of "breathing activity" for the microphone side only.
+                let envelope: Float = (step / 15) % 2 == 0 ? 0.01 : 0.2
+                on.receive([Point(t: micT, rms: envelope, envelope: envelope),
+                            Point(t: micT + 0.05, rms: envelope, envelope: envelope)])
+                micT += 0.1; step += 1
+                _ = off.tick(); _ = on.tick()
+                #expect(off.airflow(reduceMotion: false) == on.airflow(reduceMotion: false), "\(pace) at \(off.elapsed)")
+                #expect(off.airflow(reduceMotion: true) == on.airflow(reduceMotion: true))
+            }
+            #expect(off.status == .finished && on.status == .finished)
+        }
     }
 }

@@ -239,6 +239,48 @@ final class JabeWellnessAIUITests: XCTestCase {
         attach(app, "8-after-end")
     }
 
+    // The airflow figure under the controls, caught part-way through an in-breath and an out-breath so the
+    // path and its arrows are on screen. Run once normally and once with Reduce Motion on (still arrows and the
+    // phase label). Pause and End must stay on screen. No chat message is sent.
+    func testBreathingAirflowFigureFollowsTheTimer() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let start = app.buttons["breathingStart"]
+        XCTAssertTrue(start.waitForExistence(timeout: 10))
+        start.tap()
+
+        let circle = app.otherElements["breathingCircle"]
+        XCTAssertTrue(circle.waitForExistence(timeout: 5))
+        // The last second of the phase: the path has reached both lungs and is not yet fading.
+        XCTAssertTrue(waitForValue(circle, "Breathe in, 1 second left", timeout: 10))
+        attach(app, "airflow-in")
+        XCTAssertTrue(app.buttons["breathingPauseResume"].isHittable, "Pause stays on screen with the figure")
+        XCTAssertTrue(app.buttons["breathingEnd"].isHittable, "End stays on screen with the figure")
+
+        XCTAssertTrue(waitForValue(circle, "Breathe out, 1 second left", timeout: 8))
+        attach(app, "airflow-out")
+
+        app.buttons["breathingPauseResume"].tap()
+        attach(app, "airflow-paused")
+        app.buttons["breathingEnd"].tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
+    }
+
+    private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if (element.value as? String) == value { return true }
+        }
+        return false
+    }
+
     private func attach(_ app: XCUIApplication, _ name: String) {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = name

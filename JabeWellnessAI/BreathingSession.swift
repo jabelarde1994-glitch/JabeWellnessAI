@@ -350,11 +350,18 @@ nonisolated enum BreathingCopy {
     static let unavailableNotice = "The microphone isn't available right now, so Breathing uses the timer only."
     static let openSettings = "Open Settings"
 
+    static let soundToggleTitle = "Cue sound"
+    static let soundToggleDetail = "A soft sound with each cue, in your headphones. Not used while breathing activity detection is on."
+
+    /// The airflow figure's phase label, shown with the still arrows under Reduce Motion (BreathingAirflow).
+    static let airflowIn = "Breathe in through your nose"
+    static let airflowOut = "Breathe out through your mouth"
+
     /// Everything the user can read or hear about the breathing and the microphone (BreathingCopyTests).
     static var all: [String] {
         [title, intro, safety, ready, paused, finishedDetail, micToggleTitle, micToggleDetail, explainerTitle,
          explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, deniedNotice,
-         unavailableNotice, openSettings]
+         unavailableNotice, openSettings, soundToggleTitle, soundToggleDetail, airflowIn, airflowOut]
     }
 }
 
@@ -417,6 +424,62 @@ final class SystemBreathingMicrophone: BreathingMicrophoneControlling {
     }
 }
 
+// MARK: Cue sound (timer mode only, headphones only)
+// Joel, option A, 2026-12-05. An optional soft sound with each cue. It plays only when the user turned it on,
+// the microphone is NOT in use (so the speaker can never feed the microphone), and headphones are connected
+// (wired or Bluetooth, read from the audio session's current route). Otherwise it stays silent and the screen
+// says nothing about it. No sound file ships yet: the source is a placeholder until Joel picks a licensed or
+// generated one.
+
+nonisolated enum BreathingSound {
+    /// The one on-device setting (UserDefaults Bool, absent = off).
+    static let defaultsKey = "breathingCueSoundOn"
+
+    /// THE SWITCH. False until a licensed or generated sound source is added to the app. While false, the
+    /// "Cue sound" option is hidden in App Store builds and the player is a placeholder that plays nothing.
+    static let sourceReady = false
+
+    /// Whether the Breathing screen shows the "Cue sound" switch. In test builds only, the launch argument
+    /// `-jabeBreathingSoundPreview` shows it before a source exists, for screenshots; compiled out of Release.
+    static var optionVisible: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-jabeBreathingSoundPreview") { return true }
+        #endif
+        return sourceReady
+    }
+
+    static func shouldPlay(soundOn: Bool, micAssistOn: Bool, headphonesConnected: Bool) -> Bool {
+        soundOn && !micAssistOn && headphonesConnected
+    }
+
+    /// Outputs that count as headphones.
+    static let headphonePorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE]
+
+    @MainActor static func makePlayer() -> BreathingSoundPlaying { PlaceholderBreathingSoundPlayer() }
+}
+
+@MainActor
+protocol BreathingAudioRouteProviding: AnyObject {
+    var headphonesConnected: Bool { get }
+}
+
+@MainActor
+protocol BreathingSoundPlaying: AnyObject {
+    func play(_ cue: BreathingCue)
+}
+
+final class SystemBreathingAudioRoute: BreathingAudioRouteProviding {
+    var headphonesConnected: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { BreathingSound.headphonePorts.contains($0.portType) }
+    }
+}
+
+/// Placeholder sound source: plays nothing. Replace once Joel picks a licensed or generated sound, then set
+/// `BreathingSound.sourceReady` to true.
+final class PlaceholderBreathingSoundPlayer: BreathingSoundPlaying {
+    func play(_ cue: BreathingCue) {}
+}
+
 // MARK: Session model
 
 final class BreathingSessionModel: ObservableObject {
@@ -436,23 +499,42 @@ final class BreathingSessionModel: ObservableObject {
     @Published private(set) var micActive = false
     @Published private(set) var activityDetected = false
     @Published private(set) var plan = BreathingPlan(pace: .standard)
+    /// The optional cue sound (BreathingSound). Saved on the device as one Bool.
+    @Published var soundOn: Bool {
+        didSet { defaults.set(soundOn, forKey: BreathingSound.defaultsKey) }
+    }
 
     var phase: BreathingPhase { plan.phase(at: elapsed) }
+
+    /// What the airflow overlay draws now. Made from the plan and the timer only, so the microphone can't touch it.
+    func airflow(reduceMotion: Bool) -> BreathingAirflow {
+        BreathingAirflow(plan: plan, elapsed: elapsed, reduceMotion: reduceMotion)
+    }
 
     private let microphone: BreathingMicrophoneControlling
     private let permission: BreathingMicPermissionProviding
     private let now: () -> Date
+    private let route: BreathingAudioRouteProviding
+    private let soundPlayer: BreathingSoundPlaying
+    private let defaults: UserDefaults
     private var clock = BreathingClock()
     private var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
     private var lastCueCheck = -Double.infinity
     private var micOffset: Double?
 
-    /// nil means the real microphone and permission; tests pass fakes.
+    /// nil means the real microphone, permission, audio route and sound player; tests pass fakes.
     init(microphone: BreathingMicrophoneControlling? = nil,
          permission: BreathingMicPermissionProviding? = nil,
+         route: BreathingAudioRouteProviding? = nil,
+         soundPlayer: BreathingSoundPlaying? = nil,
+         defaults: UserDefaults = .standard,
          now: @escaping () -> Date = { Date() }) {
         self.microphone = microphone ?? SystemBreathingMicrophone()
         self.permission = permission ?? SystemBreathingMicPermission()
+        self.route = route ?? SystemBreathingAudioRoute()
+        self.soundPlayer = soundPlayer ?? BreathingSound.makePlayer()
+        self.defaults = defaults
+        self.soundOn = defaults.bool(forKey: BreathingSound.defaultsKey)
         self.now = now
     }
 
@@ -539,6 +621,11 @@ final class BreathingSessionModel: ObservableObject {
         let due = plan.cues(after: lastCueCheck, through: t)
         lastCueCheck = t
         elapsed = t
+        // The sound follows the cues; it never changes them. Silent with the microphone on or no headphones.
+        if !due.isEmpty, BreathingSound.shouldPlay(soundOn: soundOn, micAssistOn: micAssistOn,
+                                                   headphonesConnected: route.headphonesConnected) {
+            due.forEach(soundPlayer.play)
+        }
         if t >= plan.totalSeconds {
             clock.pause(at: now())
             stopMic()

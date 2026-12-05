@@ -2639,6 +2639,12 @@ struct BreathingExerciseView: View {
 
                     controls
 
+                    // The airflow figure (BreathingAirflow.swift), below the controls so Pause and End stay put.
+                    // It follows the cue timer only; natural breathing has no in and out phases to show.
+                    if inSession && model.plan.pace != .natural {
+                        BreathingAirflowPanel(airflow: model.airflow(reduceMotion: reduceMotion), reduceMotion: reduceMotion)
+                    }
+
                     if !inSession { options }
 
                     Text(BreathingCopy.safety)
@@ -2800,6 +2806,19 @@ struct BreathingExerciseView: View {
             }
             .tint(.teal)
             .accessibilityIdentifier("breathingMicToggle")
+
+            if BreathingSound.optionVisible {
+                Toggle(isOn: $model.soundOn) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(BreathingCopy.soundToggleTitle, systemImage: "headphones")
+                            .font(.subheadline).fontWeight(.semibold)
+                        Text(BreathingCopy.soundToggleDetail).font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .tint(.teal)
+                .accessibilityIdentifier("breathingSoundToggle")
+            }
 
             if let notice = model.micNotice {
                 VStack(alignment: .leading, spacing: 6) {
