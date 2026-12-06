@@ -525,6 +525,27 @@ final class BreathingSessionModel: ObservableObject {
         didSet { defaults.set(soundOn, forKey: BreathingSound.defaultsKey) }
     }
 
+    // Coaches (BreathingCoach.swift). They speak the timer's cues; they never move the timer.
+    /// The coach picked on this visit; nil until a coach is tapped (nothing is preselected).
+    @Published private(set) var coach: BreathingVoiceChoice?
+    /// The coach picked on an earlier visit, shown as "Last time" only.
+    let lastCoach: BreathingVoiceChoice?
+    /// The coach's voice on or off, saved on the device as one Bool (round 3's key; absent = on).
+    @Published var voiceOn: Bool {
+        didSet {
+            defaults.set(voiceOn, forKey: Self.voiceOnKey)
+            if !voiceOn { silenceCoach() }
+        }
+    }
+    @Published private(set) var coachSpeaking = false
+    @Published private(set) var coachVoiceIsBasic = false
+    static let voiceOnKey = "breathingVoiceEnabled"
+
+    /// True when the coach is heard: a coach picked, the voice on, and the microphone off.
+    var coachVoiceActive: Bool {
+        BreathingCoachScript.shouldSpeak(voiceOn: voiceOn, coach: coach, micAssistOn: micAssistOn)
+    }
+
     var phase: BreathingPhase { plan.phase(at: elapsed) }
 
     /// What the airflow overlay draws now. Made from the plan and the timer only, so the microphone can't touch it.
@@ -537,26 +558,53 @@ final class BreathingSessionModel: ObservableObject {
     private let now: () -> Date
     private let route: BreathingAudioRouteProviding
     private let soundPlayer: BreathingSoundPlaying
+    private let coachVoice: BreathingCoachSpeaking
     private let defaults: UserDefaults
     private var clock = BreathingClock()
     private var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
     private var lastCueCheck = -Double.infinity
     private var micOffset: Double?
 
-    /// nil means the real microphone, permission, audio route and sound player; tests pass fakes.
+    /// nil means the real microphone, permission, audio route, sound player and coach voice; tests pass fakes.
     init(microphone: BreathingMicrophoneControlling? = nil,
          permission: BreathingMicPermissionProviding? = nil,
          route: BreathingAudioRouteProviding? = nil,
          soundPlayer: BreathingSoundPlaying? = nil,
+         coachVoice: BreathingCoachSpeaking? = nil,
          defaults: UserDefaults = .standard,
          now: @escaping () -> Date = { Date() }) {
         self.microphone = microphone ?? SystemBreathingMicrophone()
         self.permission = permission ?? SystemBreathingMicPermission()
         self.route = route ?? SystemBreathingAudioRoute()
         self.soundPlayer = soundPlayer ?? BreathingSound.makePlayer()
+        self.coachVoice = coachVoice ?? SystemBreathingCoachVoice()
         self.defaults = defaults
         self.soundOn = defaults.bool(forKey: BreathingSound.defaultsKey)
+        self.voiceOn = defaults.object(forKey: Self.voiceOnKey) as? Bool ?? true
+        self.lastCoach = BreathingVoiceChoice.saved(defaults.string(forKey: BreathingVoiceChoice.storageKey))
         self.now = now
+        self.coachVoice.onSpeakingChange = { [weak self] speaking in self?.coachSpeaking = speaking }
+    }
+
+    // MARK: Coach
+
+    /// A tap on Alex or Jabe before a session (or after one ends). Tapping the picked coach again means no coach.
+    /// The pick is saved only as next visit's "Last time" hint.
+    func pickCoach(_ choice: BreathingVoiceChoice) {
+        guard status == .setup || status == .finished else { return }
+        if coach == choice {
+            coach = nil
+            silenceCoach()
+            return
+        }
+        coach = choice
+        defaults.set(choice.rawValue, forKey: BreathingVoiceChoice.storageKey)
+        coachVoiceIsBasic = coachVoice.use(choice)
+    }
+
+    private func silenceCoach() {
+        coachVoice.stop()
+        coachSpeaking = false
     }
 
     // MARK: Microphone choice
@@ -605,6 +653,9 @@ final class BreathingSessionModel: ObservableObject {
         elapsed = 0
         activityDetected = false
         if micNotice == .unavailable { micNotice = nil }
+        // A closing line still playing from the last session stops, and the coach hands the audio back before
+        // the microphone can take it, so stopping the coach later can never cut the microphone off.
+        silenceCoach()
         clock.start(at: now())
         status = .running
         if micAssistOn { startMic() }
@@ -616,6 +667,7 @@ final class BreathingSessionModel: ObservableObject {
         elapsed = min(clock.elapsed(at: now()), plan.totalSeconds)
         status = .paused
         stopMic()
+        silenceCoach()
     }
 
     func resume() {
@@ -628,6 +680,7 @@ final class BreathingSessionModel: ObservableObject {
     /// Ends the session and goes back to the setup screen. Also used when the screen closes.
     func end() {
         stopMic()
+        silenceCoach()
         clock = BreathingClock()
         elapsed = 0
         activityDetected = false
@@ -647,10 +700,16 @@ final class BreathingSessionModel: ObservableObject {
                                                    headphonesConnected: route.headphonesConnected) {
             due.forEach(soundPlayer.play)
         }
+        // The coach says the newest cue that came due, cutting off the last line, so the voice keeps to the timer.
+        // Silent with no coach, the voice off, or the microphone on.
+        if let cue = due.last, coachVoiceActive {
+            coachVoice.say(BreathingCoachScript.line(for: cue))
+        }
         if t >= plan.totalSeconds {
             clock.pause(at: now())
             stopMic()
             status = .finished
+            if coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }
         } else {
             refreshActivity()
         }

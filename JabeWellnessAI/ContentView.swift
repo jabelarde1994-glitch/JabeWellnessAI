@@ -2625,6 +2625,10 @@ struct BreathingExerciseView: View {
                 VStack(spacing: 20) {
                     if model.micActive { micIndicator }
 
+                    // The picked coach (BreathingCoach.swift) speaks the timer's cues; the portrait glows while
+                    // a line plays. The Voice switch mutes or unmutes without stopping the timer.
+                    if let coach = model.coach, inSession || model.status == .finished { coachBar(coach) }
+
                     breathingCircle
 
                     if inSession {
@@ -2738,6 +2742,89 @@ struct BreathingExerciseView: View {
         .accessibilityIdentifier("breathingMicIndicator")
     }
 
+    /// The coach while a session runs: portrait (glowing while speaking), name, and the Voice switch. With
+    /// detection on the coach is silent, and the bar says so.
+    private func coachBar(_ coach: BreathingVoiceChoice) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                BreathingCoachPortrait(coach: coach, size: 40, speaking: model.coachSpeaking)
+                Text(coach.coachName).font(.subheadline).fontWeight(.semibold)
+                    .accessibilityIdentifier("breathingCoachName")
+                Spacer()
+                Toggle(isOn: $model.voiceOn) {
+                    Label("Voice", systemImage: model.voiceOn ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.subheadline)
+                }
+                .fixedSize()
+                .tint(.teal)
+                .accessibilityIdentifier("breathingVoiceToggle")
+            }
+            if model.voiceOn && model.micAssistOn {
+                Text(BreathingCoachScript.voiceOffWithMicrophone(for: coach))
+                    .font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("breathingCoachMicNote")
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.secondary.opacity(0.08)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("breathingCoachBar")
+    }
+
+    /// Pick first (round 3): nothing is preselected; last visit's coach is marked "Last time". Optional.
+    private var coachPicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(BreathingCoachScript.pickQuestion).font(.subheadline).fontWeight(.semibold)
+                .accessibilityIdentifier("breathingPickCoachQuestion")
+            HStack(spacing: 12) {
+                ForEach(BreathingVoiceChoice.allCases) { coach in
+                    let picked = model.coach == coach
+                    Button { model.pickCoach(coach) } label: {
+                        VStack(spacing: 6) {
+                            BreathingCoachPortrait(coach: coach, size: 56)
+                            Text(coach.coachName).font(.subheadline).fontWeight(.semibold).foregroundColor(.primary)
+                            Text(coach.voiceDescription).font(.caption2).foregroundColor(.secondary)
+                            Text(BreathingCoachScript.lastTimeLabel)
+                                .font(.caption2).fontWeight(.semibold).foregroundColor(.teal)
+                                .opacity(model.lastCoach == coach && model.coach == nil ? 1 : 0)
+                        }
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(picked ? 0.16 : 0.06)))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(picked ? Color.teal : .clear, lineWidth: 2))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(coach.coachName), \(coach.voiceDescription.lowercased())"
+                                        + (model.lastCoach == coach && model.coach == nil ? ", your choice last time" : ""))
+                    .accessibilityAddTraits(picked ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityIdentifier("breathingPick\(coach.coachName)")
+                }
+            }
+            Text(BreathingCoachScript.pickHint).font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let coach = model.coach {
+                Toggle(isOn: $model.voiceOn) {
+                    Label(BreathingCoachScript.voiceToggleTitle, systemImage: model.voiceOn ? "speaker.wave.2" : "speaker.slash")
+                        .font(.subheadline).fontWeight(.semibold)
+                }
+                .tint(.teal)
+                .accessibilityIdentifier("breathingVoiceToggle")
+                if model.voiceOn && model.micAssistOn {
+                    Text(BreathingCoachScript.voiceOffWithMicrophone(for: coach))
+                        .font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if model.voiceOn && model.coachVoiceIsBasic {
+                    Text(BreathingCoachScript.betterVoiceTip(for: coach))
+                        .font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("breathingBetterVoiceTip")
+                }
+            }
+        }
+    }
+
     /// Light feedback only: a sign when activity is noticed, and nothing at all when it isn't.
     private var activityLine: some View {
         Label(BreathingCopy.detected, systemImage: "waveform")
@@ -2794,6 +2881,10 @@ struct BreathingExerciseView: View {
             .pickerStyle(.segmented)
             .accessibilityIdentifier("breathingPace")
             Text(model.pace.summary).font(.caption).foregroundColor(.secondary)
+
+            Divider()
+
+            coachPicker
 
             Divider()
 
@@ -2857,9 +2948,10 @@ struct BreathingExerciseView: View {
 
     // MARK: Helpers
 
-    /// VoiceOver hears each phase half a second before it starts ("Breathe in, 3 seconds").
+    /// VoiceOver hears each phase half a second before it starts ("Breathe in, 3 seconds"), unless the coach is
+    /// already saying it, so the two voices never talk over each other.
     private func announce(_ cues: [BreathingCue]) {
-        guard let cue = cues.last else { return }
+        guard let cue = cues.last, !model.coachVoiceActive else { return }
         announce(text: cue.announcement)
     }
 
@@ -2869,7 +2961,7 @@ struct BreathingExerciseView: View {
     }
 
     private func finished() {
-        announce(text: "\(BreathingPhase.finished.label). \(BreathingCopy.finishedDetail)")
+        if !model.coachVoiceActive { announce(text: BreathingCoachScript.closingLine) }
         // A calm, finished moment: let it land, then maybe ask. Skipped if closed or restarted.
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)

@@ -9,6 +9,7 @@ import Testing
 import Foundation
 import DeviceCheck
 import CoreGraphics
+import AVFoundation
 @testable import JabeWellnessAI
 
 struct JabeWellnessAITests {
@@ -2495,5 +2496,299 @@ struct BreathingAirflowSessionTests {
             }
             #expect(off.status == .finished && on.status == .finished)
         }
+    }
+}
+
+// MARK: - Breathing coaches on the paced timer (Joel, 2026-12-06)
+// Alex and Jabe came back from round 3 (fix/breathing-voice-round-3) without the holds. They only say the cues
+// the fixed timer already produces (BreathingPlan.cues), plus the closing line. Neither the voice nor the
+// microphone can move the timer.
+
+/// A coach voice that never touches the speaker.
+final class FakeBreathingCoachVoice: BreathingCoachSpeaking {
+    var said: [String] = []
+    var stopCount = 0
+    var used: [BreathingVoiceChoice] = []
+    var basic = false
+    var onSpeakingChange: ((Bool) -> Void)?
+    func use(_ coach: BreathingVoiceChoice) -> Bool { used.append(coach); return basic }
+    func say(_ line: String) { said.append(line); onSpeakingChange?(true) }
+    func stop() { stopCount += 1; onSpeakingChange?(false) }
+}
+
+@MainActor
+struct BreathingCoachTests {
+
+    static func defaults() -> UserDefaults {
+        let name = "BreathingCoachTests-\(UUID().uuidString)"
+        return UserDefaults(suiteName: name) ?? .standard
+    }
+
+    static func make(voice: FakeBreathingCoachVoice, now: FakeBreathingNow,
+                     defaults: UserDefaults? = nil) -> BreathingSessionModel {
+        BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                              route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                              coachVoice: voice, defaults: defaults ?? Self.defaults(), now: { now.date })
+    }
+
+    /// Runs the whole session in 0.1 s ticks and returns the cues of each tick that had any.
+    static func run(_ model: BreathingSessionModel, _ now: FakeBreathingNow) -> [[BreathingCue]] {
+        var dueTicks: [[BreathingCue]] = []
+        model.start()
+        while model.status == .running {
+            now.advance(0.1)
+            let due = model.tick()
+            if !due.isEmpty { dueTicks.append(due) }
+        }
+        return dueTicks
+    }
+
+    @Test func theCoachSaysEveryCueOfTheTimerAndThenTheClosingLine() {
+        for pace in BreathingPace.allCases {
+            let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
+            let model = Self.make(voice: voice, now: now)
+            model.pace = pace
+            model.pickCoach(.alex)
+            let dueTicks = Self.run(model, now)
+            let expected = dueTicks.compactMap(\.last).map(BreathingCoachScript.line(for:))
+                + [BreathingCoachScript.closingLine]
+            #expect(voice.said == expected, "pace \(pace)")
+            #expect(dueTicks.flatMap { $0 } == BreathingPlan(pace: pace).cues, "pace \(pace)")
+        }
+    }
+
+    @Test func noCoachLineTeachesAHold() {
+        for pace in BreathingPace.allCases {
+            let lines = BreathingPlan(pace: pace).cues.map(BreathingCoachScript.line(for:))
+                + [BreathingCoachScript.closingLine]
+            for line in lines {
+                #expect(!line.lowercased().contains("hold"), "\(line)")
+            }
+        }
+    }
+
+    @Test func coachWordsFollowTheBreathingWordingRules() {
+        var all = BreathingCoachScript.all
+        all += BreathingVoiceChoice.allCases.flatMap {
+            [$0.coachName, $0.voiceDescription, BreathingCoachScript.betterVoiceTip(for: $0),
+             BreathingCoachScript.voiceOffWithMicrophone(for: $0)]
+        }
+        for pace in BreathingPace.allCases {
+            all += BreathingPlan(pace: pace).cues.map(BreathingCoachScript.line(for:))
+        }
+        for text in all {
+            for word in BreathingCopyTests.banned {
+                #expect(!text.lowercased().contains(word), "\"\(word)\" in: \(text)")
+            }
+        }
+    }
+
+    /// The first in and out say how long; after that the coach keeps it short, so the voice is done well
+    /// before the next cue.
+    @Test func theFirstCycleSaysTheLengthAndLaterCyclesKeepItShort() {
+        let cues = BreathingPlan(pace: .standard).cues
+        #expect(BreathingCoachScript.line(for: cues[0]) == "Breathe in, 3 seconds")
+        #expect(BreathingCoachScript.line(for: cues[1]) == "Breathe out, 3 seconds")
+        #expect(BreathingCoachScript.line(for: cues[2]) == "Breathe in")
+        #expect(BreathingCoachScript.line(for: cues[3]) == "Breathe out")
+        let natural = BreathingPlan(pace: .natural).cues
+        #expect(natural.map(BreathingCoachScript.line(for:)) == ["Breathe naturally, at your own pace"])
+    }
+
+    @Test func theVoiceNeverMovesTheTimer() {
+        let silentNow = FakeBreathingNow(), coachedNow = FakeBreathingNow()
+        let silent = Self.make(voice: FakeBreathingCoachVoice(), now: silentNow)
+        let coached = Self.make(voice: FakeBreathingCoachVoice(), now: coachedNow)
+        coached.pickCoach(.jabe)
+        silent.start(); coached.start()
+        while silent.status == .running {
+            silentNow.advance(0.1); coachedNow.advance(0.1)
+            let a = silent.tick(), b = coached.tick()
+            #expect(a == b)
+            #expect(silent.phase == coached.phase)
+            #expect(silent.elapsed == coached.elapsed)
+        }
+        #expect(coached.status == .finished)
+    }
+
+    /// Same rule as the cue sound: with detection on, the speaker stays quiet so it can never feed the microphone.
+    @Test func withDetectionOnTheCoachIsSilentAndTheTimerRunsTheSame() {
+        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
+        let model = Self.make(voice: voice, now: now)
+        model.pickCoach(.alex)
+        model.setMicAssist(true)
+        #expect(model.micAssistOn)
+        #expect(!model.coachVoiceActive)
+        let dueTicks = Self.run(model, now)
+        #expect(voice.said.isEmpty)
+        #expect(dueTicks.flatMap { $0 } == BreathingPlan(pace: .standard).cues)
+    }
+
+    @Test func noCoachOrVoiceOffMeansSilence() {
+        let noCoach = FakeBreathingCoachVoice(), nowA = FakeBreathingNow()
+        _ = Self.run(Self.make(voice: noCoach, now: nowA), nowA)
+        #expect(noCoach.said.isEmpty)
+
+        let muted = FakeBreathingCoachVoice(), nowB = FakeBreathingNow()
+        let model = Self.make(voice: muted, now: nowB)
+        model.pickCoach(.alex)
+        model.voiceOn = false
+        _ = Self.run(model, nowB)
+        #expect(muted.said.isEmpty)
+    }
+
+    @Test func pauseEndAndVoiceOffCutTheVoiceAtOnce() {
+        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
+        let model = Self.make(voice: voice, now: now)
+        model.pickCoach(.alex)
+        model.start()
+        now.advance(2.6); _ = model.tick()
+        #expect(voice.said == ["Breathe in, 3 seconds"])
+        #expect(model.coachSpeaking)
+        let stopsBefore = voice.stopCount
+        model.pause()
+        #expect(voice.stopCount == stopsBefore + 1)
+        #expect(!model.coachSpeaking)
+        model.resume()
+        model.voiceOn = false
+        #expect(voice.stopCount == stopsBefore + 2)
+        model.end()
+        #expect(voice.stopCount == stopsBefore + 3)
+    }
+
+    /// Pick first (Joel, 2026-11-21): nothing is preselected on a visit; last visit's coach is only a hint.
+    @Test func nothingIsPreselectedAndThePickIsRemembered() {
+        let store = Self.defaults()
+        store.set("alex", forKey: BreathingVoiceChoice.storageKey)
+        let voice = FakeBreathingCoachVoice()
+        let model = Self.make(voice: voice, now: FakeBreathingNow(), defaults: store)
+        #expect(model.coach == nil)
+        #expect(model.lastCoach == .alex)
+        model.pickCoach(.jabe)
+        #expect(model.coach == .jabe)
+        #expect(voice.used == [.jabe])
+        #expect(store.string(forKey: BreathingVoiceChoice.storageKey) == "jabe")
+        model.pickCoach(.jabe)                                              // tap again: no coach
+        #expect(model.coach == nil)
+        #expect(store.string(forKey: BreathingVoiceChoice.storageKey) == "jabe")   // the hint stays
+    }
+
+    @Test func theCoachCannotBeChangedDuringASession() {
+        let model = Self.make(voice: FakeBreathingCoachVoice(), now: FakeBreathingNow())
+        model.pickCoach(.alex)
+        model.start()
+        model.pickCoach(.jabe)
+        #expect(model.coach == .alex)
+    }
+
+    @Test func aSavedMenValueIsJabe() {
+        #expect(BreathingVoiceChoice.storageKey == "breathingVoiceGender")
+        #expect(BreathingVoiceChoice.saved("alex") == .alex)
+        #expect(BreathingVoiceChoice.saved("jabe") == .jabe)
+        #expect(BreathingVoiceChoice.saved("men") == .jabe)
+        #expect(BreathingVoiceChoice.saved(nil) == nil)
+        #expect(BreathingVoiceChoice.saved("nonsense") == nil)
+    }
+
+    @Test func aBasicVoiceShowsTheTip() {
+        let voice = FakeBreathingCoachVoice()
+        voice.basic = true
+        let model = Self.make(voice: voice, now: FakeBreathingNow())
+        model.pickCoach(.jabe)
+        #expect(model.coachVoiceIsBasic)
+        voice.basic = false
+        model.pickCoach(.alex)
+        #expect(!model.coachVoiceIsBasic)
+    }
+}
+
+/// Ported from round 3 (fix/breathing-voice-round-3) unchanged: which installed voice each coach uses.
+struct BreathingVoicePickerTests {
+
+    private func voice(_ name: String, gender: AVSpeechSynthesisVoiceGender, quality: AVSpeechSynthesisVoiceQuality = .default,
+                       language: String = "en-US", legacy: Bool = false, eloquence: Bool = false, superCompact: Bool = false,
+                       novelty: Bool = false, personal: Bool = false) -> BreathingVoiceCandidate {
+        let id = legacy ? "com.apple.speech.synthesis.voice.\(name)"
+            : eloquence ? "com.apple.eloquence.\(language).\(name)"
+            : superCompact ? "com.apple.voice.super-compact.\(language).\(name)"
+            : "com.apple.voice.compact.\(language).\(name)"
+        return BreathingVoiceCandidate(identifier: id, name: name, language: language, gender: gender,
+                                       quality: quality, isNovelty: novelty, isPersonal: personal)
+    }
+
+    private var stockSet: [BreathingVoiceCandidate] {
+        [voice("Samantha", gender: .female, superCompact: true),
+         voice("Fred", gender: .male, legacy: true),
+         voice("Junior", gender: .unspecified, legacy: true), voice("Kathy", gender: .unspecified, legacy: true),
+         voice("Ralph", gender: .unspecified, legacy: true),
+         voice("Daniel", gender: .male, language: "en-GB", superCompact: true),
+         voice("Karen", gender: .female, language: "en-AU", superCompact: true),
+         voice("Moira", gender: .female, language: "en-IE", superCompact: true),
+         voice("Rishi", gender: .male, language: "en-IN", superCompact: true),
+         voice("Tessa", gender: .female, language: "en-ZA", superCompact: true)]
+    }
+
+    @Test func jabeOnAStockPhoneIsNotTheOldFredVoice() {
+        #expect(BreathingVoicePicker.pick(.jabe, from: stockSet)?.name == "Daniel")
+        #expect(BreathingVoicePicker.pick(.alex, from: stockSet)?.name == "Samantha")
+    }
+
+    @Test func eloquenceVoicesComeAfterEveryCurrentVoice() {
+        let reed  = voice("Reed (English (US))", gender: .male, eloquence: true)
+        let aaron = voice("Aaron", gender: .male)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [reed, aaron])?.name == "Aaron")
+        let flo = voice("Flo (English (US))", gender: .female, eloquence: true)
+        let samantha = voice("Samantha", gender: .female, superCompact: true)
+        #expect(BreathingVoicePicker.pick(.alex, from: [flo, samantha])?.name == "Samantha")
+    }
+
+    @Test func aCurrentUSVoiceIsKeptBeforeAnotherAccentForAlex() {
+        let samantha = voice("Samantha", gender: .female, superCompact: true)
+        let kate     = voice("Kate (Premium)", gender: .female, quality: .premium, language: "en-GB")
+        #expect(BreathingVoicePicker.pick(.alex, from: [kate, samantha])?.name == "Samantha")
+        #expect(BreathingVoicePicker.pick(.alex, from: [voice("Amélie", gender: .female, language: "fr-FR")]) == nil)
+    }
+
+    @Test func jabeTakesTheHighestQualityVoiceBeforeAUSAccent() {
+        let aaron  = voice("Aaron", gender: .male)
+        let jamie  = voice("Jamie (Premium)", gender: .male, quality: .premium, language: "en-GB")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [aaron, jamie])?.name == "Jamie (Premium)")
+        let fred = voice("Fred", gender: .male, quality: .premium, legacy: true)
+        let daniel = voice("Daniel (Enhanced)", gender: .male, quality: .enhanced, language: "en-GB")
+        #expect(BreathingVoicePicker.pick(.jabe, from: [fred, daniel])?.name == "Daniel (Enhanced)")
+    }
+
+    @Test func neverANoveltyPersonalOrChildVoice() {
+        #expect(BreathingVoicePicker.pick(.alex, from: [
+            voice("Bubbles", gender: .female, quality: .premium, novelty: true),
+            voice("Me", gender: .female, quality: .premium, personal: true)]) == nil)
+        #expect(BreathingVoicePicker.pick(.jabe, from: [voice("Junior", gender: .male)]) == nil)
+    }
+
+    @Test func aBasicVoiceIsReportedAndEnhancedOrPremiumIsNot() {
+        #expect(BreathingVoicePicker.isBasic(nil))
+        #expect(BreathingVoicePicker.isBasic(voice("Samantha", gender: .female, superCompact: true)))
+        #expect(!BreathingVoicePicker.isBasic(voice("Ava (Enhanced)", gender: .female, quality: .enhanced)))
+        #expect(!BreathingVoicePicker.isBasic(voice("Zoe (Premium)", gender: .female, quality: .premium)))
+    }
+}
+
+/// Ported from round 3 unchanged: the portrait glow while a coach speaks.
+struct AlexPortraitGlowTests {
+    @Test func glowIsSettledWhenTheCoachIsNotSpeaking() {
+        for time in [0.0, 0.4, 1.3, 97.2] {
+            #expect(AlexPortraitGlow.level(speaking: false, reduceMotion: false, time: time) == 0)
+            #expect(AlexPortraitGlow.level(speaking: false, reduceMotion: true, time: time) == 0)
+        }
+    }
+
+    @Test func reduceMotionGivesAStaticGlowWhileSpeaking() {
+        let levels = [0.0, 0.5, 1.7, 42.0].map { AlexPortraitGlow.level(speaking: true, reduceMotion: true, time: $0) }
+        #expect(Set(levels).count == 1)
+        #expect(levels[0] == AlexPortraitGlow.staticSpeakingLevel)
+    }
+
+    @Test func brokenTimeFallsBackToTheStaticGlow() {
+        #expect(AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: .nan) == AlexPortraitGlow.staticSpeakingLevel)
     }
 }
