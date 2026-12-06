@@ -273,6 +273,70 @@ final class JabeWellnessAIUITests: XCTestCase {
         XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
     }
 
+    // The coaches (2026-12-06): nothing preselected, pick Alex, the timer runs with her bar on screen and the
+    // Voice switch mutes her without stopping the timer. Then the same with Jabe. No chat message is sent.
+    func testBreathingCoachesSpeakOnThePacedTimer() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["breathingPickCoachQuestion"].exists, "The coach choice is on the setup screen")
+        XCTAssertFalse(app.switches["breathingVoiceToggle"].exists, "Nothing is preselected")
+        attach(app, "coach-1-setup-no-pick")
+
+        app.buttons["breathingPickAlex"].tap()
+        let voiceSwitch = app.switches["breathingVoiceToggle"].firstMatch
+        XCTAssertTrue(voiceSwitch.waitForExistence(timeout: 5))
+        app.swipeUp()
+        attach(app, "coach-2-alex-picked")
+
+        app.buttons["breathingStart"].tap()
+        let circle = app.otherElements["breathingCircle"]
+        XCTAssertTrue(app.otherElements["breathingCoachBar"].waitForExistence(timeout: 5), "Alex's bar shows while running")
+        XCTAssertTrue(waitForValue(circle, "Breathe in, 2 seconds left", timeout: 10))
+        attach(app, "coach-3-alex-running")
+
+        // The setup card's switch is gone while a session runs; the coach bar has its own with the same id.
+        // Look it up again now instead of reusing the setup-card element.
+        let runningVoice = app.switches["breathingVoiceToggle"].firstMatch
+        XCTAssertTrue(runningVoice.waitForExistence(timeout: 5), "The coach bar's Voice switch is on screen while running")
+        // Tap the switch itself (its right end); a tap on the middle of the row lands on the label.
+        runningVoice.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertEqual(runningVoice.value as? String, "0", "The Voice switch turns the coach off")
+        XCTAssertTrue(waitForValue(circle, "Breathe out, 2 seconds left", timeout: 8), "Muting never stops the timer")
+        attach(app, "coach-4-alex-muted")
+        runningVoice.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()   // back on (remembered)
+        XCTAssertEqual(runningVoice.value as? String, "1")
+
+        app.buttons["breathingEnd"].tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
+        app.buttons["breathingPickJabe"].tap()
+        app.buttons["breathingStart"].tap()
+        XCTAssertTrue(waitForValue(circle, "Breathe in, 2 seconds left", timeout: 10))
+        attach(app, "coach-5-jabe-running")
+        app.buttons["breathingEnd"].tap()
+
+        // With detection on, the coach stays quiet and the bar says so; the timer runs the same.
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
+        app.switches["breathingMicToggle"].firstMatch.tap()
+        let proceed = app.buttons["breathingMicContinue"]
+        if proceed.waitForExistence(timeout: 3) {
+            proceed.tap()
+            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+            if allow.waitForExistence(timeout: 5) { allow.tap() }
+        }
+        app.buttons["breathingStart"].tap()
+        XCTAssertTrue(waitForValue(circle, "Breathe in, 2 seconds left", timeout: 10))
+        attach(app, "coach-6-jabe-mic-on")
+        app.buttons["breathingEnd"].tap()
+    }
+
     private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
