@@ -2627,8 +2627,6 @@ struct BreathingExerciseView: View {
 
                     // The picked coach (BreathingCoach.swift) speaks the timer's cues; the portrait glows while
                     // a line plays. The Voice switch mutes or unmutes without stopping the timer.
-                    if let coach = model.coach, inSession || model.status == .finished { coachBar(coach) }
-
                     breathingCircle
 
                     if inSession {
@@ -2657,6 +2655,13 @@ struct BreathingExerciseView: View {
                         .accessibilityIdentifier("breathingSafety")
                 }
                 .padding(24)
+            }
+            // The coach bar is pinned under the navigation bar, outside the scroll view, so a scrolled
+            // screen can never slide it under Done.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let coach = model.coach, inSession || model.status == .finished {
+                    coachBar(coach).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 4)
+                }
             }
             .navigationTitle("Breathing")
             .navigationBarTitleDisplayMode(.inline)
