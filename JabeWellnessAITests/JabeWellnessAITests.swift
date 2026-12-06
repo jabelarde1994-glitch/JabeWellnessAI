@@ -1892,6 +1892,44 @@ struct BreathingActivityDetectorTests {
         #expect(!detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
     }
 
+    /// Joel's device test, 2026-12-06 (screen recording 08-32-46): breathing in and straight out again kept the
+    /// sound above the quiet level from one phase into the next, and the sign stayed off for whole phases
+    /// (out 3 and 2 of cycle 1, all of in 2, most of the Natural stretch from 1:56). The old rule asked for a NEW
+    /// rise in each phase, and continuous breathing never falls back below the threshold to rise again.
+    @Test func continuousBreathingIsActivityInEveryPhase() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 12, riseAt: 3.2) { detector.add(p) }   // quiet lead-in, then no pause
+        #expect(detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+        #expect(detector.activityDetected(in: BreathingWindow(start: 6, end: 9)))
+        #expect(detector.activityDetected(in: BreathingWindow(start: 9, end: 12)))
+    }
+
+    @Test func continuousBreathingIsActivityInEveryNaturalStretch() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 11, riseAt: 4) { detector.add(p) }
+        #expect(detector.activityDetected(in: BreathingWindow(start: 3, end: 7)))
+        #expect(detector.activityDetected(in: BreathingWindow(start: 7, end: 11)))
+    }
+
+    /// A single 50 ms click (a tap on the phone, a knock) is not breathing: the sound must last a little.
+    @Test func aSingleClickIsNotBreathingActivity() {
+        var clicked = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 6) {
+            clicked.add(abs(p.t - 4) < 0.01 ? Self.point(p.t, 0.05) : p)
+        }
+        #expect(!clicked.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+    }
+
+    /// Sound from the end of the previous phase only counts for that phase: the new phase needs its own.
+    @Test func soundThatEndsBeforeThePhaseDoesNotCountForIt() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 9) {
+            detector.add(p.t >= 4 && p.t < 6 ? Self.point(p.t, 0.05) : p)
+        }
+        #expect(detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 6, end: 9)))
+    }
+
     @Test func oldValuesAreDropped() {
         var detector = BreathingActivityDetector(leadInSeconds: 3)
         for p in Self.points(from: 0, to: 60) { detector.add(p) }
@@ -2110,9 +2148,13 @@ struct BreathingSessionModelTests {
         #expect(!model.activityDetected)                                     // nothing yet, and no complaint
         feed(seconds: 1, envelope: 0.05)                                     // breathing sound
         #expect(model.activityDetected)
-        feed(seconds: 1.2, envelope: 0.05)                                   // into "Breathe out", still loud
+        feed(seconds: 1.0, envelope: 0.05)                                   // into "Breathe out", still loud
         #expect(model.phase == .breatheOut(1))
-        #expect(!model.activityDetected)                                     // carry-over is not a new breath
+        #expect(!model.activityDetected)                                     // each phase starts clear
+        // Joel, 2026-12-06: breathing straight on from in to out is still breathing, so the sign comes back.
+        feed(seconds: 0.5, envelope: 0.05)
+        #expect(model.phase == .breatheOut(1))
+        #expect(model.activityDetected)
         model.pause()
         #expect(!model.activityDetected)
     }

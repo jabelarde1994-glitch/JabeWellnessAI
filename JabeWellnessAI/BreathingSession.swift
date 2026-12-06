@@ -12,8 +12,10 @@
 // clock (BreathingPlan.phase(at:)), and the clock only moves with Start, Pause, Resume and End.
 //
 // Sound is turned into one loudness number per 50 ms on the audio thread (MicBreathMicrophone) and dropped;
-// only the last few seconds of those numbers are kept in memory, and nothing is saved or sent. The rise test
-// is the spike's MicBreathOnset (validated on device, docs/agent-logs/2026-11-30-microphone-breath-spike.md).
+// only the last few seconds of those numbers are kept in memory, and nothing is saved or sent. The quiet level
+// and the 1.2× threshold are the spike's MicBreathOnset (validated on device for timing,
+// docs/agent-logs/2026-11-30-microphone-breath-spike.md); the sign itself asks for sustained sound, not a new
+// rise (BreathingActivityDetector, 2026-12-06).
 //
 // Wording rules (pinned by BreathingCopyTests): no deep or forced breathing, no holds, no scores or sound
 // numbers, no inhale/exhale claims about what the microphone heard, never say a breath was wrong or missed,
@@ -291,13 +293,22 @@ nonisolated struct BreathingDisplay: Equatable, Sendable {
 
 // MARK: Activity detector
 
-/// Looks for a rise in sound above the lead-in's quiet level, with the spike's MicBreathOnset rule. It only
-/// answers "was there breathing activity in this stretch?"; it never says what kind of breath it was.
+/// Looks for sound above the lead-in's quiet level (the spike's MicBreathOnset baseline and 1.2× threshold). It
+/// only answers "was there breathing activity in this stretch?"; it never says what kind of breath it was.
+///
+/// Joel's device test, 2026-12-06: this used to ask for a NEW rise in each phase (MicBreathOnset.onset, which
+/// times the start of a breath for the spike). Breathing in and straight out again keeps the sound above the
+/// threshold from one phase into the next, so there was no new rise and the sign stayed off while he breathed.
+/// Now any stretch of sound above the threshold that lasts `sustainSeconds` inside the phase counts.
 nonisolated struct BreathingActivityDetector: Sendable {
     typealias Point = MicBreathEnvelopeFollower.Point
 
     /// How much recent sound is kept in memory (as 50 ms numbers, never sound).
     static let keepSeconds = 10.0
+    /// How long the sound must stay above the threshold to count: 6 values of 50 ms. A breath lasts seconds;
+    /// a tap on the phone or a knock lasts one or two values.
+    static let sustainSeconds = 0.3
+    static var sustainCount: Int { Int((sustainSeconds / MicBreathEnvelope.windowSeconds).rounded()) }
 
     let leadInSeconds: Double
     private var leadIn: [Point] = []
@@ -321,8 +332,18 @@ nonisolated struct BreathingActivityDetector: Sendable {
         if let first = recent.first, first.t < cutoff { recent.removeAll { $0.t < cutoff } }
     }
 
+    /// True when, inside the window, the sound stayed above `MicBreathOnset.thresholdMultiple` times the quiet
+    /// level for `sustainCount` 50 ms values in a row. Strictly above, so a lead-in of pure digital silence
+    /// (level 0) does not light the sign for more silence.
     func activityDetected(in window: BreathingWindow) -> Bool {
-        MicBreathOnset.onset(of: recent, from: window.start, to: window.end, baseline: baseline) != nil
+        guard let baseline, baseline.isFinite else { return false }
+        let threshold = baseline * MicBreathOnset.thresholdMultiple
+        var run = 0
+        for point in recent where point.t >= window.start && point.t < window.end {
+            run = point.envelope.isFinite && point.envelope > threshold ? run + 1 : 0
+            if run >= Self.sustainCount { return true }
+        }
+        return false
     }
 }
 
