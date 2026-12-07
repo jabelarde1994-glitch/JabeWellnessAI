@@ -1938,6 +1938,192 @@ struct BreathingActivityDetectorTests {
         #expect(detector.keptCount <= Int(BreathingActivityDetector.keepSeconds / 0.05) + 1)
         #expect(detector.baseline != nil)                                   // the lead-in level is kept
     }
+
+    // MARK: Silent but noisy rooms (Joel's iPhone 11 test, 2026-12-07)
+    // "Breathing activity detected" lit up while Joel was not breathing. Steady room noise does not do it (white,
+    // or a fan's low hum: checked, zero phases lit). What does: real room noise is not steady. Its level wanders
+    // by a dB or two over a few seconds (a fan, traffic, ventilation), and the quiet level is learned from only the
+    // 3 s lead-in. The old rule, 1.2 times that level (+1.6 dB, too small to hear), sits inside the room's own
+    // wander, so the room alone crossed it for 0.3 s in many phases. These run audio-like samples through the
+    // app's own loudness follower (MicBreathEnvelopeFollower), with no breathing in them at all.
+
+    /// Every phase window of 2 minutes at `pace` (natural: 4 s stretches), after the 3 s lead-in.
+    static func windows(for pace: BreathingPace, seconds: Double = 120) -> [BreathingWindow] {
+        let size = pace.phaseSeconds ?? BreathingPlan.naturalWindowSeconds
+        return stride(from: 3.0, to: 3 + seconds - 1e-9, by: size).map { BreathingWindow(start: $0, end: $0 + size) }
+    }
+
+    /// How many of `pace`'s windows the detector lights for `samples`. Each window is judged when its sound has
+    /// arrived, as in the app (the detector keeps only the last 10 s).
+    static func litWindows(_ samples: [Float], _ pace: BreathingPace) -> Int {
+        var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+        // The model skips the microphone's first 0.25 s (BreathingSessionModel.micWarmupSeconds); so do we.
+        let points = follower.add(samples, startingAt: 0).filter { $0.t >= 0.25 }
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        var next = 0
+        var lit = 0
+        for window in windows(for: pace) {
+            while next < points.count, points[next].t < window.end {
+                detector.add(points[next])
+                next += 1
+            }
+            if detector.activityDetected(in: window) { lit += 1 }
+        }
+        return lit
+    }
+
+    /// A fan or air conditioner whose hum slowly rises and falls by 2 dB every 7 s, and the 3 s lead-in happens to
+    /// fall in its quiet moment. Before the fix: most phases lit with nobody breathing.
+    @Test func aSlowlyCyclingFanIsNotBreathingActivityAtAnyPace() {
+        let samples = RoomNoise.cyclingFan(seconds: 124, seed: 1)
+        for pace in BreathingPace.allCases {
+            #expect(Self.litWindows(samples, pace) == 0, "\(pace)")
+        }
+    }
+
+    /// Ordinary room sound whose level wanders by about 1.5 dB (ventilation, distant traffic): never breathing.
+    @Test func roomSoundThatWandersGentlyIsNotBreathingActivityAtAnyPace() {
+        for seed in [UInt64(1), 2, 3] {
+            let samples = RoomNoise.wandering(seconds: 124, sigmaDB: 1.5, seed: seed)
+            for pace in BreathingPace.allCases {
+                #expect(Self.litWindows(samples, pace) == 0, "\(pace), seed \(seed)")
+            }
+        }
+    }
+
+    /// A busier room, wandering by about 2 dB, so swings of 4 to 6 dB happen. The old rule lit 22 to 36 phases out
+    /// of 30 or 40. 2x is not a cure for a room that gets that much louder on its own: it still lit up to 4 of 40
+    /// (one of three seeds; none for the other two). The test pins "rare": at most 1 phase in 10, at every pace.
+    @Test func aBusierRoomRarelyLightsTheSign() {
+        for seed in [UInt64(1), 2, 3] {
+            let samples = RoomNoise.wandering(seconds: 124, sigmaDB: 2, seed: seed)
+            for pace in BreathingPace.allCases {
+                let lit = Self.litWindows(samples, pace), total = Self.windows(for: pace).count
+                #expect(lit * 10 <= total, "\(pace), seed \(seed): \(lit) of \(total)")
+            }
+        }
+    }
+
+    /// The fix must not lose real breathing: a breath sound 3 times the room's level (about +10 dB, a soft breath
+    /// near the phone) for 1.5 s of each phase, over the same wandering room, is found in every phase.
+    @Test func breathingOverAWanderingRoomIsStillFoundInEveryPhase() {
+        for pace in BreathingPace.allCases {
+            let windows = Self.windows(for: pace)
+            let breaths = windows.map { ($0.start + 0.5, $0.start + 2.0) }
+            let samples = RoomNoise.wandering(seconds: 124, sigmaDB: 2, seed: 7, breaths: breaths, breathGain: 3)
+            #expect(Self.litWindows(samples, pace) == windows.count, "\(pace)")
+        }
+    }
+
+    /// A lead-in of pure digital silence (level 0) would make ANY later sound count. The quiet level has a floor,
+    /// so faint room hiss after a silent lead-in is not breathing.
+    @Test func faintHissAfterASilentLeadInIsNotBreathingActivity() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 3) { detector.add(Self.point(p.t, 0)) }
+        for p in Self.points(from: 3, to: 9) { detector.add(Self.point(p.t, 0.0002)) }
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 3, end: 6)))
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 6, end: 9)))
+    }
+
+    /// Joel's test of 5756859, 2026-12-07: the sign stayed on even when he was not breathing. Once a phase had
+    /// heard breathing, the sign stayed lit to the end of that phase. Now the sign follows the sound: it goes off
+    /// within `holdSeconds` of the breathing stopping, even mid-phase. The phase still counts as having had
+    /// breathing (for the not-detected message).
+    @Test func theSignGoesOffSoonAfterBreathingStopsMidPhase() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in Self.points(from: 0, to: 6) {
+            detector.add(p.t >= 3.2 && p.t < 4.2 ? Self.point(p.t, 0.05) : p)    // a breath from 3.2 s to 4.2 s
+        }
+        let window = BreathingWindow(start: 3, end: 6)
+        #expect(detector.isActive(in: window, at: 4.2))                              // just after the breath
+        #expect(!detector.isActive(in: window, at: 4.2 + BreathingActivityDetector.holdSeconds + 0.1))
+        #expect(!detector.isActive(in: window, at: 5.9))
+        #expect(detector.activityDetected(in: window))                               // the phase had breathing
+        #expect(BreathingActivityDetector.holdSeconds <= 1)
+    }
+
+    /// A steady sound (a fan, a fridge) from the lead-in on is the quiet level itself: the sign never lights.
+    @Test func steadyNoiseNeverLightsTheSign() {
+        var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+        var generator = RoomNoise.Generator(state: 11)
+        let samples = (0..<Int(30 * RoomNoise.sampleRate)).map { _ in Float(generator.normal() * 0.003) }
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in follower.add(samples, startingAt: 0) where p.t >= 0.25 {
+            detector.add(p)
+            let window = BreathingWindow(start: 3 + ((p.t - 3) / 3).rounded(.down) * 3,
+                                         end: 6 + ((p.t - 3) / 3).rounded(.down) * 3)
+            if p.t >= 3 { #expect(!detector.isActive(in: window, at: p.t), "at \(p.t)") }
+        }
+    }
+
+    /// Breathing only: the spike keeps its own 1.2x rule for timing breaths (MicBreathOnset).
+    @Test func breathingUsesTwiceTheQuietLevelAndTheSpikeKeepsItsOwnRule() {
+        #expect(BreathingActivityDetector.thresholdMultiple == 2)
+        #expect(MicBreathOnset.thresholdMultiple == 1.2)
+    }
+}
+
+/// Audio-like samples for a room with nobody breathing, made from a fixed seed so every run is the same.
+nonisolated enum RoomNoise {
+    static let sampleRate = 8_000.0
+
+    /// SplitMix64: small, fast and the same on every machine.
+    struct Generator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+        mutating func uniform() -> Double { Double(next() >> 11) / Double(UInt64(1) << 53) }
+        /// Standard normal (Box-Muller).
+        mutating func normal() -> Double {
+            let u = max(uniform(), 1e-12), v = uniform()
+            return (-2 * log(u)).squareRoot() * cos(2 * Double.pi * v)
+        }
+    }
+
+    /// Hiss at 0.001 (about -60 dB, the iPhone 11's quiet level in the spike) times a level that rises and falls by
+    /// 2 dB every 7 s, starting at its quietest.
+    static func cyclingFan(seconds: Double, seed: UInt64) -> [Float] {
+        var generator = Generator(state: seed)
+        let count = Int(seconds * sampleRate)
+        return (0..<count).map { i in
+            let t = Double(i) / sampleRate
+            let gain = pow(10, -2 * cos(2 * Double.pi * t / 7) / 20)
+            return Float(generator.normal() * 0.001 * gain)
+        }
+    }
+
+    /// Hiss at 0.001 whose level in dB wanders at random (spread `sigmaDB`, changing over about a second). In each
+    /// (start, end) of `breaths` a breath-like sound `breathGain` times 0.001 is added.
+    static func wandering(seconds: Double, sigmaDB: Double, seed: UInt64,
+                          breaths: [(Double, Double)] = [], breathGain: Double = 0) -> [Float] {
+        var generator = Generator(state: seed)
+        let count = Int(seconds * sampleRate)
+        let block = Int(sampleRate / 100)                                   // the level moves every 10 ms
+        let step = 0.01, tau = 1.0
+        let keep = exp(-step / tau), push = sigmaDB * (1 - keep * keep).squareRoot()
+        var levelDB = 0.0
+        var samples = [Float]()
+        samples.reserveCapacity(count)
+        var i = 0
+        while i < count {
+            levelDB = keep * levelDB + push * generator.normal()
+            let gain = pow(10, levelDB / 20)
+            for _ in 0..<block where i < count {
+                let t = Double(i) / sampleRate
+                let breathing = breaths.contains { t >= $0.0 && t < $0.1 }
+                let room = generator.normal() * 0.001 * gain
+                let breath = breathing ? generator.normal() * 0.001 * breathGain : 0
+                samples.append(Float(room + breath))
+                i += 1
+            }
+        }
+        return samples
+    }
 }
 
 /// A microphone that never touches the hardware.
@@ -2160,6 +2346,217 @@ struct BreathingSessionModelTests {
         model.pause()
         #expect(!model.activityDetected)
     }
+
+    // MARK: "Sorry, your breathing was not detected properly, please try again." (Joel, 2026-12-07)
+    // When: detection on, Standard or Slower, and a whole Breathe in or Breathe out phase passed with the
+    // microphone on and no breathing activity in it. It shows from the end of that phase. It clears the moment
+    // breathing activity is noticed again, and on Pause, End, the end of the session, a new Start, or turning
+    // detection off. Never mid-phase (the phase may still bring a breath), never for Natural (no in and out).
+
+    /// Feeds one 50 ms microphone value per clock step and ticks, as the screen does.
+    static func feeder(_ model: BreathingSessionModel, _ now: FakeBreathingNow) -> (Double, Float) -> Void {
+        var micT = 0.0
+        return { seconds, envelope in
+            var left = seconds
+            while left > 1e-9 {
+                now.advance(0.05)
+                model.receive([Point(t: micT, rms: envelope, envelope: envelope)])
+                micT += 0.05
+                left -= 0.05
+                _ = model.tick()
+            }
+        }
+    }
+
+    @Test func theNotDetectedMessageShowsAfterAPhaseWithNoBreathingAndClearsWhenBreathingIsNoticed() {
+        #expect(BreathingCopy.notDetected == "Sorry, your breathing was not detected properly, please try again.")
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+        model.setMicAssist(true)
+        model.start()
+        let feed = Self.feeder(model, now)
+        feed(3.05, 0.01)                                                     // quiet lead-in
+        #expect(model.phase == .breatheIn(1))
+        #expect(!model.breathNotDetected)
+        feed(2.5, 0.01)                                                      // still inside Breathe in: no message yet
+        #expect(model.phase == .breatheIn(1))
+        #expect(!model.breathNotDetected)
+        feed(0.5, 0.01)                                                      // Breathe in ended with nothing heard
+        #expect(model.phase == .breatheOut(1))
+        #expect(model.breathNotDetected)
+        feed(0.5, 0.05)                                                      // breathing noticed: the message goes
+        #expect(model.activityDetected)
+        #expect(!model.breathNotDetected)
+        feed(2.5, 0.05)                                                      // Breathe out had breathing
+        #expect(model.phase == .breatheIn(2))
+        #expect(!model.breathNotDetected)
+        feed(3, 0.01)                                                        // Breathe in 2: nothing heard
+        #expect(model.phase == .breatheOut(2))
+        #expect(model.breathNotDetected)
+        model.pause()
+        #expect(!model.breathNotDetected)
+    }
+
+    /// Joel, 2026-12-07: the sign must clear when breathing stops, not stay on to the end of the phase. A phase
+    /// that had breathing still brings no message at its end.
+    @Test func theSignClearsWhenBreathingStopsAndThatPhaseBringsNoMessage() {
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+        model.setMicAssist(true)
+        model.start()
+        let feed = Self.feeder(model, now)
+        feed(3.25, 0.01)                                                     // quiet lead-in, into Breathe in 1
+        feed(1, 0.05)                                                        // a breath
+        #expect(model.activityDetected)
+        feed(1.25, 0.01)                                                     // breathing stops, same phase
+        #expect(model.phase == .breatheIn(1))
+        #expect(!model.activityDetected)
+        feed(0.6, 0.01)                                                      // Breathe in 1 ends
+        #expect(model.phase == .breatheOut(1))
+        #expect(!model.breathNotDetected)                                    // it had breathing
+    }
+
+    @Test func theNotDetectedMessageNeverShowsWithDetectionOffOrForNatural() {
+        for (pace, micOn) in [(BreathingPace.standard, false), (.slower, false), (.natural, true), (.natural, false)] {
+            let now = FakeBreathingNow()
+            let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+            model.pace = pace
+            model.setMicAssist(micOn)
+            model.start()
+            let feed = Self.feeder(model, now)
+            while model.status == .running {
+                feed(0.5, 0.01)                                              // nothing but a quiet room
+                #expect(!model.breathNotDetected, "\(pace), mic \(micOn), at \(model.elapsed)")
+            }
+        }
+    }
+
+    @Test func theNotDetectedMessageClearsOnTurningDetectionOffEndFinishAndANewStart() {
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+        model.setMicAssist(true)
+        model.start()
+        var feed = Self.feeder(model, now)
+        feed(6.05, 0.01)
+        #expect(model.breathNotDetected)
+        model.setMicAssist(false)                                            // detection off mid-session
+        #expect(!model.breathNotDetected)
+        model.end()
+        model.setMicAssist(true)
+        model.start()
+        feed = Self.feeder(model, now)
+        feed(6.05, 0.01)
+        #expect(model.breathNotDetected)
+        model.end()                                                          // End
+        #expect(!model.breathNotDetected)
+        model.start()
+        feed = Self.feeder(model, now)
+        while model.status == .running { feed(0.05, 0.01) }                  // a whole silent session
+        #expect(model.status == .finished)
+        #expect(!model.breathNotDetected)                                    // the end stays calm
+        model.start()                                                        // and a new Start begins clear
+        #expect(!model.breathNotDetected)
+    }
+
+    /// A phase the microphone did not hear from its start (Resume mid-phase) is not judged.
+    @Test func aPhaseInterruptedByPauseIsNotJudged() {
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+        model.setMicAssist(true)
+        model.start()
+        let feed = Self.feeder(model, now)
+        feed(4, 0.01)                                                        // into Breathe in 1
+        model.pause()
+        now.advance(5)
+        model.resume()
+        feed(2.05, 0.01)                                                     // Breathe in 1 ends
+        #expect(model.phase == .breatheOut(1))
+        #expect(!model.breathNotDetected)
+        feed(3, 0.01)                                                        // Breathe out 1: heard in full, nothing
+        #expect(model.phase == .breatheIn(2))
+        #expect(model.breathNotDetected)
+    }
+
+    /// The same silent-but-noisy room as BreathingActivityDetectorTests, through a whole session at each pace:
+    /// the sign never lights, and for Standard and Slower the message says the breathing was not detected.
+    @Test func aSilentButNoisyRoomNeverLightsTheSignAtAnyPace() {
+        for pace in BreathingPace.allCases {
+            let now = FakeBreathingNow()
+            let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+            model.pace = pace
+            model.setMicAssist(true)
+            model.start()
+            var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            let points = follower.add(RoomNoise.cyclingFan(seconds: model.plan.totalSeconds + 1, seed: 1), startingAt: 0)
+            var lit = 0
+            var sawMessage = false
+            for point in points where model.status == .running {
+                now.advance(0.05)
+                model.receive([point])
+                _ = model.tick()
+                if model.activityDetected { lit += 1 }
+                if model.breathNotDetected { sawMessage = true }
+            }
+            #expect(model.status == .finished, "\(pace)")
+            #expect(lit == 0, "\(pace): lit for \(lit) ticks with nobody breathing")
+            #expect(sawMessage == (pace != .natural), "\(pace)")
+        }
+    }
+
+    /// Joel, 2026-12-07: the detection change must not touch anything else. Three models on the same clock with
+    /// Alex picked and the voice on: detection off, detection on in a silent-but-noisy room, and detection on with
+    /// loud breathing all the way. The timer and its phases, the cues, the session clock, the circle, the airflow,
+    /// the 3D lungs and the video are identical in all three; the coach says exactly the same in the two
+    /// detection-on models (silent with the microphone on, as before). Only the sign and the message differ.
+    @Test func detectionNeverChangesTheTimerCuesCoachVideoLungsOrFigure() {
+        for pace in BreathingPace.allCases {
+            let nows = [FakeBreathingNow(), FakeBreathingNow(), FakeBreathingNow()]
+            let voices = [FakeBreathingCoachVoice(), FakeBreathingCoachVoice(), FakeBreathingCoachVoice()]
+            let models = (0..<3).map { i in
+                BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                      route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                      coachVoice: voices[i],
+                                      defaults: UserDefaults(suiteName: "detection-invariance-\(UUID().uuidString)") ?? .standard,
+                                      now: { nows[i].date })
+            }
+            for (i, model) in models.enumerated() {
+                model.pace = pace
+                model.pickCoach(.alex)
+                model.setMicAssist(i > 0)
+                model.start()
+            }
+            var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            let room = follower.add(RoomNoise.cyclingFan(seconds: models[0].plan.totalSeconds + 1, seed: 1), startingAt: 0)
+            var step = 0
+            while models[0].status == .running {
+                nows.forEach { $0.advance(0.05) }
+                let t = Double(step + 1) * 0.05
+                if step < room.count { models[1].receive([room[step]]) }
+                models[2].receive([Point(t: t, rms: 0.2, envelope: 0.2)])
+                step += 1
+                let due = models.map { $0.tick() }
+                #expect(due[0] == due[1] && due[1] == due[2], "\(pace) cues at \(t)")
+                for model in models.dropFirst() {
+                    #expect(model.status == models[0].status)
+                    #expect(model.elapsed == models[0].elapsed)
+                    #expect(model.phase == models[0].phase)
+                    #expect(BreathingDisplay(plan: model.plan, elapsed: model.elapsed, reduceMotion: false)
+                            == BreathingDisplay(plan: models[0].plan, elapsed: models[0].elapsed, reduceMotion: false))
+                    #expect(model.airflow(reduceMotion: false) == models[0].airflow(reduceMotion: false))
+                    #expect(model.lungsAir(reduceMotion: false) == models[0].lungsAir(reduceMotion: false))
+                    #expect(BreathingFigure.videoTime(plan: model.plan, elapsed: model.elapsed)
+                            == BreathingFigure.videoTime(plan: models[0].plan, elapsed: models[0].elapsed))
+                    #expect(BreathingFigure.videoPlays(plan: model.plan, elapsed: model.elapsed,
+                                                       running: model.status == .running, reduceMotion: false)
+                            == BreathingFigure.videoPlays(plan: models[0].plan, elapsed: models[0].elapsed,
+                                                          running: models[0].status == .running, reduceMotion: false))
+                }
+            }
+            #expect(models.allSatisfy { $0.status == .finished }, "\(pace)")
+            #expect(voices[1].said == voices[2].said, "\(pace): the coach")
+            #expect(!voices[0].said.isEmpty, "\(pace): with detection off the coach speaks the cues")
+        }
+    }
 }
 
 struct BreathingCopyTests {
@@ -2189,6 +2586,19 @@ struct BreathingCopyTests {
         #expect(BreathingCopy.explainerBody.contains("never saved or sent"))
         #expect(BreathingCopy.explainerBody.contains("on your iPhone"))
         #expect(BreathingCopy.detected == "Breathing activity detected")
+    }
+
+    /// Joel, 2026-12-07: the not-detected message is on screen only. It is never a cue, a VoiceOver announcement
+    /// (those are the cues' announcements) or anything the coach says.
+    @Test func theNotDetectedMessageIsNeverACueAnAnnouncementOrACoachLine() {
+        #expect(BreathingCopy.all.contains(BreathingCopy.notDetected))          // so the wording rules check it
+        for pace in BreathingPace.allCases {
+            for cue in BreathingPlan(pace: pace).cues {
+                #expect(!cue.announcement.contains(BreathingCopy.notDetected))
+                #expect(!BreathingCoachScript.line(for: cue).contains(BreathingCopy.notDetected))
+            }
+        }
+        #expect(!BreathingCoachScript.closingLine.contains(BreathingCopy.notDetected))
     }
 }
 

@@ -2875,14 +2875,26 @@ struct BreathingExerciseView: View {
         }
     }
 
-    /// Light feedback only: a sign when activity is noticed, and nothing at all when it isn't.
+    /// Light feedback: a sign when activity is noticed and, after a Breathe in or Breathe out phase with none
+    /// (Joel, 2026-12-07), the not-detected message in the same place. Both are always laid out, so showing one never
+    /// moves Pause and End. The message is on screen only: no VoiceOver announcement is posted for it.
     private var activityLine: some View {
-        Label(BreathingCopy.detected, systemImage: "waveform")
-            .font(.subheadline).foregroundColor(.teal)
-            .opacity(model.activityDetected ? 1 : 0)
-            .accessibilityHidden(!model.activityDetected)
-            .animation(.easeInOut(duration: 0.2), value: model.activityDetected)
-            .accessibilityIdentifier("breathingActivity")
+        ZStack {
+            Text(BreathingCopy.notDetected)
+                .font(.subheadline).foregroundColor(.orange)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .opacity(model.breathNotDetected ? 1 : 0)
+                .accessibilityHidden(!model.breathNotDetected)
+                .accessibilityIdentifier("breathingNotDetected")
+            Label(BreathingCopy.detected, systemImage: "waveform")
+                .font(.subheadline).foregroundColor(.teal)
+                .opacity(model.activityDetected ? 1 : 0)
+                .accessibilityHidden(!model.activityDetected)
+                .accessibilityIdentifier("breathingActivity")
+        }
+        .animation(.easeInOut(duration: 0.2), value: model.activityDetected)
+        .animation(.easeInOut(duration: 0.2), value: model.breathNotDetected)
     }
 
     @ViewBuilder private var controls: some View {

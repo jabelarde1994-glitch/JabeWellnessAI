@@ -293,7 +293,7 @@ nonisolated struct BreathingDisplay: Equatable, Sendable {
 
 // MARK: Activity detector
 
-/// Looks for sound above the lead-in's quiet level (the spike's MicBreathOnset baseline and 1.2× threshold). It
+/// Looks for sound above the lead-in's quiet level (the spike's MicBreathOnset baseline; 2× since 2026-12-07). It
 /// only answers "was there breathing activity in this stretch?"; it never says what kind of breath it was.
 ///
 /// Joel's device test, 2026-12-06: this used to ask for a NEW rise in each phase (MicBreathOnset.onset, which
@@ -309,6 +309,17 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// a tap on the phone or a knock lasts one or two values.
     static let sustainSeconds = 0.3
     static var sustainCount: Int { Int((sustainSeconds / MicBreathEnvelope.windowSeconds).rounded()) }
+
+    /// Joel's iPhone 11 test, 2026-12-07: the sign lit with nobody breathing. The spike's 1.2x (+1.6 dB) is inside
+    /// the ordinary wander of a room's own sound (a cycling fan, traffic), learned from a 3 s lead-in, so the room
+    /// alone crossed it (BreathingActivityDetectorTests: 25 of 40 phases for a cycling fan). Breathing now asks for
+    /// twice the quiet level (+6 dB), which those rooms never reach; a soft breath near the phone does, and the
+    /// spike's own device run found every breath above 2x. Breathing only: MicBreathOnset keeps 1.2x for the spike.
+    static let thresholdMultiple: Float = 2
+
+    /// The lowest quiet level used: -70 dB, the empty end of the spike's meter (the iPhone 11's quiet room was about
+    /// -60 dB). A lead-in of pure digital silence would otherwise make any sound at all count.
+    static let quietFloor: Float = 0.000_316
 
     let leadInSeconds: Double
     private var leadIn: [Point] = []
@@ -332,18 +343,38 @@ nonisolated struct BreathingActivityDetector: Sendable {
         if let first = recent.first, first.t < cutoff { recent.removeAll { $0.t < cutoff } }
     }
 
-    /// True when, inside the window, the sound stayed above `MicBreathOnset.thresholdMultiple` times the quiet
-    /// level for `sustainCount` 50 ms values in a row. Strictly above, so a lead-in of pure digital silence
-    /// (level 0) does not light the sign for more silence.
+    /// True when, inside the window, the sound stayed above `thresholdMultiple` times the quiet level (never less
+    /// than `quietFloor`) for `sustainCount` 50 ms values in a row.
     func activityDetected(in window: BreathingWindow) -> Bool {
         guard let baseline, baseline.isFinite else { return false }
-        let threshold = baseline * MicBreathOnset.thresholdMultiple
+        let threshold = max(baseline, Self.quietFloor) * Self.thresholdMultiple
         var run = 0
         for point in recent where point.t >= window.start && point.t < window.end {
             run = point.envelope.isFinite && point.envelope > threshold ? run + 1 : 0
             if run >= Self.sustainCount { return true }
         }
         return false
+    }
+
+    /// How long the sign stays on after the sound drops back (Joel, 2026-12-07: it must clear when breathing stops).
+    /// Long enough not to flicker in the short dip between breathing in and out, and to cover the microphone's
+    /// buffer delay.
+    static let holdSeconds = 0.5
+
+    /// The sign: true while there is breathing activity NOW, that is a run of `sustainCount` values above the
+    /// threshold inside the window whose last value is no more than `holdSeconds` before `t`. Unlike
+    /// `activityDetected(in:)` (did this phase have any breathing?), it goes off soon after the breathing stops.
+    func isActive(in window: BreathingWindow, at t: Double) -> Bool {
+        guard let baseline, baseline.isFinite, t.isFinite else { return false }
+        let threshold = max(baseline, Self.quietFloor) * Self.thresholdMultiple
+        var run = 0
+        var lastSustained: Double?
+        for point in recent where point.t >= window.start && point.t < window.end {
+            run = point.envelope.isFinite && point.envelope > threshold ? run + 1 : 0
+            if run >= Self.sustainCount { lastSustained = point.t }
+        }
+        guard let lastSustained else { return false }
+        return lastSustained >= t - Self.holdSeconds
     }
 }
 
@@ -367,6 +398,10 @@ nonisolated enum BreathingCopy {
     static let micOn = "Microphone on"
     static let micTurnOff = "Turn off"
     static let detected = "Breathing activity detected"
+    /// Joel's exact words, 2026-12-07. On screen only, under the circle, after a Breathe in or Breathe out phase in
+    /// which detection noticed nothing (BreathingSessionModel.breathNotDetected). Never a cue, never announced, never
+    /// said by the coach. This is Joel's own exception to the older "never say a breath was missed" rule above.
+    static let notDetected = "Sorry, your breathing was not detected properly, please try again."
     static let deniedNotice = "Microphone access is off, so Breathing uses the timer only. You can turn it on in Settings, under Jabe, then Microphone."
     static let unavailableNotice = "The microphone isn't available right now, so Breathing uses the timer only."
     static let openSettings = "Open Settings"
@@ -381,7 +416,7 @@ nonisolated enum BreathingCopy {
     /// Everything the user can read or hear about the breathing and the microphone (BreathingCopyTests).
     static var all: [String] {
         [title, intro, safety, ready, paused, finishedDetail, micToggleTitle, micToggleDetail, explainerTitle,
-         explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, deniedNotice,
+         explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, notDetected, deniedNotice,
          unavailableNotice, openSettings, soundToggleTitle, soundToggleDetail, airflowIn, airflowOut]
     }
 }
@@ -519,6 +554,11 @@ final class BreathingSessionModel: ObservableObject {
     @Published private(set) var elapsed: Double = 0
     @Published private(set) var micActive = false
     @Published private(set) var activityDetected = false
+    /// "Sorry, your breathing was not detected properly, please try again." (BreathingCopy.notDetected). True from
+    /// the end of a Breathe in or Breathe out phase that the microphone heard from its start, with detection on, in
+    /// which no breathing activity was noticed. False again as soon as activity is noticed, and on Pause, End, the
+    /// end of the session, Start, or detection off. Never for Natural (no in and out phases).
+    @Published private(set) var breathNotDetected = false
     @Published private(set) var plan = BreathingPlan(pace: .standard)
     /// The optional cue sound (BreathingSound). Saved on the device as one Bool.
     @Published var soundOn: Bool {
@@ -569,6 +609,8 @@ final class BreathingSessionModel: ObservableObject {
     private var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
     private var lastCueCheck = -Double.infinity
     private var micOffset: Double?
+    /// Session-clock time from which the microphone's values count (its start plus the warm-up); nil while off.
+    private var micHeardFrom: Double?
 
     /// nil means the real microphone, permission, audio route, sound player and coach voice; tests pass fakes.
     init(microphone: BreathingMicrophoneControlling? = nil,
@@ -657,6 +699,7 @@ final class BreathingSessionModel: ObservableObject {
         lastCueCheck = -Double.infinity
         elapsed = 0
         activityDetected = false
+        breathNotDetected = false
         if micNotice == .unavailable { micNotice = nil }
         // A closing line still playing from the last session stops, and the coach hands the audio back before
         // the microphone can take it, so stopping the coach later can never cut the microphone off.
@@ -699,6 +742,7 @@ final class BreathingSessionModel: ObservableObject {
         let t = min(clock.elapsed(at: now()), plan.totalSeconds)
         let due = plan.cues(after: lastCueCheck, through: t)
         lastCueCheck = t
+        let previous = elapsed
         elapsed = t
         // The sound follows the cues; it never changes them. Silent with the microphone on or no headphones.
         if !due.isEmpty, BreathingSound.shouldPlay(soundOn: soundOn, micAssistOn: micAssistOn,
@@ -716,6 +760,7 @@ final class BreathingSessionModel: ObservableObject {
             status = .finished
             if coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }
         } else {
+            judgePhase(endedAfter: previous, at: t)
             refreshActivity()
         }
         return due
@@ -739,7 +784,19 @@ final class BreathingSessionModel: ObservableObject {
             activityDetected = false
             return
         }
-        activityDetected = detector.activityDetected(in: window)
+        activityDetected = detector.isActive(in: window, at: elapsed)
+        if activityDetected { breathNotDetected = false }
+    }
+
+    /// When a Breathe in or Breathe out phase has just ended (it held `previous`, and `t` is past it), shows or
+    /// clears the not-detected message for it. Only phases the microphone heard from their start are judged, so a
+    /// Resume part-way through a phase never brings the message. Natural has no phases to judge. Reads only; it never
+    /// changes the timer.
+    private func judgePhase(endedAfter previous: Double, at t: Double) {
+        guard micActive, plan.pace.phaseSeconds != nil,
+              let window = plan.detectionWindow(at: previous), t >= window.end,
+              let heardFrom = micHeardFrom, heardFrom <= window.start else { return }
+        breathNotDetected = !detector.activityDetected(in: window)
     }
 
     private func startMic() {
@@ -750,6 +807,7 @@ final class BreathingSessionModel: ObservableObject {
                 DispatchQueue.main.async { self?.receive(points) }
             }
             micActive = true
+            micHeardFrom = clock.elapsed(at: now()) + Self.micWarmupSeconds
         } catch {
             micActive = false
             micNotice = .unavailable
@@ -758,6 +816,8 @@ final class BreathingSessionModel: ObservableObject {
 
     private func stopMic() {
         activityDetected = false
+        breathNotDetected = false
+        micHeardFrom = nil
         guard micActive else { return }
         microphone.stop()
         micActive = false
