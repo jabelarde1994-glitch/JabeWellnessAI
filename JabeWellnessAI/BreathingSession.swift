@@ -51,8 +51,8 @@ nonisolated enum BreathingPace: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .standard: return "3 seconds in, 3 seconds out, for about 2 minutes"
-        case .slower:   return "4 seconds in, 4 seconds out, for about 2 minutes"
+        case .standard: return "3 seconds in, 3 seconds out, for about 10 seconds"
+        case .slower:   return "4 seconds in, 4 seconds out, for about 10 seconds"
         case .natural:  return "Breathe at your own pace for 2 minutes, with no in and out cues"
         }
     }
@@ -108,8 +108,12 @@ nonisolated struct BreathingPlan: Equatable, Sendable {
     /// "Get comfortable" before the first breath. With the microphone on, this is also where the room's quiet
     /// level is learned. Same length with or without the microphone.
     static let leadInSeconds = 3.0
-    /// About two minutes of breathing, matching the exercise list's "2 minutes".
-    static let breathingSeconds = 120.0
+    /// Joel, 2026-12-07: Standard and Slower last about 10 seconds of breathing (was 2 minutes). Always whole
+    /// in-and-out breaths, the nearest number to 10 s, so a session never stops halfway through a breath:
+    /// Standard 2 x 6 s = 12 s, Slower 1 x 8 s = 8 s.
+    static let pacedSeconds = 10.0
+    /// Natural keeps its own length: 2 minutes (it has no breaths to count; the 10-second rule is for the paced ones).
+    static let naturalSeconds = 120.0
     /// Each phase is announced this long before it starts.
     static let cueLeadSeconds = 0.5
     /// Natural breathing has no phases, so activity is looked for in 4-second stretches instead.
@@ -123,11 +127,11 @@ nonisolated struct BreathingPlan: Equatable, Sendable {
 
     var cycles: Int? {
         guard let cycle = cycleSeconds else { return nil }
-        return Int((Self.breathingSeconds / cycle).rounded(.down))
+        return max(1, Int((Self.pacedSeconds / cycle).rounded()))
     }
 
     var totalSeconds: Double {
-        guard let cycles, let cycle = cycleSeconds else { return Self.leadInSeconds + Self.breathingSeconds }
+        guard let cycles, let cycle = cycleSeconds else { return Self.leadInSeconds + Self.naturalSeconds }
         return Self.leadInSeconds + Double(cycles) * cycle
     }
 
@@ -170,7 +174,7 @@ nonisolated struct BreathingPlan: Equatable, Sendable {
         return max(1, Int((window.end - max(0, t)).rounded(.up)))
     }
 
-    /// Breathing time left, not counting the lead-in, so it starts at 2:00.
+    /// Breathing time left, not counting the lead-in, so it starts at 0:12 (Standard), 0:08 (Slower) or 2:00 (Natural).
     func secondsLeftInSession(at t: Double) -> Int {
         guard t < totalSeconds else { return 0 }
         return max(1, Int((totalSeconds - max(Self.leadInSeconds, t)).rounded(.up)))
@@ -386,7 +390,7 @@ nonisolated enum BreathingCopy {
     static let safety = "You can stop at any time. If you feel dizzy or light-headed, stop and breathe normally."
     static let ready = "Ready"
     static let paused = "Paused"
-    static let finishedDetail = "You took a couple of minutes for yourself."
+    static let finishedDetail = "You took a moment for yourself."
 
     static let micToggleTitle = "Breathing activity detection"
     static let micToggleDetail = "Optional. Uses the microphone to show a small sign when it notices breathing. The timer is the same either way."

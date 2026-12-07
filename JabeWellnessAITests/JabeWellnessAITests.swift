@@ -1695,11 +1695,15 @@ struct MicBreathPeakLogTests {
 
 struct BreathingPlanTests {
 
-    @Test func standardPaceIsThreeInThreeOutForTwoMinutesAfterAThreeSecondLeadIn() {
+    /// Joel, 2026-12-07: Standard and Slower last about 10 seconds (was 2 minutes), always in whole in-and-out
+    /// breaths so a session never stops halfway through one: the nearest whole number of breaths to 10 s.
+    /// Standard: 2 breaths of 6 s = 12 s. The 3 s "Get comfortable" lead-in stays.
+    @Test func standardPaceIsThreeInThreeOutForAboutTenSecondsAfterAThreeSecondLeadIn() {
         let plan = BreathingPlan(pace: .standard)
         #expect(BreathingPlan.leadInSeconds == 3)
-        #expect(plan.cycles == 20)
-        #expect(plan.totalSeconds == 123)
+        #expect(BreathingPlan.pacedSeconds == 10)
+        #expect(plan.cycles == 2)
+        #expect(plan.totalSeconds == 15)
         #expect(plan.phase(at: 0) == .gettingReady)
         #expect(plan.phase(at: 2.99) == .gettingReady)
         #expect(plan.phase(at: 3) == .breatheIn(1))
@@ -1707,25 +1711,35 @@ struct BreathingPlanTests {
         #expect(plan.phase(at: 6) == .breatheOut(1))
         #expect(plan.phase(at: 8.99) == .breatheOut(1))
         #expect(plan.phase(at: 9) == .breatheIn(2))
-        #expect(plan.phase(at: 122.99) == .breatheOut(20))
-        #expect(plan.phase(at: 123) == .finished)
+        #expect(plan.phase(at: 14.99) == .breatheOut(2))
+        #expect(plan.phase(at: 15) == .finished)
         #expect(plan.phase(at: 500) == .finished)
     }
 
-    @Test func slowerPaceIsFourInFourOut() {
+    /// Slower: 1 breath of 8 s (nearer to 10 s than 2 breaths, 16 s).
+    @Test func slowerPaceIsFourInFourOutForAboutTenSeconds() {
         let plan = BreathingPlan(pace: .slower)
-        #expect(plan.cycles == 15)
-        #expect(plan.totalSeconds == 123)
+        #expect(plan.cycles == 1)
+        #expect(plan.totalSeconds == 11)
         #expect(plan.phase(at: 3) == .breatheIn(1))
         #expect(plan.phase(at: 6.99) == .breatheIn(1))
         #expect(plan.phase(at: 7) == .breatheOut(1))
-        #expect(plan.phase(at: 11) == .breatheIn(2))
-        #expect(plan.phase(at: 122.99) == .breatheOut(15))
+        #expect(plan.phase(at: 10.99) == .breatheOut(1))
+        #expect(plan.phase(at: 11) == .finished)
     }
 
+    @Test func theSetupScreenSaysAboutTenSecondsForStandardAndSlowerAndTwoMinutesForNatural() {
+        #expect(BreathingPace.standard.summary == "3 seconds in, 3 seconds out, for about 10 seconds")
+        #expect(BreathingPace.slower.summary == "4 seconds in, 4 seconds out, for about 10 seconds")
+        #expect(BreathingPace.natural.summary == "Breathe at your own pace for 2 minutes, with no in and out cues")
+        #expect(!BreathingCopy.finishedDetail.contains("minute"))
+    }
+
+    /// Natural keeps its own length: 2 minutes after the lead-in, unchanged by the 10-second rule.
     @Test func naturalBreathingHasNoPacedPhases() {
         let plan = BreathingPlan(pace: .natural)
         #expect(plan.cycles == nil)
+        #expect(BreathingPlan.naturalSeconds == 120)
         #expect(plan.totalSeconds == 123)
         #expect(plan.phase(at: 1) == .gettingReady)
         #expect(plan.phase(at: 3) == .natural)
@@ -1751,7 +1765,7 @@ struct BreathingPlanTests {
     @Test func eachPhaseIsAnnouncedHalfASecondBeforeItStarts() {
         let plan = BreathingPlan(pace: .standard)
         #expect(BreathingPlan.cueLeadSeconds == 0.5)
-        #expect(plan.cues.count == 40)
+        #expect(plan.cues.count == 4)
         #expect(plan.cues[0] == BreathingCue(t: 2.5, phase: .breatheIn(1), phaseStart: 3,
                                              announcement: "Breathe in, 3 seconds"))
         #expect(plan.cues[1] == BreathingCue(t: 5.5, phase: .breatheOut(1), phaseStart: 6,
@@ -1781,11 +1795,15 @@ struct BreathingPlanTests {
         #expect(plan.secondsLeftInPhase(at: 3.0) == 3)
         #expect(plan.secondsLeftInPhase(at: 4.2) == 2)
         #expect(plan.secondsLeftInPhase(at: 5.95) == 1)
-        #expect(plan.secondsLeftInPhase(at: 123) == 0)
-        #expect(plan.secondsLeftInSession(at: 0) == 120)                  // the lead-in is not counted
-        #expect(plan.secondsLeftInSession(at: 3) == 120)
-        #expect(plan.secondsLeftInSession(at: 122.5) == 1)
-        #expect(plan.secondsLeftInSession(at: 130) == 0)
+        #expect(plan.secondsLeftInPhase(at: 15) == 0)
+        #expect(plan.secondsLeftInSession(at: 0) == 12)                   // the lead-in is not counted
+        #expect(plan.secondsLeftInSession(at: 3) == 12)
+        #expect(plan.secondsLeftInSession(at: 14.5) == 1)
+        #expect(plan.secondsLeftInSession(at: 30) == 0)
+        // The time-left line under the circle opens at 0:12 (Standard) and 0:08 (Slower); Natural stays 2:00.
+        #expect(BreathingDisplay.clock(seconds: plan.secondsLeftInSession(at: 0)) == "0:12")
+        #expect(BreathingDisplay.clock(seconds: BreathingPlan(pace: .slower).secondsLeftInSession(at: 0)) == "0:08")
+        #expect(BreathingDisplay.clock(seconds: BreathingPlan(pace: .natural).secondsLeftInSession(at: 0)) == "2:00")
     }
 
     @Test func detectionWindowsFollowThePhasesAndNaturalUsesFourSecondStretches() {
@@ -1793,7 +1811,7 @@ struct BreathingPlanTests {
         #expect(plan.detectionWindow(at: 1) == nil)
         #expect(plan.detectionWindow(at: 4) == BreathingWindow(start: 3, end: 6))
         #expect(plan.detectionWindow(at: 6) == BreathingWindow(start: 6, end: 9))
-        #expect(plan.detectionWindow(at: 124) == nil)
+        #expect(plan.detectionWindow(at: 15) == nil)
         let natural = BreathingPlan(pace: .natural)
         #expect(natural.detectionWindow(at: 3) == BreathingWindow(start: 3, end: 7))
         #expect(natural.detectionWindow(at: 8) == BreathingWindow(start: 7, end: 11))
@@ -2310,7 +2328,7 @@ struct BreathingSessionModelTests {
             #expect(quiet.elapsed == loud.elapsed)
         }
         #expect(loud.status == .finished)
-        #expect(step >= 1_230)
+        #expect(step >= 150)                                                 // 15 s: 3 s lead-in, 12 s of breaths
     }
 
     @Test func breathingActivityIsShownOnlyWhileTheMicrophoneIsOnAndResetsEachPhase() {
@@ -2673,7 +2691,7 @@ struct BreathingSoundTests {
         let model = Self.make(headphones: true, now: now, defaults: Self.defaults(), player: player)
         model.soundOn = true
         let cues = Self.run(model, now)
-        #expect(cues.count == 40)
+        #expect(cues.count == 4)                                     // 2 breaths in the 10-second session
         #expect(player.played == cues)
     }
 
@@ -2941,7 +2959,7 @@ struct BreathingAirflowSessionTests {
                 #expect(airflow.direction == nil)                    // before the first breath
             }
         }
-        #expect(current?.phase == .breatheOut(20))
+        #expect(current?.phase == .breatheOut(2))                     // the last breath of the 10-second session
     }
 
     @Test func microphoneModeDoesNotChangeTheOverlayTiming() {

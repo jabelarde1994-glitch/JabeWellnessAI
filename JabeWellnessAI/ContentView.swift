@@ -2558,7 +2558,7 @@ struct GuidedExercisesView: View {
 
         var subtitle: String {
             switch self {
-            case .breathing: return "Gentle, steady breathing for 2 minutes"
+            case .breathing: return "Gentle, steady breathing at a pace you choose"
             case .grounding: return "Anchor yourself to the present moment"
             case .cbt:       return "Challenge and reframe negative thoughts"
             }
