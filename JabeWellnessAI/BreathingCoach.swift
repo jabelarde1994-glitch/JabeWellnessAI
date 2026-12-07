@@ -198,22 +198,29 @@ protocol BreathingCoachSpeaking: AnyObject {
     var onSpeakingChange: ((Bool) -> Void)? { get set }
 }
 
+/// The one speech engine for the whole app (2026-12-08). It is created once and never freed. Before, each opening of
+/// Breathing made a coach voice with its own AVSpeechSynthesizer and freed it on close, right after stopSpeaking,
+/// while Apple's speech thread (AXSpeech) could still be finishing the cut-off line; a test run crashed there with
+/// an over-release. One long-lived engine is Apple's recommended use. Main actor only.
+@MainActor
+enum BreathingSpeechEngine {
+    static let shared = AVSpeechSynthesizer()
+}
+
 /// The real coach voice: AVSpeechSynthesizer on the device. It owns the audio session only while it has a line to
 /// say, and the session model never calls it while the microphone is in use.
 final class SystemBreathingCoachVoice: NSObject, BreathingCoachSpeaking, AVSpeechSynthesizerDelegate {
     var onSpeakingChange: ((Bool) -> Void)?
 
-    // var, not let: keeps it main-actor isolated (AVSpeechSynthesizer is not Sendable).
-    private var synthesizer = AVSpeechSynthesizer()
+    /// The shared engine (BreathingSpeechEngine): this voice only borrows it, so closing Breathing never frees it.
+    private var synthesizer: AVSpeechSynthesizer { BreathingSpeechEngine.shared }
     private var voice = AVSpeechSynthesisVoice(language: BreathingCoachScript.voiceLanguage)
     private var ownsAudioSession = false
     /// The line playing now; reports about older lines (cut off) are ignored.
     private var current: ObjectIdentifier?
 
-    override init() {
-        super.init()
-        synthesizer.delegate = self
-    }
+    /// The engine in use (for tests).
+    var engine: AVSpeechSynthesizer { synthesizer }
 
     func use(_ coach: BreathingVoiceChoice) -> Bool {
         let installed = AVSpeechSynthesisVoice.speechVoices().map(BreathingVoiceCandidate.init(voice:))
@@ -235,6 +242,8 @@ final class SystemBreathingCoachVoice: NSObject, BreathingCoachSpeaking, AVSpeec
         utterance.preUtteranceDelay = BreathingCoachScript.preLineDelay
         current = ObjectIdentifier(utterance)
         onSpeakingChange?(true)
+        // The engine reports to whoever spoke last (the delegate is weak, so a closed screen's voice just drops out).
+        synthesizer.delegate = self
         synthesizer.speak(utterance)
     }
 

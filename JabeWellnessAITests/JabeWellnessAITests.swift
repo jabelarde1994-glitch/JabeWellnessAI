@@ -3186,6 +3186,28 @@ struct BreathingAirflowSessionTests {
 // the fixed timer already produces (BreathingPlan.cues), plus the closing line. Neither the voice nor the
 // microphone can move the timer.
 
+/// 2026-12-08: a unit-test run crashed inside Apple's TextToSpeech thread (AXSpeech, an over-release in
+/// _swift_release_dealloc). Each opening of Breathing made a new coach voice with its own AVSpeechSynthesizer, freed
+/// on close right after stopSpeaking while the speech thread could still be finishing the cut-off line. Now one
+/// speech engine lives for the whole app and is never freed; every coach voice uses it.
+@MainActor
+struct BreathingSpeechEngineTests {
+    @Test func everyCoachVoiceSharesOneSpeechEngineThatIsNeverFreed() {
+        let first = SystemBreathingCoachVoice()
+        let second = SystemBreathingCoachVoice()
+        #expect(first.engine === second.engine)
+        #expect(first.engine === BreathingSpeechEngine.shared)
+        weak var dropped: SystemBreathingCoachVoice?
+        do {
+            let voice = SystemBreathingCoachVoice()
+            dropped = voice
+            voice.stop()
+        }
+        #expect(dropped == nil)                                              // the coach voice goes away...
+        #expect(first.engine === BreathingSpeechEngine.shared)               // ...the engine stays
+    }
+}
+
 /// A coach voice that never touches the speaker.
 final class FakeBreathingCoachVoice: BreathingCoachSpeaking {
     var said: [String] = []
