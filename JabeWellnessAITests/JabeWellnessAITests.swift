@@ -10,6 +10,7 @@ import Foundation
 import DeviceCheck
 import CoreGraphics
 import AVFoundation
+import simd
 @testable import JabeWellnessAI
 
 struct JabeWellnessAITests {
@@ -2790,5 +2791,335 @@ struct AlexPortraitGlowTests {
 
     @Test func brokenTimeFallsBackToTheStaticGlow() {
         #expect(AlexPortraitGlow.level(speaking: true, reduceMotion: false, time: .nan) == AlexPortraitGlow.staticSpeakingLevel)
+    }
+}
+
+// MARK: - 3D lungs inside the airflow figure (Joel, 2026-12-07)
+// The round-3 3D lungs (fix/breathing-voice-round-3) come back inside the airflow figure, in place of its flat
+// drawn lungs. They fill over "Breathe in" and empty over "Breathe out", in step with the circle, from the plan
+// and the timer only. Nothing about them can move the timer, and the microphone never changes them.
+
+struct BreathingFigureLungsTests {
+
+    static let pacedPaces: [BreathingPace] = [.standard, .slower]
+
+    @Test func theAirFillsOverBreatheInAndEmptiesOverBreatheOutInStepWithTheCircle() {
+        for pace in Self.pacedPaces {
+            let plan = BreathingPlan(pace: pace)
+            let length = pace.phaseSeconds ?? 0
+            for cue in plan.cues {
+                var previous: Double?
+                var t = cue.phaseStart
+                while t < cue.phaseStart + length - 1e-9 {
+                    let air = BreathingFigureLungs.air(plan: plan, elapsed: t, reduceMotion: false)
+                    let circle = BreathingDisplay(plan: plan, elapsed: t, reduceMotion: false).circleScale
+                    #expect(abs(air - (circle - 1) / (BreathingPlan.fullScale - 1)) < 1e-9, "\(pace) at \(t)")
+                    #expect(air >= 0 && air <= 1)
+                    if let previous {
+                        if case .breatheIn = cue.phase { #expect(air >= previous) } else { #expect(air <= previous) }
+                    }
+                    previous = air
+                    t += 0.1
+                }
+            }
+            // Empty at the start of each in-breath, full at the start of each out-breath.
+            #expect(BreathingFigureLungs.air(plan: plan, elapsed: 3, reduceMotion: false) == 0)
+            #expect(abs(BreathingFigureLungs.air(plan: plan, elapsed: 3 + length, reduceMotion: false) - 1) < 1e-9)
+        }
+    }
+
+    @Test func theLungsRestBeforeTheFirstBreathAfterTheLastAndOnBrokenTime() {
+        let plan = BreathingPlan(pace: .standard)
+        for t in [0, 1, 2.5, 2.99, plan.totalSeconds, plan.totalSeconds + 10, -1, .nan] {
+            #expect(BreathingFigureLungs.air(plan: plan, elapsed: t, reduceMotion: false) == 0, "at \(t)")
+        }
+    }
+
+    // Reduce Motion: a steady half-full look that never changes (round 3's rule), so nothing moves.
+    @Test func reduceMotionKeepsTheLungsSteady() {
+        for pace in BreathingPace.allCases {
+            let plan = BreathingPlan(pace: pace)
+            for t in stride(from: 0.0, to: plan.totalSeconds + 1, by: 0.25) {
+                #expect(BreathingFigureLungs.air(plan: plan, elapsed: t, reduceMotion: true) == 0.5)
+            }
+        }
+    }
+
+    // The 3D lungs sit where the figure's lungs are, so the airflow line lands inside them: the windpipe splits at
+    // the route's split point, each lobe's centre is inside the figure's lung, and the end of each in-route (and
+    // the start of each out-route) is inside the lobe it belongs to.
+    @Test func theLungsSitWhereTheAirflowRouteGoes() {
+        let g = BreathingAirflowGeometry.self
+        let carina = BreathingFigureLungs.normalized(Lungs3D.carina)
+        #expect(abs(carina.x - 0.5) < 0.005)
+        #expect(abs(carina.y - BreathingFigureLungs.splitY) < 0.005)
+        #expect(g.route(.inward).contains { hypot($0.x - carina.x, $0.y - carina.y) < 0.01 })
+        let left = BreathingFigureLungs.normalized(SIMD3(-Lungs3D.lobeCentreX, Lungs3D.lobeCentreY, 0))
+        let right = BreathingFigureLungs.normalized(SIMD3(Lungs3D.lobeCentreX, Lungs3D.lobeCentreY, 0))
+        #expect(g.leftLung.contains(left))
+        #expect(g.rightLung.contains(right))
+        for rightLung in [false, true] {
+            let side: Lungs3D.Side = rightLung ? .viewerRight : .viewerLeft
+            let box = BreathingFigureLungs.normalizedBounds(of: Lungs3D.lobeMesh(side))
+            #expect(box.contains(g.route(.inward, rightLung: rightLung).last ?? .zero))
+            #expect(box.contains(g.route(.outward, rightLung: rightLung).first ?? .zero))
+        }
+    }
+
+    // Even at a full breath the lobes stay inside the figure and above the phone the figure holds.
+    @Test func fullLungsStayInsideTheFigureAndAboveThePhone() {
+        let full = Lungs3D.lobeScale(for: LungsMotion.fullScale)
+        for side in Lungs3D.Side.allCases {
+            for p in Lungs3D.lobeMesh(side).positions {
+                let grown = Lungs3D.carina + (p - Lungs3D.carina) * full
+                let q = BreathingFigureLungs.normalized(grown)
+                #expect(q.x > 0.1 && q.x < 0.9, "x \(q.x)")
+                #expect(q.y > 0.3 && q.y < BreathingFigureLungs.phoneTopY, "y \(q.y)")
+            }
+        }
+        let frame = BreathingFigureLungs.frame(in: CGSize(width: 234, height: 260))
+        #expect(frame.minX >= 0 && frame.maxX <= 234 && frame.minY >= 0 && frame.maxY <= 260)
+    }
+
+    // The video figure (when one is set) already has its own lungs, so the 3D lungs are only drawn on the
+    // drawn figure, never on top of a video.
+    @Test func theLungsAreDrawnOnlyOnTheDrawnFigure() {
+        #expect(BreathingFigureLungs.shown(figureIsVideo: false))
+        #expect(!BreathingFigureLungs.shown(figureIsVideo: true))
+    }
+}
+
+@MainActor
+struct BreathingFigureLungsSessionTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    // A whole session in 0.1 s ticks with the microphone on (fed loud and quiet sound) and one with it off: the
+    // lungs are the same at every tick, with and without Reduce Motion, and so is the timer.
+    @Test func theMicrophoneNeverChangesTheLungs() {
+        for pace in BreathingPace.allCases {
+            let offNow = FakeBreathingNow(), onNow = FakeBreathingNow()
+            let off = BreathingSessionModel(microphone: FakeBreathingMicrophone(),
+                                            permission: FakeBreathingPermission(.granted), now: { offNow.date })
+            let on = BreathingSessionModel(microphone: FakeBreathingMicrophone(),
+                                           permission: FakeBreathingPermission(.granted), now: { onNow.date })
+            off.pace = pace; on.pace = pace
+            on.setMicAssist(true)
+            off.start(); on.start()
+            var micT = 0.0, step = 0
+            while off.status == .running || on.status == .running {
+                offNow.advance(0.1); onNow.advance(0.1)
+                let envelope: Float = (step / 15) % 2 == 0 ? 0.01 : 0.2
+                on.receive([Point(t: micT, rms: envelope, envelope: envelope),
+                            Point(t: micT + 0.05, rms: envelope, envelope: envelope)])
+                micT += 0.1; step += 1
+                _ = off.tick(); _ = on.tick()
+                #expect(off.lungsAir(reduceMotion: false) == on.lungsAir(reduceMotion: false), "\(pace) at \(off.elapsed)")
+                #expect(off.lungsAir(reduceMotion: true) == on.lungsAir(reduceMotion: true))
+                #expect(off.elapsed == on.elapsed)
+                #expect(off.lungsAir(reduceMotion: false)
+                        == BreathingFigureLungs.air(plan: off.plan, elapsed: off.elapsed, reduceMotion: false))
+            }
+            #expect(off.status == .finished && on.status == .finished)
+        }
+    }
+
+    // Paused, the lungs stay exactly where they were.
+    @Test func pausingFreezesTheLungs() {
+        let now = FakeBreathingNow()
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(),
+                                          permission: FakeBreathingPermission(.undetermined), now: { now.date })
+        model.start()
+        for _ in 0..<45 { now.advance(0.1); _ = model.tick() }               // 1.5 s into the first in-breath
+        let before = model.lungsAir(reduceMotion: false)
+        #expect(before > 0.2 && before < 0.8)
+        model.pause()
+        for _ in 0..<30 { now.advance(0.1); _ = model.tick() }
+        #expect(model.lungsAir(reduceMotion: false) == before)
+    }
+}
+
+// Ported from round 3 (fix/breathing-voice-round-3, Lungs3DTests and LungsAirFillTests), without the holds and
+// without the round-3 timer: the model and the air shader are unchanged.
+struct Lungs3DTests {
+
+    private let rest = SIMD3<Float>(1, 1, 1)
+
+    @Test func restIsUnscaledAndFullIsWiderAndTaller() {
+        #expect(Lungs3D.lobeScale(for: LungsMotion.restScale) == rest)
+        let full = Lungs3D.lobeScale(for: LungsMotion.fullScale)
+        #expect(full.x == 1.5)
+        #expect(full.y == 1.25)
+        #expect(full.z > 1 && full.z < full.x)
+    }
+
+    @Test func scaleIsClampedBetweenRestAndFull() {
+        let full = Lungs3D.lobeScale(for: LungsMotion.fullScale)
+        #expect(Lungs3D.lobeScale(for: 0.2) == rest)
+        #expect(Lungs3D.lobeScale(for: -3) == rest)
+        #expect(Lungs3D.lobeScale(for: 9) == full)
+        #expect(Lungs3D.lobeScale(for: .nan) == rest)
+        #expect(Lungs3D.lobeScale(for: .infinity) == full)
+    }
+
+    @Test func eachLobeIsAClosedOutwardFacingMesh() {
+        for side in Lungs3D.Side.allCases {
+            let mesh = Lungs3D.lobeMesh(side)
+            #expect(mesh.indices.count % 3 == 0)
+            #expect(mesh.positions.count == mesh.normals.count)
+            #expect(mesh.positions.count < Int(UInt16.max))
+            #expect(mesh.indices.allSatisfy { Int($0) < mesh.positions.count })
+            #expect(mesh.signedVolume > 0.1)
+            #expect(mesh.normals.allSatisfy { abs(simd_length($0) - 1) < 0.001 })
+        }
+        #expect(Lungs3D.lobeMesh(.viewerLeft).positions.allSatisfy { $0.x < 0 })
+        #expect(Lungs3D.lobeMesh(.viewerRight).positions.allSatisfy { $0.x > 0 })
+    }
+
+    @Test func airwayBranchesEndInsideTheirLobe() {
+        for side in Lungs3D.Side.allCases {
+            let segments = Lungs3D.airwaySegments(side)
+            #expect(segments.first?.start == Lungs3D.carina)
+            let points = Lungs3D.lobeMesh(side).positions
+            let lo = points.reduce(SIMD3<Float>(repeating: .infinity)) { simd_min($0, $1) }
+            let hi = points.reduce(SIMD3<Float>(repeating: -.infinity)) { simd_max($0, $1) }
+            for segment in segments.dropFirst() {
+                #expect(all(segment.end .> lo) && all(segment.end .< hi))
+            }
+        }
+    }
+
+    @Test func theAirSurfaceRisesSmoothlyFromTheBottomToTheTop() {
+        let bottom: Float = -0.94, top: Float = 0.65, edge = LungsAir.edgeWidth
+        #expect(LungsAir.surfaceHeight(level: 0, bottom: bottom, top: top) + edge <= bottom)
+        #expect(LungsAir.surfaceHeight(level: 1, bottom: bottom, top: top) - edge >= top)
+        let levels = stride(from: 0.0, through: 1.0, by: 0.01).map { LungsAir.surfaceHeight(level: $0, bottom: bottom, top: top) }
+        for (a, b) in zip(levels, levels.dropFirst()) { #expect(b > a && b - a < 0.03) }
+        #expect(LungsAir.surfaceHeight(level: .nan, bottom: bottom, top: top) == LungsAir.surfaceHeight(level: 0, bottom: bottom, top: top))
+    }
+
+    @Test func theShownLevelGlidesWithoutOvershootAndHoldsStillWhenTheTargetDoes() {
+        var shown = 0.0
+        for _ in 0..<12 {
+            let next = LungsAir.shown(previous: shown, target: 1, dt: 1.0 / 30, reduceMotion: false)
+            #expect(next > shown && next <= 1)
+            shown = next
+        }
+        #expect(shown > 0.95)
+        #expect(LungsAir.shown(previous: 0.4, target: 0.4, dt: 1.0 / 30, reduceMotion: false) == 0.4)
+        #expect(LungsAir.shown(previous: 0.1, target: 0.5, dt: 1.0 / 30, reduceMotion: true) == 0.5)
+        #expect(LungsAir.shown(previous: 0.3, target: 0.6, dt: .nan, reduceMotion: false) == 0.3)
+        #expect(LungsAir.shown(previous: 0.3, target: .nan, dt: 1.0 / 30, reduceMotion: false) == 0.3)
+        #expect(LungsAir.advance(clock: 4, dt: 1.0 / 30, moving: false) == 4)
+        #expect(LungsAir.advance(clock: 4, dt: 60, moving: true) <= 4 + LungsAir.maximumStep)
+        #expect(!LungsAir.airMoves(previous: 0.4, shown: 0.4))
+        #expect(LungsAir.airMoves(previous: 0.4, shown: 0.45))
+    }
+
+    @Test func theShaderDeclaresEveryValueTheAppSets() {
+        for key in LungsAir.shaderKeys { #expect(LungsAir.surfaceShader.contains("float \(key);")) }
+        #expect(LungsAir.surfaceShader.contains("#pragma arguments"))
+        #expect(LungsAir.surfaceShader.contains("#pragma body"))
+    }
+}
+
+// MARK: - "How it works" guide with Joel's breathing video (Joel, 2026-12-07)
+// The guide from round 3 (fix/breathing-voice-round-3, bff0de6 and 7dd535d) comes to Paced Breathing. Joel:
+// "replace the Stickman with Human 3D Animation", so the 3D stick figure is gone and Joel's video
+// (Jabe_breath_cloud.mp4: 3 s in through the nose, 3 s out through the mouth) plays in its place. If the file is
+// missing, the 3D lungs fill and empty instead. No holds; nothing here touches the timer.
+
+@MainActor
+struct BreathingGuideTests {
+
+    @Test func theStepsAreBreatheInAndBreatheOut() {
+        #expect(BreathingGuide.steps.map(\.title) == ["Breathe in", "Breathe out"])
+        for step in BreathingGuide.steps {
+            #expect(step.sentence.hasSuffix("."))
+            #expect(step.sentence.count > 20)
+            #expect(step.spoken.hasPrefix(step.title))
+        }
+        #expect(BreathingGuide.steps[0].sentence.lowercased().contains("nose"))
+        #expect(BreathingGuide.steps[1].sentence.lowercased().contains("mouth"))
+    }
+
+    // The guide's words keep the Breathing wording rules (no "lung", no holds, no deep breathing, no medical or
+    // body claims) and claim nothing is sensed: the microphone is optional and explained elsewhere.
+    @Test func theGuideWordsKeepTheBreathingWordingRules() {
+        #expect(!BreathingGuide.allCopy.isEmpty)
+        #expect(BreathingGuide.allCopy.contains(BreathingGuide.intro))
+        for text in BreathingGuide.allCopy {
+            for word in BreathingCopyTests.banned {
+                #expect(!text.lowercased().contains(word), "\"\(word)\" in: \(text)")
+            }
+            for claim in ["microphone", "detect", "measur", "listen", "hear", "sense", "feel your", "tilt", "camera",
+                          "chest", "stomach", "body", "calm", "relax", "stress", "lower", "health", "oxygen"] {
+                #expect(!text.lowercased().contains(claim), "\"\(claim)\" in: \(text)")
+            }
+        }
+    }
+
+    @Test func theGuideShowsOnTheFirstOpenOnly() throws {
+        let suite = "BreathingGuideTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(BreathingGuide.seenKey == "breathingGuideSeen")
+        #expect(BreathingGuide.showsOnOpen(in: defaults))
+        BreathingGuide.markSeen(in: defaults)
+        #expect(!BreathingGuide.showsOnOpen(in: defaults))
+        #expect(defaults.persistentDomain(forName: suite)?.keys.sorted() == ["breathingGuideSeen"])   // one Bool, nothing else
+    }
+
+    // The "How it works" button only shows while nothing is running, so the guide can never interrupt a session.
+    @Test func theButtonOnlyShowsWhileNoSessionRuns() {
+        #expect(BreathingGuide.buttonShown(status: .setup, guideShowing: false))
+        #expect(BreathingGuide.buttonShown(status: .finished, guideShowing: false))
+        #expect(!BreathingGuide.buttonShown(status: .running, guideShowing: false))
+        #expect(!BreathingGuide.buttonShown(status: .paused, guideShowing: false))
+        #expect(!BreathingGuide.buttonShown(status: .setup, guideShowing: true))
+    }
+
+    @Test func reduceMotionAndVoiceOverGetTheStillSteps() {
+        #expect(BreathingGuide.presentation(reduceMotion: false, voiceOver: false) == .animated)
+        #expect(BreathingGuide.presentation(reduceMotion: true, voiceOver: false) == .still)
+        #expect(BreathingGuide.presentation(reduceMotion: false, voiceOver: true) == .still)
+    }
+
+    // The video is 3 s in and 3 s out (measured: the lungs in it are fullest at 3.0 s), so the step words follow
+    // the video's own clock: step 1 for its first 3 s, step 2 for the next 3 s, then again.
+    @Test func theStepWordsFollowTheVideosBreath() {
+        #expect(BreathingGuide.stepSeconds == 3)
+        #expect(BreathingGuide.loopSeconds == 6)
+        #expect([0.0, 1.5, 2.99, 3.0, 4.5, 5.99, 6.0, 9.5].map(BreathingGuide.step(at:)) == [0, 0, 0, 1, 1, 1, 0, 1])
+        #expect(BreathingGuide.step(at: -1) == 0 && BreathingGuide.step(at: .nan) == 0)
+        // The still panels are frames from inside each step.
+        #expect(BreathingGuide.stillSeconds.count == BreathingGuide.steps.count)
+        for (i, t) in BreathingGuide.stillSeconds.enumerated() { #expect(BreathingGuide.step(at: t) == i) }
+    }
+
+    // Without the video, the 3D lungs fill over step 1 and empty over step 2, smoothly, including the loop.
+    @Test func theFallbackLungsFillAndEmptySmoothly() {
+        #expect(BreathingGuide.air(at: 0) == 0)
+        #expect(BreathingGuide.air(at: BreathingGuide.stepSeconds - 0.001) > 0.99)
+        #expect(BreathingGuide.air(at: BreathingGuide.loopSeconds - 0.001) < 0.01)
+        var previous = BreathingGuide.air(at: 0)
+        for frame in 1...Int(3 * BreathingGuide.loopSeconds * 30) {
+            let air = BreathingGuide.air(at: Double(frame) / 30)
+            #expect(air >= 0 && air <= 1 && abs(air - previous) < 0.1)
+            previous = air
+        }
+        #expect(BreathingGuide.air(at: .nan) == 0)
+        #expect(BreathingGuide.stillAir(0) == 1 && BreathingGuide.stillAir(1) == 0)
+    }
+
+    @Test func theVideoIsBundledAndAMissingFileFallsBack() async throws {
+        #expect(BreathingGuide.videoFileName == "Jabe_breath_cloud.mp4")
+        #expect(BreathingGuide.videoURL(named: nil) == nil)
+        #expect(BreathingGuide.videoURL(named: "") == nil)
+        #expect(BreathingGuide.videoURL(named: "no-such-guide.mp4") == nil)
+        let url = try #require(BreathingGuide.videoURL(in: Bundle(for: BreathingLoopingVideoView.self)))
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration).seconds
+        #expect(abs(duration - BreathingGuide.loopSeconds) < 0.05)
+        #expect(try await asset.loadTracks(withMediaType: .audio).isEmpty)     // silent: it can't stop music
     }
 }

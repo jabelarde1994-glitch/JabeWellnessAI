@@ -2612,6 +2612,8 @@ struct BreathingExerciseView: View {
     @Environment(\.openURL) private var openURL
 
     @StateObject private var model = BreathingSessionModel()
+    @State private var showGuide = false      // the "How it works" guide (BreathingGuide.swift)
+    @State private var guideChecked = false
 
     private var display: BreathingDisplay {
         BreathingDisplay(plan: model.plan, elapsed: model.elapsed, reduceMotion: reduceMotion)
@@ -2621,51 +2623,25 @@ struct BreathingExerciseView: View {
 
     var body: some View {
         NavigationView {
-            ScrollView {
-                VStack(spacing: 20) {
-                    if model.micActive { micIndicator }
-
-                    // The picked coach (BreathingCoach.swift) speaks the timer's cues; the portrait glows while
-                    // a line plays. The Voice switch mutes or unmutes without stopping the timer.
-                    breathingCircle
-
-                    if inSession {
-                        if model.micAssistOn { activityLine }
-                    }
-                    // Natural breathing already shows the time left inside the circle.
-                    if inSession && model.plan.pace != .natural {
-                        Text("\(BreathingDisplay.clock(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
-                            .font(.subheadline.monospacedDigit()).foregroundColor(.secondary)
-                            .accessibilityLabel("\(BreathingDisplay.spoken(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
-                    }
-
-                    controls
-
-                    // The airflow figure (BreathingAirflow.swift), below the controls so Pause and End stay put.
-                    // It follows the cue timer only; natural breathing has no in and out phases to show.
-                    if inSession && model.plan.pace != .natural {
-                        BreathingAirflowPanel(airflow: model.airflow(reduceMotion: reduceMotion), reduceMotion: reduceMotion)
-                    }
-
-                    if !inSession { options }
-
-                    Text(BreathingCopy.safety)
-                        .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("breathingSafety")
-                }
-                .padding(24)
-            }
-            // The coach bar is pinned under the navigation bar, outside the scroll view, so a scrolled
-            // screen can never slide it under Done.
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let coach = model.coach, inSession || model.status == .finished {
-                    coachBar(coach).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 4)
+            Group {
+                if showGuide {
+                    // Only reachable while no session runs (BreathingGuide.buttonShown, and the first open).
+                    BreathingGuideView(onClose: closeGuide).padding(24)
+                } else {
+                    exercise
                 }
             }
             .navigationTitle("Breathing")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if BreathingGuide.buttonShown(status: model.status, guideShowing: showGuide) {
+                        Button(BreathingGuide.buttonTitle) {
+                            withAnimation(.easeInOut(duration: 0.25)) { showGuide = true }
+                        }
+                        .accessibilityIdentifier("breathingHowItWorks")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { model.end(); dismiss() }
                 }
@@ -2688,8 +2664,70 @@ struct BreathingExerciseView: View {
                 let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 if raw == AVAudioSession.InterruptionType.began.rawValue { model.pause() }
             }
-            .onDisappear { model.end() }
         }
+        // On the NavigationView, not the Group inside it: a Group passes onAppear and onDisappear to each child, so
+        // switching between the guide and the exercise would re-run them (the guide closed itself on the simulator).
+        .onAppear {
+            // Once per opening of Breathing, and on the first opening only.
+            guard !guideChecked else { return }
+            guideChecked = true
+            showGuide = BreathingGuide.showsOnOpen()
+        }
+        .onDisappear { model.end() }
+    }
+
+    /// Skip or Got it on the guide: it is not shown on open again.
+    private func closeGuide() {
+        BreathingGuide.markSeen()
+        withAnimation(.easeInOut(duration: 0.25)) { showGuide = false }
+    }
+
+    private var exercise: some View {
+            ScrollView {
+                VStack(spacing: 20) {
+                    if model.micActive { micIndicator }
+
+                    // The picked coach (BreathingCoach.swift) speaks the timer's cues; the portrait glows while
+                    // a line plays. The Voice switch mutes or unmutes without stopping the timer.
+                    breathingCircle
+
+                    if inSession {
+                        if model.micAssistOn { activityLine }
+                    }
+                    // Natural breathing already shows the time left inside the circle.
+                    if inSession && model.plan.pace != .natural {
+                        Text("\(BreathingDisplay.clock(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
+                            .font(.subheadline.monospacedDigit()).foregroundColor(.secondary)
+                            .accessibilityLabel("\(BreathingDisplay.spoken(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
+                    }
+
+                    controls
+
+                    // The airflow figure (BreathingAirflow.swift), below the controls so Pause and End stay put.
+                    // It follows the cue timer only; natural breathing has no in and out phases to show. The 3D lungs
+                    // (BreathingLungs3D.swift) sit inside it and fill and empty with the same timer.
+                    if inSession && model.plan.pace != .natural {
+                        BreathingAirflowPanel(airflow: model.airflow(reduceMotion: reduceMotion), reduceMotion: reduceMotion,
+                                              lungsAir: model.lungsAir(reduceMotion: reduceMotion),
+                                              paused: model.status == .paused)
+                    }
+
+                    if !inSession { options }
+
+                    Text(BreathingCopy.safety)
+                        .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("breathingSafety")
+                }
+                .padding(24)
+            }
+            // The coach bar is pinned under the navigation bar, outside the scroll view, so a scrolled
+            // screen can never slide it under Done.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let coach = model.coach, inSession || model.status == .finished {
+                    coachBar(coach).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 4)
+                }
+            }
     }
 
     // MARK: Pieces

@@ -249,11 +249,26 @@ nonisolated enum BreathingAirflowGeometry {
 struct BreathingAirflowPanel: View {
     let airflow: BreathingAirflow
     let reduceMotion: Bool
+    /// How full the 3D lungs are (BreathingFigureLungs.air); nil draws the figure's flat lungs instead.
+    var lungsAir: Double? = nil
+    var paused = false
 
     var body: some View {
+        // 2026-12-07: the 3D lungs sit inside the drawn figure, under the airflow line, in place of its flat lungs.
+        // A video figure has its own lungs, so they are not drawn over one.
+        let figureIsVideo = BreathingFigure.videoFileName.flatMap { Bundle.main.url(forResource: $0, withExtension: nil) } != nil
+        let lungs = BreathingFigureLungs.shown(figureIsVideo: figureIsVideo) ? lungsAir : nil
         VStack(spacing: 8) {
             ZStack {
-                BreathingFigureBackground()
+                BreathingFigureBackground(drawsLungs: lungs == nil)
+                if let lungs {
+                    GeometryReader { geo in
+                        let frame = BreathingFigureLungs.frame(in: geo.size)
+                        BreathingLungs3DView(air: lungs, paused: paused)
+                            .frame(width: frame.width, height: frame.height)
+                            .position(x: frame.midX, y: frame.midY)
+                    }
+                }
                 BreathingAirflowOverlay(airflow: airflow)
             }
             .aspectRatio(BreathingFigure.aspectRatio, contentMode: .fit)
@@ -347,11 +362,15 @@ struct BreathingRouteShape: Shape {
 /// The figure behind the airflow: the video once it is added (BreathingFigure.videoFileName), the placeholder
 /// until then.
 struct BreathingFigureBackground: View {
+    /// False when the 3D lungs are drawn on top (BreathingLungs3D.swift): the drawn figure then leaves out its flat
+    /// lungs and bronchi.
+    var drawsLungs = true
+
     var body: some View {
         if let name = BreathingFigure.videoFileName, let url = Bundle.main.url(forResource: name, withExtension: nil) {
             BreathingLoopingVideo(url: url)
         } else {
-            BreathingFigurePlaceholder()
+            BreathingFigurePlaceholder(drawsLungs: drawsLungs)
         }
     }
 }
@@ -359,6 +378,8 @@ struct BreathingFigureBackground: View {
 /// A drawn stand-in with the video's framing: head, shoulders, red lungs in a translucent chest, and a phone held
 /// at chest level. Deliberately plain: no real person's likeness.
 struct BreathingFigurePlaceholder: View {
+    var drawsLungs = true
+
     var body: some View {
         Canvas { context, size in
             let g = BreathingAirflowGeometry.self
@@ -406,16 +427,19 @@ struct BreathingFigurePlaceholder: View {
             context.stroke(lips, with: .color(Color(red: 0.85, green: 0.55, blue: 0.58).opacity(0.8)), lineWidth: 1.5)
 
             // Windpipe and the two bronchi (pale, under the lungs' colour).
+            // With the 3D lungs on top, only the top of the windpipe is drawn: the 3D windpipe carries on from it.
             var airway = Path()
             airway.move(to: p(0.5, 0.30))
-            airway.addLine(to: p(0.5, 0.53))
-            airway.move(to: p(0.5, 0.53)); airway.addLine(to: p(0.43, 0.60))
-            airway.move(to: p(0.5, 0.53)); airway.addLine(to: p(0.57, 0.60))
+            airway.addLine(to: p(0.5, drawsLungs ? 0.53 : 0.43))
+            if drawsLungs {
+                airway.move(to: p(0.5, 0.53)); airway.addLine(to: p(0.43, 0.60))
+                airway.move(to: p(0.5, 0.53)); airway.addLine(to: p(0.57, 0.60))
+            }
             context.stroke(airway, with: .color(Color(red: 0.95, green: 0.75, blue: 0.78).opacity(0.35)),
                            style: StrokeStyle(lineWidth: size.width * 0.03, lineCap: .round))
 
-            // Lungs: red, translucent, with thin dark vessels.
-            for lung in [g.leftLung, g.rightLung] {
+            // Lungs: red, translucent, with thin dark vessels (left out when the 3D lungs are drawn on top).
+            for lung in (drawsLungs ? [g.leftLung, g.rightLung] : []) {
                 let shape = Path(ellipseIn: lung.rect(in: size))
                 context.fill(shape, with: .color(Color(red: 0.82, green: 0.16, blue: 0.20).opacity(0.55)))
                 context.stroke(shape, with: .color(Color(red: 0.90, green: 0.30, blue: 0.32).opacity(0.8)), lineWidth: 1.2)
@@ -428,7 +452,7 @@ struct BreathingFigurePlaceholder: View {
                 [CGPoint(x: 0.36, y: 0.61), CGPoint(x: 0.33, y: 0.58)]
             ]
             var vessels = Path()
-            for line in leftVessels + leftVessels.map(g.mirrored) {
+            for line in drawsLungs ? leftVessels + leftVessels.map(g.mirrored) : [] {
                 guard let first = line.first else { continue }
                 vessels.move(to: p(first.x, first.y))
                 for point in line.dropFirst() { vessels.addLine(to: p(point.x, point.y)) }

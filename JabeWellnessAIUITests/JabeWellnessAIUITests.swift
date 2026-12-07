@@ -163,6 +163,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10), "The Exercises list should show Paced Breathing")
         row.tap()
+        dismissBreathingGuideIfPresent(app)
 
         let start = app.buttons["breathingStart"]
         XCTAssertTrue(start.waitForExistence(timeout: 10), "Breathing should open on its setup screen")
@@ -213,6 +214,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
+        dismissBreathingGuideIfPresent(app)
         XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
 
         app.buttons["Natural"].tap()
@@ -252,6 +254,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
+        dismissBreathingGuideIfPresent(app)
         let start = app.buttons["breathingStart"]
         XCTAssertTrue(start.waitForExistence(timeout: 10))
         start.tap()
@@ -285,6 +288,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
+        dismissBreathingGuideIfPresent(app)
         XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["breathingPickCoachQuestion"].exists, "The coach choice is on the setup screen")
         XCTAssertFalse(app.switches["breathingVoiceToggle"].exists, "Nothing is preselected")
@@ -335,6 +339,60 @@ final class JabeWellnessAIUITests: XCTestCase {
         XCTAssertTrue(waitForValue(circle, "Breathe in, 2 seconds left", timeout: 10))
         attach(app, "coach-6-jabe-mic-on")
         app.buttons["breathingEnd"].tap()
+    }
+
+    // The "How it works" guide (2026-12-07): it shows on the first open with Joel's video in place of round 3's
+    // stick figure, the step words follow the video (Breathe in, then Breathe out), Skip closes it, and the
+    // How it works button opens it again only while no session runs. No chat message is sent.
+    func testBreathingGuideShowsTheVideoAndCanBeReopened() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+
+        let heading = app.staticTexts["breathingGuideHeading"]
+        if !heading.waitForExistence(timeout: 5) {
+            app.buttons["breathingHowItWorks"].tap()                       // already seen once: open it by hand
+        }
+        XCTAssertTrue(heading.waitForExistence(timeout: 10), "The How it works guide should show")
+        // The video itself is decorative (hidden from VoiceOver); the screenshots show it.
+        let step = app.otherElements["breathingGuideStep"]
+        XCTAssertTrue(step.waitForExistence(timeout: 5))
+        expectation(for: NSPredicate(format: "label BEGINSWITH 'Breathe in.'"), evaluatedWith: step)
+        waitForExpectations(timeout: 8)
+        attach(app, "guide-1-breathe-in")
+        expectation(for: NSPredicate(format: "label BEGINSWITH 'Breathe out.'"), evaluatedWith: step)
+        waitForExpectations(timeout: 8)
+        attach(app, "guide-2-breathe-out")
+
+        app.buttons["breathingGuideSkip"].tap()
+        let start = app.buttons["breathingStart"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5), "Skip returns to the setup screen")
+        XCTAssertTrue(app.buttons["breathingHowItWorks"].exists, "How it works is there before Start")
+        start.tap()
+        let circle = app.otherElements["breathingCircle"]
+        XCTAssertTrue(waitForValue(circle, "Breathe in, 1 second left", timeout: 10))
+        XCTAssertFalse(app.buttons["breathingHowItWorks"].exists, "How it works is hidden while a session runs")
+        attach(app, "guide-3-lungs-in")
+        XCTAssertTrue(waitForValue(circle, "Breathe out, 1 second left", timeout: 8))
+        attach(app, "guide-4-lungs-out")
+        app.buttons["breathingEnd"].tap()
+        XCTAssertTrue(app.buttons["breathingHowItWorks"].waitForExistence(timeout: 5), "How it works is back after End")
+        app.buttons["breathingHowItWorks"].tap()
+        XCTAssertTrue(heading.waitForExistence(timeout: 5), "The guide opens again from the button")
+        app.buttons["breathingGuideDone"].tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+    }
+
+    /// The guide shows on the first open of Breathing; tests that are about the exercise close it.
+    private func dismissBreathingGuideIfPresent(_ app: XCUIApplication) {
+        let skip = app.buttons["breathingGuideSkip"]
+        if skip.waitForExistence(timeout: 3) { skip.tap() }
     }
 
     private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval) -> Bool {

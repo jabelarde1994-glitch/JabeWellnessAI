@@ -553,6 +553,11 @@ final class BreathingSessionModel: ObservableObject {
         BreathingAirflow(plan: plan, elapsed: elapsed, reduceMotion: reduceMotion)
     }
 
+    /// How full the 3D lungs in the figure are (BreathingLungs3D.swift). From the plan and the timer only.
+    func lungsAir(reduceMotion: Bool) -> Double {
+        BreathingFigureLungs.air(plan: plan, elapsed: elapsed, reduceMotion: reduceMotion)
+    }
+
     private let microphone: BreathingMicrophoneControlling
     private let permission: BreathingMicPermissionProviding
     private let now: () -> Date
