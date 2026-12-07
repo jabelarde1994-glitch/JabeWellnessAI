@@ -390,6 +390,10 @@ final class JabeWellnessAIUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Turn off the microphone"].firstMatch.isHittable, "Turn off is covered")
         XCTAssertTrue(app.switches["breathingVoiceToggle"].firstMatch.isHittable, "Voice switch is covered")
         attach(app, "coach-7-jabe-mic-on-scrolled")
+        // The simulator's microphone hears silence, so once the first "Breathe in" ends the message shows.
+        app.swipeDown()
+        XCTAssertTrue(waitForValue(circle, "Breathe out, 2 seconds left", timeout: 8))
+        attach(app, "coach-8-not-detected")
         app.buttons["breathingEnd"].tap()
     }
 
@@ -445,6 +449,68 @@ final class JabeWellnessAIUITests: XCTestCase {
     private func dismissBreathingGuideIfPresent(_ app: XCUIApplication) {
         let skip = app.buttons["breathingGuideSkip"]
         if skip.waitForExistence(timeout: 3) { skip.tap() }
+    }
+
+    // MARK: Tab content and the tab bar (Joel, 2026-12-08)
+
+    /// Saved-data stand-ins for this launch only: launch arguments sit in front of the app's own saved data (the
+    /// argument domain of UserDefaults) and are never written to it. Same JSON shape the app saves.
+    private static func longListArguments() -> [String] {
+        let now = Date().timeIntervalSinceReferenceDate
+        let moods = ["Happy", "Neutral", "Sad", "Anxious", "Angry"]
+        let entries: [[String: Any]] = (0..<30).map { i in
+            ["id": UUID().uuidString, "date": now - Double(i) * 86_400, "mood": moods[i % 5],
+             "reflection": "Test reflection \(i + 1): a short walk after work and a quiet evening."]
+        }
+        let sessions: [[String: Any]] = (0..<30).map { i in
+            let t = now - Double(i) * 86_400
+            return ["id": UUID().uuidString, "date": t, "dominantMood": "Neutral", "messages": [
+                ["id": UUID().uuidString, "content": "Test message \(i + 1)", "isUser": true, "mood": "Neutral", "timestamp": t],
+                ["id": UUID().uuidString, "content": "Test reply \(i + 1)", "isUser": false, "timestamp": t + 5],
+            ]]
+        }
+        func plistData(_ value: Any) -> String {
+            let data = (try? JSONSerialization.data(withJSONObject: value)) ?? Data()
+            return "<" + data.map { String(format: "%02x", $0) }.joined() + ">"
+        }
+        return ["-mm_journal", plistData(entries), "-mm_sessions", plistData(sessions)]
+    }
+
+    /// On every tab, scrolled to the very bottom, nothing is left behind the tab bar: every text and button of the
+    /// list ends above it. (iOS 26 stretches every scroll area under the see-through tab bar, so the scroll area's own
+    /// frame always reaches the screen's bottom; what matters is where the content stops.)
+    func testEveryTabsScrollingContentStopsAboveTheTabBar() throws {
+        continueAfterFailure = true                 // check every tab, not just the first that fails
+        let app = XCUIApplication()
+        app.launchArguments += Self.longListArguments()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+        let tabBar = app.tabBars.firstMatch
+        XCTAssertTrue(tabBar.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        for tab in ["Chat", "Insights", "Exercises", "Journal", "Settings"] {
+            tabBar.buttons[tab].tap()
+            let list = app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app.scrollViews.firstMatch
+            XCTAssertTrue(list.waitForExistence(timeout: 5), "\(tab): no scrolling content")
+            for _ in 0..<4 { list.swipeUp(velocity: .fast) }
+            sleep(1)                                                   // let the scroll settle
+            attach(app, "tab-\(tab.lowercased())-bottom")
+            let bar = tabBar.frame
+            guard let root = try? list.snapshot() else { XCTFail("\(tab): no snapshot"); continue }
+            var behind: [String] = []
+            var seen = 0
+            func visit(_ node: XCUIElementSnapshot) {
+                if [.staticText, .button, .textView, .textField, .switch].contains(node.elementType) {
+                    seen += 1
+                    if node.frame.maxY > bar.minY + 0.5 && node.frame.minY < bar.maxY {
+                        behind.append("'\(node.label.prefix(30))' \(node.frame)")
+                    }
+                }
+                node.children.forEach(visit)
+            }
+            visit(root)
+            XCTAssertGreaterThan(seen, 0, "\(tab): nothing found to check")
+            XCTAssertTrue(behind.isEmpty, "\(tab): behind the tab bar (\(bar.minY)): \(behind.joined(separator: "; "))")
+        }
     }
 
     private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval) -> Bool {
