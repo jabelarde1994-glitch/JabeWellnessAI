@@ -382,6 +382,90 @@ nonisolated struct BreathingActivityDetector: Sendable {
     }
 }
 
+// MARK: Streak (restored from round 3, 2026-12-08)
+
+/// The breathing streak: one completed session per calendar day; the next day adds one; a missed day starts again
+/// at 1. Ported from round 3 (fix/breathing-voice-round-3, ContentView.swift) unchanged. Separate from the mood
+/// check-in streak (StreakManager, mm_ keys), which it never reads or writes. Stored on the device only, as four plain
+/// UserDefaults values under keys of its own (three Ints and a "yyyy-MM-dd" String): no Codable data, and no key
+/// that main or any shipped build has ever used.
+nonisolated enum BreathingStreak {
+
+    nonisolated struct State: Equatable, Sendable {
+        var current:   Int
+        var longest:   Int
+        var totalDays: Int
+        var lastDay:   String?          // "yyyy-MM-dd" in the user's calendar
+
+        static let empty = State(current: 0, longest: 0, totalDays: 0, lastDay: nil)
+    }
+
+    static let milestones = [7, 14, 21, 30]
+
+    private static let currentKey   = "breathingStreakCurrent"
+    private static let longestKey   = "breathingStreakLongest"
+    private static let totalDaysKey = "breathingStreakTotalDays"
+    private static let lastDayKey   = "breathingStreakLastDay"
+
+    static func dayKey(_ date: Date, calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    private static func date(fromKey key: String, calendar: Calendar) -> Date? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    /// Whole days from the last completed day to `date`; nil if there is no last day.
+    private static func daysSinceLast(_ state: State, on date: Date, calendar: Calendar) -> Int? {
+        guard let last = state.lastDay.flatMap({ Self.date(fromKey: $0, calendar: calendar) }),
+              let now = Self.date(fromKey: dayKey(date, calendar: calendar), calendar: calendar) else { return nil }
+        return calendar.dateComponents([.day], from: last, to: now).day
+    }
+
+    /// The state after a session completed on `date`. A second session on the same day changes nothing.
+    static func record(_ state: State, on date: Date, calendar: Calendar = .current) -> State {
+        let today = dayKey(date, calendar: calendar)
+        guard state.lastDay != today else { return state }
+        let gap = daysSinceLast(state, on: date, calendar: calendar) ?? Int.max
+        guard gap > 0 else { return state }      // the clock went backwards: count nothing
+        var next = state
+        next.current   = gap == 1 ? state.current + 1 : 1
+        next.longest   = max(state.longest, next.current)
+        next.totalDays = state.totalDays + 1
+        next.lastDay   = today
+        return next
+    }
+
+    /// The streak to show: still alive if the last session was today or yesterday.
+    static func displayed(_ state: State, on date: Date, calendar: Calendar = .current) -> Int {
+        guard let gap = daysSinceLast(state, on: date, calendar: calendar), (0...1).contains(gap) else { return 0 }
+        return state.current
+    }
+
+    /// The milestone reached by this session, if it reached one just now.
+    static func newMilestone(before: State, after: State) -> Int? {
+        after != before && milestones.contains(after.current) ? after.current : nil
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> State {
+        State(current:   defaults.integer(forKey: currentKey),
+              longest:   defaults.integer(forKey: longestKey),
+              totalDays: defaults.integer(forKey: totalDaysKey),
+              lastDay:   defaults.string(forKey: lastDayKey))
+    }
+
+    static func save(_ state: State, to defaults: UserDefaults = .standard) {
+        defaults.set(state.current,   forKey: currentKey)
+        defaults.set(state.longest,   forKey: longestKey)
+        defaults.set(state.totalDays, forKey: totalDaysKey)
+        if let lastDay = state.lastDay { defaults.set(lastDay, forKey: lastDayKey) }
+        else { defaults.removeObject(forKey: lastDayKey) }
+    }
+}
+
 // MARK: Copy
 
 nonisolated enum BreathingCopy {
@@ -416,6 +500,12 @@ nonisolated enum BreathingCopy {
     /// The airflow figure's phase label, shown with the still arrows under Reduce Motion (BreathingAirflow).
     static let airflowIn = "Breathe in through your nose"
     static let airflowOut = "Breathe out through your mouth"
+
+    /// The streak line on the setup and finished screens, as in round 3.
+    static func streakLine(days: Int, badge: Int?) -> String {
+        let base = days > 0 ? "🔥 \(days)-day breathing streak" : "🔥 Start your breathing streak today"
+        return badge.map { base + " · 🏅 \($0)-day badge" } ?? base
+    }
 
     /// Everything the user can read or hear about the breathing and the microphone (BreathingCopyTests).
     static var all: [String] {
@@ -564,6 +654,12 @@ final class BreathingSessionModel: ObservableObject {
     /// end of the session, Start, or detection off. Never for Natural (no in and out phases).
     @Published private(set) var breathNotDetected = false
     @Published private(set) var plan = BreathingPlan(pace: .standard)
+    /// The breathing streak (BreathingStreak), read from the device on open and saved when a session completes.
+    @Published private(set) var streak: BreathingStreak.State
+    /// The milestone (7, 14, 21, 30 days) the session just finished reached, shown with the streak; nil otherwise.
+    @Published private(set) var newBadge: Int?
+    /// The streak to show now: 0 once a day has been missed.
+    var streakDays: Int { BreathingStreak.displayed(streak, on: now()) }
     /// The optional cue sound (BreathingSound). Saved on the device as one Bool.
     @Published var soundOn: Bool {
         didSet { defaults.set(soundOn, forKey: BreathingSound.defaultsKey) }
@@ -633,6 +729,7 @@ final class BreathingSessionModel: ObservableObject {
         self.soundOn = defaults.bool(forKey: BreathingSound.defaultsKey)
         self.voiceOn = defaults.object(forKey: Self.voiceOnKey) as? Bool ?? true
         self.lastCoach = BreathingVoiceChoice.saved(defaults.string(forKey: BreathingVoiceChoice.storageKey))
+        self.streak = BreathingStreak.load(from: defaults)
         self.now = now
         self.coachVoice.onSpeakingChange = { [weak self] speaking in self?.coachSpeaking = speaking }
     }
@@ -704,6 +801,7 @@ final class BreathingSessionModel: ObservableObject {
         elapsed = 0
         activityDetected = false
         breathNotDetected = false
+        newBadge = nil
         if micNotice == .unavailable { micNotice = nil }
         // A closing line still playing from the last session stops, and the coach hands the audio back before
         // the microphone can take it, so stopping the coach later can never cut the microphone off.
@@ -761,6 +859,7 @@ final class BreathingSessionModel: ObservableObject {
         if t >= plan.totalSeconds {
             clock.pause(at: now())
             stopMic()
+            recordCompletedSession()
             status = .finished
             if coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }
         } else {
@@ -768,6 +867,16 @@ final class BreathingSessionModel: ObservableObject {
             refreshActivity()
         }
         return due
+    }
+
+    /// A session that ran to the end counts for the streak, at any pace, with or without detection. Ending early
+    /// does not. Saved on the device only.
+    private func recordCompletedSession() {
+        let before = streak
+        let after = BreathingStreak.record(before, on: now())
+        BreathingStreak.save(after, to: defaults)
+        streak = after
+        newBadge = BreathingStreak.newMilestone(before: before, after: after)
     }
 
     // MARK: Microphone

@@ -2701,6 +2701,14 @@ struct BreathingExerciseView: View {
                             .accessibilityLabel("\(BreathingDisplay.spoken(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
                     }
 
+                    // The breathing streak (round 3, restored 2026-12-08): before a session and after one ends.
+                    if !inSession {
+                        Text(BreathingCopy.streakLine(days: model.streakDays, badge: model.newBadge))
+                            .font(.subheadline).fontWeight(.semibold).foregroundColor(.teal)
+                            .multilineTextAlignment(.center)
+                            .accessibilityIdentifier("breathingStreak")
+                    }
+
                     controls
 
                     // The figure (BreathingAirflow.swift), below the controls so Pause and End stay put: the

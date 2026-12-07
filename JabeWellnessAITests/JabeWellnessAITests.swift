@@ -2577,6 +2577,196 @@ struct BreathingSessionModelTests {
     }
 }
 
+// MARK: - Breathing streak (restored from round 3, 2026-12-08)
+// One completed session per calendar day; the next day adds one; a missed day starts again at 1. Separate from the
+// mood check-in streak (StreakManager, mm_ keys). Saved on the device only, under four plain keys of its own.
+
+struct BreathingStreakTests {
+
+    private var calendar: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC") ?? .current
+        return c
+    }
+
+    private func day(_ iso: String) -> Date {
+        ISO8601DateFormatter().date(from: iso + "T10:00:00Z") ?? .distantPast
+    }
+
+    @Test func firstSessionStartsAtOne() {
+        let s = BreathingStreak.record(.empty, on: day("2026-11-16"), calendar: calendar)
+        #expect(s == BreathingStreak.State(current: 1, longest: 1, totalDays: 1, lastDay: "2026-11-16"))
+    }
+
+    @Test func secondSessionSameDayCountsOnce() {
+        let first  = BreathingStreak.record(.empty, on: day("2026-11-16"), calendar: calendar)
+        let second = BreathingStreak.record(first, on: day("2026-11-16"), calendar: calendar)
+        #expect(second == first)
+    }
+
+    @Test func nextDayAddsOne() {
+        let first  = BreathingStreak.record(.empty, on: day("2026-11-16"), calendar: calendar)
+        let next   = BreathingStreak.record(first, on: day("2026-11-17"), calendar: calendar)
+        #expect(next.current == 2)
+        #expect(next.longest == 2)
+        #expect(next.totalDays == 2)
+    }
+
+    @Test func missedDayResetsToOneButKeepsLongestAndTotal() {
+        let state = BreathingStreak.State(current: 5, longest: 5, totalDays: 9, lastDay: "2026-11-16")
+        let after = BreathingStreak.record(state, on: day("2026-11-18"), calendar: calendar)
+        #expect(after == BreathingStreak.State(current: 1, longest: 5, totalDays: 10, lastDay: "2026-11-18"))
+    }
+
+    @Test func monthBoundaryIsStillTheNextDay() {
+        let state = BreathingStreak.State(current: 3, longest: 3, totalDays: 3, lastDay: "2026-11-30")
+        #expect(BreathingStreak.record(state, on: day("2026-12-01"), calendar: calendar).current == 4)
+    }
+
+    @Test func aClockThatWentBackwardsCountsNothing() {
+        let state = BreathingStreak.State(current: 3, longest: 3, totalDays: 3, lastDay: "2026-11-30")
+        #expect(BreathingStreak.record(state, on: day("2026-11-28"), calendar: calendar) == state)
+    }
+
+    @Test func streakShownBeforeASession() {
+        let state = BreathingStreak.State(current: 5, longest: 8, totalDays: 12, lastDay: "2026-11-16")
+        #expect(BreathingStreak.displayed(state, on: day("2026-11-16"), calendar: calendar) == 5)
+        #expect(BreathingStreak.displayed(state, on: day("2026-11-17"), calendar: calendar) == 5)
+        #expect(BreathingStreak.displayed(state, on: day("2026-11-18"), calendar: calendar) == 0)
+        #expect(BreathingStreak.displayed(.empty, on: day("2026-11-18"), calendar: calendar) == 0)
+    }
+
+    @Test func milestonesAt7_14_21_30() {
+        #expect(BreathingStreak.milestones == [7, 14, 21, 30])
+        let six = BreathingStreak.State(current: 6, longest: 6, totalDays: 6, lastDay: "2026-11-16")
+        let seven = BreathingStreak.record(six, on: day("2026-11-17"), calendar: calendar)
+        #expect(BreathingStreak.newMilestone(before: six, after: seven) == 7)
+        #expect(BreathingStreak.newMilestone(before: seven, after: seven) == nil)
+    }
+
+    /// Storage check (2026-12-08): four plain values (three Ints and one "yyyy-MM-dd" String), no Codable data, under
+    /// keys that main never uses. main's saved data is mm_sessions and mm_journal (Codable), the mood streak
+    /// (mm_currentStreak, mm_longestStreak, mm_lastCheckIn), mm_isPurchased, mm_firstLaunch and a few settings.
+    @Test func savesUnderItsOwnKeysNotTheMoodStreakKeys() throws {
+        let suite = "breathing-streak-test-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = BreathingStreak.State(current: 3, longest: 8, totalDays: 12, lastDay: "2026-11-16")
+        BreathingStreak.save(state, to: defaults)
+        #expect(BreathingStreak.load(from: defaults) == state)
+        let written = defaults.persistentDomain(forName: suite)?.keys.sorted() ?? []
+        #expect(written == ["breathingStreakCurrent", "breathingStreakLastDay", "breathingStreakLongest", "breathingStreakTotalDays"])
+        #expect(written.allSatisfy { !$0.hasPrefix("mm_") })
+        #expect(defaults.object(forKey: "breathingStreakCurrent") is Int)
+        #expect(defaults.object(forKey: "breathingStreakLastDay") is String)
+    }
+
+    @Test func theStreakLineReadsLikeRoundThree() {
+        #expect(BreathingCopy.streakLine(days: 0, badge: nil) == "🔥 Start your breathing streak today")
+        #expect(BreathingCopy.streakLine(days: 1, badge: nil) == "🔥 1-day breathing streak")
+        #expect(BreathingCopy.streakLine(days: 7, badge: 7) == "🔥 7-day breathing streak · 🏅 7-day badge")
+    }
+}
+
+/// A completed Paced Breathing session counts for the streak (it was dropped when Paced Breathing replaced round 3).
+@MainActor
+struct BreathingStreakSessionTests {
+
+    static func defaults() -> UserDefaults {
+        UserDefaults(suiteName: "BreathingStreakSessionTests-\(UUID().uuidString)") ?? .standard
+    }
+
+    static func make(_ now: FakeBreathingNow, _ defaults: UserDefaults, mic: Bool = false) -> BreathingSessionModel {
+        // Fake voice, route and sound: the real speech voice is not needed here, and many of them created at once
+        // in parallel tests crashed the simulator's TextToSpeech framework (2026-12-08).
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: FakeBreathingCoachVoice(), defaults: defaults, now: { now.date })
+        model.setMicAssist(mic)
+        return model
+    }
+
+    static func runToTheEnd(_ model: BreathingSessionModel, _ now: FakeBreathingNow) {
+        model.start()
+        now.advance(model.plan.totalSeconds + 1)
+        _ = model.tick()
+    }
+
+    static func today(_ now: FakeBreathingNow) -> String { BreathingStreak.dayKey(now.date, calendar: .current) }
+
+    @Test func aCompletedSessionCountsAndIsSavedOnTheDevice() {
+        let now = FakeBreathingNow(), defaults = Self.defaults()
+        let model = Self.make(now, defaults)
+        #expect(model.streakDays == 0)
+        Self.runToTheEnd(model, now)
+        #expect(model.status == .finished)
+        #expect(model.streakDays == 1)
+        #expect(BreathingStreak.load(from: defaults)
+                == BreathingStreak.State(current: 1, longest: 1, totalDays: 1, lastDay: Self.today(now)))
+    }
+
+    @Test func endingEarlyDoesNotCount() {
+        let now = FakeBreathingNow(), defaults = Self.defaults()
+        let model = Self.make(now, defaults)
+        model.start()
+        now.advance(5); _ = model.tick()
+        model.end()
+        #expect(model.streakDays == 0)
+        #expect(BreathingStreak.load(from: defaults) == .empty)
+    }
+
+    @Test func twoSessionsTheSameDayCountOnceAndTheNextDayAddsOne() {
+        let now = FakeBreathingNow(), defaults = Self.defaults()
+        let model = Self.make(now, defaults)
+        Self.runToTheEnd(model, now)
+        Self.runToTheEnd(model, now)
+        #expect(model.streakDays == 1)
+        now.advance(86_400)
+        let tomorrow = Self.make(now, defaults)                              // a new visit reads the saved streak
+        #expect(tomorrow.streakDays == 1)
+        Self.runToTheEnd(tomorrow, now)
+        #expect(tomorrow.streakDays == 2)
+        #expect(BreathingStreak.load(from: defaults).totalDays == 2)
+    }
+
+    @Test func everyPaceCountsWithOrWithoutDetection() {
+        for pace in BreathingPace.allCases {
+            for mic in [false, true] {
+                let now = FakeBreathingNow(), defaults = Self.defaults()
+                let model = Self.make(now, defaults, mic: mic)
+                model.pace = pace
+                Self.runToTheEnd(model, now)
+                #expect(model.streakDays == 1, "\(pace), mic \(mic)")
+            }
+        }
+    }
+
+    @Test func reachingSevenDaysShowsTheSevenDayBadge() {
+        let now = FakeBreathingNow(), defaults = Self.defaults()
+        let yesterday = BreathingStreak.dayKey(now.date.addingTimeInterval(-86_400), calendar: .current)
+        BreathingStreak.save(BreathingStreak.State(current: 6, longest: 6, totalDays: 6, lastDay: yesterday), to: defaults)
+        let model = Self.make(now, defaults)
+        #expect(model.streakDays == 6)
+        #expect(model.newBadge == nil)
+        Self.runToTheEnd(model, now)
+        #expect(model.streakDays == 7)
+        #expect(model.newBadge == 7)
+        model.start()                                                        // the badge is for the session that earned it
+        #expect(model.newBadge == nil)
+    }
+
+    @Test func aMissedDayShowsNoStreakUntilTheNextSession() {
+        let now = FakeBreathingNow(), defaults = Self.defaults()
+        let twoDaysAgo = BreathingStreak.dayKey(now.date.addingTimeInterval(-2 * 86_400), calendar: .current)
+        BreathingStreak.save(BreathingStreak.State(current: 4, longest: 4, totalDays: 4, lastDay: twoDaysAgo), to: defaults)
+        let model = Self.make(now, defaults)
+        #expect(model.streakDays == 0)
+        Self.runToTheEnd(model, now)
+        #expect(model.streakDays == 1)
+        #expect(BreathingStreak.load(from: defaults).longest == 4)
+    }
+}
+
 struct BreathingCopyTests {
     /// Words the agreed design rules out: no deep or forced breathing, no holds, no scores or numbers on the
     /// sound, no telling anyone they breathed wrong, no inhale/exhale claims about what the mic heard, no
