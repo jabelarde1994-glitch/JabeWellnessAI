@@ -12,10 +12,9 @@
 // clock (BreathingPlan.phase(at:)), and the clock only moves with Start, Pause, Resume and End.
 //
 // Sound is turned into one loudness number per 50 ms on the audio thread (MicBreathMicrophone) and dropped;
-// only the last few seconds of those numbers are kept in memory, and nothing is saved or sent. The quiet level
-// and the 1.2× threshold are the spike's MicBreathOnset (validated on device for timing,
-// docs/agent-logs/2026-11-30-microphone-breath-spike.md); the sign itself asks for sustained sound, not a new
-// rise (BreathingActivityDetector, 2026-12-06).
+// only the last few seconds of those numbers are kept in memory, and nothing is saved or sent. The sign asks for
+// sustained sound at 2× the room's quiet level, learned from the lead-in's quiet moments only (2026-12-06 to
+// 2026-12-08, BreathingActivityDetector); the spike's MicBreathOnset keeps its own 1.2× rule for timing breaths.
 //
 // Wording rules (pinned by BreathingCopyTests): no deep or forced breathing, no holds, no scores or sound
 // numbers, no inhale/exhale claims about what the microphone heard, never say a breath was wrong or missed,
@@ -297,7 +296,7 @@ nonisolated struct BreathingDisplay: Equatable, Sendable {
 
 // MARK: Activity detector
 
-/// Looks for sound above the lead-in's quiet level (the spike's MicBreathOnset baseline; 2× since 2026-12-07). It
+/// Looks for sound above the lead-in's quiet level (2× since 2026-12-07; quiet moments only since 2026-12-08). It
 /// only answers "was there breathing activity in this stretch?"; it never says what kind of breath it was.
 ///
 /// Joel's device test, 2026-12-06: this used to ask for a NEW rise in each phase (MicBreathOnset.onset, which
@@ -333,8 +332,30 @@ nonisolated struct BreathingActivityDetector: Sendable {
         self.leadInSeconds = leadInSeconds
     }
 
+    /// Joel's iPhone 11 test of 175deb4, 2026-12-08: real breaths were missed, in some sessions all of them. People
+    /// keep breathing during "Get comfortable", and the quiet level was the AVERAGE of the lead-in (the spike's
+    /// MicBreathOnset.baseline), so a breath there raised it: one soft breath (3x the room) made it 2.7x the room,
+    /// and 2x that is above the breaths themselves (BreathingActivityDetectorTests: 0 of 40 phases lit). Now the
+    /// quiet level is the average of the lead-in's QUIET values only: those no more than `quietSpread` times its
+    /// quietest moments (the value `quietReferenceShare` of the way up, so one odd dip can't set it). A room's own
+    /// slow wander stays inside that spread, so a silent room gives the same level as before; a breath does not.
+    static let quietReferenceShare = 0.05
+    static let quietSpread: Float = 1.7
+
     /// The room's quiet level, from the lead-in only. nil until any lead-in value arrives.
-    var baseline: Float? { MicBreathOnset.baseline(of: leadIn, stillSeconds: leadInSeconds) }
+    var baseline: Float? { Self.quietLevel(of: leadIn, leadInSeconds: leadInSeconds) }
+
+    /// The average of the lead-in values (`0 <= t < leadInSeconds`, numbers only) that are no more than
+    /// `quietSpread` times the value `quietReferenceShare` of the way up from the quietest. nil when there are none.
+    static func quietLevel(of points: [Point], leadInSeconds: Double) -> Float? {
+        let values = points.filter { $0.t >= 0 && $0.t < leadInSeconds && $0.envelope.isFinite }
+            .map(\.envelope).sorted()
+        guard !values.isEmpty else { return nil }
+        let reference = values[Int((Double(values.count - 1) * quietReferenceShare).rounded())]
+        let quiet = values.filter { $0 <= reference * quietSpread }
+        guard !quiet.isEmpty else { return reference }
+        return Float(quiet.reduce(0.0) { $0 + Double($1) } / Double(quiet.count))
+    }
 
     var keptCount: Int { recent.count }
 

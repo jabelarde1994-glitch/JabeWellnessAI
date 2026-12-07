@@ -2078,6 +2078,105 @@ struct BreathingActivityDetectorTests {
     @Test func breathingUsesTwiceTheQuietLevelAndTheSpikeKeepsItsOwnRule() {
         #expect(BreathingActivityDetector.thresholdMultiple == 2)
         #expect(MicBreathOnset.thresholdMultiple == 1.2)
+        #expect(BreathingActivityDetector.sustainSeconds == 0.3)
+        #expect(BreathingActivityDetector.quietFloor == 0.000_316)
+    }
+
+    // MARK: Real breaths missed (Joel's iPhone 11 test of 175deb4, 2026-12-08)
+    // With the 2x rule the sign stopped lighting in a silent room, but it now missed real breaths: some sessions lit,
+    // some did not. People keep breathing during the 3 s "Get comfortable". The quiet level was the AVERAGE of the
+    // lead-in, so a breath there raised it, and 2x that average sits above the breaths themselves. These breaths are
+    // soft (3 times the room's level, about +10 dB) over a steady room, built the same way as the tests above.
+
+    /// One breath-like sound per stretch of `windows`, from 0.3 s after it starts to 0.5 s before it ends, plus
+    /// whatever `leadIn` breaths are given, over a steady room hiss (0.001, the iPhone 11's quiet room).
+    static func softBreathing(_ windows: [BreathingWindow], leadIn: [(Double, Double)], seconds: Double) -> [Float] {
+        let breaths = leadIn + windows.map { ($0.start + 0.3, $0.end - 0.5) }
+        return RoomNoise.wandering(seconds: seconds, sigmaDB: 0, seed: 5, breaths: breaths, breathGain: 3)
+    }
+
+    /// The quiet level `samples` give the detector (the lead-in only), as `litWindows` feeds it.
+    static func quietLevel(_ samples: [Float]) -> Float? {
+        var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for p in follower.add(samples, startingAt: 0) where p.t >= 0.25 && p.t < 3 { detector.add(p) }
+        return detector.baseline
+    }
+
+    /// One settling breath during "Get comfortable" (0.3 s to 2.5 s), then a soft breath in every phase.
+    /// Before the fix: no phase lit at any pace, because the quiet level came out at about 2.7 times the room.
+    @Test func aSettlingBreathInTheLeadInDoesNotHideTheSoftBreathsAfterIt() {
+        for pace in BreathingPace.allCases {
+            let windows = Self.windows(for: pace)
+            let samples = Self.softBreathing(windows, leadIn: [(0.3, 2.5)], seconds: 124)
+            let quiet = Self.quietLevel(samples) ?? 0
+            #expect(Self.litWindows(samples, pace) == windows.count,
+                    "\(pace): \(Self.litWindows(samples, pace)) of \(windows.count) lit, quiet level \(quiet / 0.001)x the room")
+        }
+    }
+
+    /// Already breathing when Start is tapped: the microphone opens mid-breath, then a whole breath, with only two
+    /// short pauses (about a second in all) at the turns, straight on into the Standard phases.
+    @Test func breathingAlreadyGoingWhenTheMicrophoneOpensIsFoundInEveryPhase() {
+        let windows = Self.windows(for: .standard)
+        let leadIn = [(0.0, 0.9), (1.4, 2.6)]                      // the end of one breath, then a whole one
+        let samples = Self.softBreathing(windows, leadIn: leadIn, seconds: 124)
+        #expect(Self.litWindows(samples, .standard) == windows.count,
+                "\(Self.litWindows(samples, .standard)) of \(windows.count) lit")
+    }
+
+    /// The quiet level is the room, not the breathing: with a breath in the lead-in it stays within 1.3 times the
+    /// room's own level (before the fix: about 2.7 times), and with no breath it is the room's level as before.
+    @Test func theQuietLevelIsTheRoomEvenWhenTheLeadInHasABreath() {
+        let windows = Self.windows(for: .standard)
+        let withBreath = Self.quietLevel(Self.softBreathing(windows, leadIn: [(0.3, 2.5)], seconds: 6)) ?? 0
+        let without = Self.quietLevel(Self.softBreathing(windows, leadIn: [], seconds: 6)) ?? 0
+        #expect(withBreath < 0.0013, "quiet level \(withBreath / 0.001)x the room")
+        #expect(abs(without - 0.001) < 0.0001, "quiet level \(without / 0.001)x the room")
+    }
+
+    /// The earlier fix stays: digital silence, faint hiss, a steady room and a loud steady fan, from the lead-in on,
+    /// never light the sign at any pace, and no phase counts as having breathing.
+    @Test func aSilentRoomAndSteadyNoiseStillNeverLightTheSign() {
+        for level in [0.0, 0.0002, 0.001, 0.01] {
+            var generator = RoomNoise.Generator(state: 21)
+            let samples = (0..<Int(124 * RoomNoise.sampleRate)).map { _ in Float(generator.normal() * level) }
+            var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            let points = follower.add(samples, startingAt: 0).filter { $0.t >= 0.25 }
+            for pace in BreathingPace.allCases {
+                #expect(Self.litWindows(samples, pace) == 0, "\(pace), level \(level)")
+                var detector = BreathingActivityDetector(leadInSeconds: 3)
+                let plan = BreathingPlan(pace: pace)
+                var signOn = 0
+                for p in points where p.t < plan.totalSeconds {
+                    detector.add(p)
+                    if let window = plan.detectionWindow(at: p.t), detector.isActive(in: window, at: p.t) { signOn += 1 }
+                }
+                #expect(signOn == 0, "\(pace), level \(level): the sign lit \(signOn) times")
+            }
+        }
+    }
+
+    /// The quiet level now leans on the lead-in's quietest moments, so one odd dip there (a glitch, a door closing
+    /// off a sound) must not make an ordinary room count as breathing.
+    @Test func oneDipInTheLeadInDoesNotMakeTheRoomCountAsBreathing() {
+        for seed in [UInt64(1), 2, 3] {
+            var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            let room = RoomNoise.wandering(seconds: 124, sigmaDB: 1.5, seed: seed)
+            var detector = BreathingActivityDetector(leadInSeconds: 3)
+            var lit = 0
+            var next = 0
+            let points = follower.add(room, startingAt: 0).filter { $0.t >= 0.25 }
+            for window in Self.windows(for: .standard) {
+                while next < points.count, points[next].t < window.end {
+                    let p = points[next]
+                    detector.add(abs(p.t - 1.5) < 0.01 ? Point(t: p.t, rms: 0, envelope: p.envelope * 0.3) : p)
+                    next += 1
+                }
+                if detector.activityDetected(in: window) { lit += 1 }
+            }
+            #expect(lit == 0, "seed \(seed): \(lit) of 40 lit")
+        }
     }
 }
 
@@ -2581,16 +2680,50 @@ struct BreathingSessionModelTests {
         }
     }
 
+    /// Joel's iPhone 11 test of 175deb4, 2026-12-08, through the whole model as the screen runs it: someone breathing
+    /// softly (3x the room) from "Get comfortable" on. The sign lights in every Breathe in and Breathe out, and the
+    /// "not detected" message never shows. Before the fix: the sign never lit and the message showed after each phase.
+    @Test func softBreathingFromTheLeadInLightsTheSignInEveryPhase() {
+        let now = FakeBreathingNow()
+        let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
+        model.setMicAssist(true)
+        model.start()
+        let windows = BreathingActivityDetectorTests.windows(for: .standard, seconds: 12)
+        let samples = BreathingActivityDetectorTests.softBreathing(windows, leadIn: [(0.3, 2.5)],
+                                                                   seconds: model.plan.totalSeconds + 1)
+        var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+        var litPhases: [BreathingPhase] = []
+        var sawMessage = false
+        for point in follower.add(samples, startingAt: 0) where model.status == .running {
+            now.advance(0.05)
+            model.receive([point])
+            _ = model.tick()
+            if model.activityDetected, litPhases.last != model.phase { litPhases.append(model.phase) }
+            if model.breathNotDetected { sawMessage = true }
+        }
+        #expect(model.status == .finished)
+        #expect(litPhases == [.breatheIn(1), .breatheOut(1), .breatheIn(2), .breatheOut(2)])
+        #expect(!sawMessage)
+    }
+
     /// Joel, 2026-12-07: the detection change must not touch anything else. Three models on the same clock with
     /// Alex picked and the voice on: detection off, detection on in a silent-but-noisy room, and detection on with
     /// loud breathing all the way. The timer and its phases, the cues, the session clock, the circle, the airflow,
     /// the 3D lungs and the video are identical in all three; the coach says exactly the same in the two
     /// detection-on models (silent with the microphone on, as before). Only the sign and the message differ.
+    /// 2026-12-08 (quiet level from the lead-in's quiet moments): a fourth model hears soft breathing from the
+    /// lead-in on, the case that fix changed, and its sign does light; everything else still matches.
     @Test func detectionNeverChangesTheTimerCuesCoachVideoLungsOrFigure() {
+        #expect(BreathingPlan.leadInSeconds == 3)
+        #expect(BreathingPlan.cueLeadSeconds == 0.5)
+        #expect([BreathingPlan(pace: .standard), BreathingPlan(pace: .slower), BreathingPlan(pace: .natural)]
+                    .map(\.totalSeconds) == [15, 11, 123])
+        #expect(BreathingFigure.videoFileName == "Jabe_breath_cloud.mp4")
         for pace in BreathingPace.allCases {
-            let nows = [FakeBreathingNow(), FakeBreathingNow(), FakeBreathingNow()]
-            let voices = [FakeBreathingCoachVoice(), FakeBreathingCoachVoice(), FakeBreathingCoachVoice()]
-            let models = (0..<3).map { i in
+            let nows = [FakeBreathingNow(), FakeBreathingNow(), FakeBreathingNow(), FakeBreathingNow()]
+            let voices = [FakeBreathingCoachVoice(), FakeBreathingCoachVoice(), FakeBreathingCoachVoice(),
+                          FakeBreathingCoachVoice()]
+            let models = (0..<4).map { i in
                 BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
                                       route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
                                       coachVoice: voices[i],
@@ -2605,15 +2738,25 @@ struct BreathingSessionModelTests {
             }
             var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
             let room = follower.add(RoomNoise.cyclingFan(seconds: models[0].plan.totalSeconds + 1, seed: 1), startingAt: 0)
+            var breathFollower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            let size = pace.phaseSeconds ?? BreathingPlan.naturalWindowSeconds
+            let breathing = breathFollower.add(BreathingActivityDetectorTests.softBreathing(
+                BreathingActivityDetectorTests.windows(for: pace, seconds: models[0].plan.totalSeconds - 3)
+                    .filter { $0.end - $0.start == size }, leadIn: [(0.3, 2.5)],
+                seconds: models[0].plan.totalSeconds + 1), startingAt: 0)
+            var breathingLit = 0
             var step = 0
             while models[0].status == .running {
                 nows.forEach { $0.advance(0.05) }
                 let t = Double(step + 1) * 0.05
                 if step < room.count { models[1].receive([room[step]]) }
                 models[2].receive([Point(t: t, rms: 0.2, envelope: 0.2)])
+                if step < breathing.count { models[3].receive([breathing[step]]) }
                 step += 1
                 let due = models.map { $0.tick() }
-                #expect(due[0] == due[1] && due[1] == due[2], "\(pace) cues at \(t)")
+                voices[3].onSpeakingChange?(false)          // the fake never finishes a line; end each one at once
+                if models[3].activityDetected { breathingLit += 1 }
+                #expect(due[0] == due[1] && due[1] == due[2] && due[2] == due[3], "\(pace) cues at \(t)")
                 for model in models.dropFirst() {
                     #expect(model.status == models[0].status)
                     #expect(model.elapsed == models[0].elapsed)
@@ -2631,8 +2774,9 @@ struct BreathingSessionModelTests {
                 }
             }
             #expect(models.allSatisfy { $0.status == .finished }, "\(pace)")
-            #expect(voices[1].said == voices[2].said, "\(pace): the coach")
+            #expect(voices[1].said == voices[2].said && voices[2].said == voices[3].said, "\(pace): the coach")
             #expect(!voices[0].said.isEmpty, "\(pace): with detection off the coach speaks the cues")
+            #expect(breathingLit > 0, "\(pace): the soft breathing never lit the sign")
         }
     }
 }
