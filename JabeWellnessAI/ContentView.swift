@@ -2800,8 +2800,8 @@ struct BreathingExerciseView: View {
         .accessibilityIdentifier("breathingMicIndicator")
     }
 
-    /// The coach while a session runs: portrait (glowing while speaking), name, and the Voice switch. With
-    /// detection on the coach is silent, and the bar says so.
+    /// The coach while a session runs: portrait (glowing while speaking), name, and the Voice switch. Since option B
+    /// (2026-12-08) the coach speaks with detection on too, so there is no "voice is off" note any more.
     private func coachBar(_ coach: BreathingVoiceChoice) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -2816,12 +2816,6 @@ struct BreathingExerciseView: View {
                 .fixedSize()
                 .tint(.teal)
                 .accessibilityIdentifier("breathingVoiceToggle")
-            }
-            if model.voiceOn && model.micAssistOn {
-                Text(BreathingCoachScript.voiceOffWithMicrophone(for: coach))
-                    .font(.caption).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("breathingCoachMicNote")
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -2869,11 +2863,7 @@ struct BreathingExerciseView: View {
                 }
                 .tint(.teal)
                 .accessibilityIdentifier("breathingVoiceToggle")
-                if model.voiceOn && model.micAssistOn {
-                    Text(BreathingCoachScript.voiceOffWithMicrophone(for: coach))
-                        .font(.caption).foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if model.voiceOn && model.coachVoiceIsBasic {
+                if model.voiceOn && model.coachVoiceIsBasic {
                     Text(BreathingCoachScript.betterVoiceTip(for: coach))
                         .font(.caption).foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

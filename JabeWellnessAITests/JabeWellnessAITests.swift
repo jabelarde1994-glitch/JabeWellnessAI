@@ -2434,6 +2434,66 @@ struct BreathingSessionModelTests {
         #expect(!model.breathNotDetected)                                    // it had breathing
     }
 
+    // MARK: The coach's voice in the microphone (option B, Joel 2026-12-08)
+    // The coach speaks with detection on, so the microphone hears the speaker. While the coach speaks (from the
+    // engine's "speaking" to its "done" plus a short echo tail), what the microphone hears is ignored: it can't light
+    // the sign and doesn't count towards the quiet level. The speech engine's callbacks are driven by hand here.
+
+    static func feedWithCoach(_ model: BreathingSessionModel, _ now: FakeBreathingNow, _ micT: inout Double,
+                              seconds: Double, envelope: Float, check: (BreathingSessionModel) -> Void = { _ in }) {
+        var left = seconds
+        while left > 1e-9 {
+            now.advance(0.05)
+            model.receive([Point(t: micT, rms: envelope, envelope: envelope)])
+            micT += 0.05
+            left -= 0.05
+            _ = model.tick()
+            check(model)
+        }
+    }
+
+    @Test func theCoachsVoiceAloneNeverLightsTheSign() {
+        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: voice, defaults: BreathingCoachTests.defaults(), now: { now.date })
+        model.setMicAssist(true)
+        model.start()
+        var micT = 0.0
+        let neverLit: (BreathingSessionModel) -> Void = { #expect(!$0.activityDetected, "lit at \($0.elapsed)") }
+        Self.feedWithCoach(model, now, &micT, seconds: 2.5, envelope: 0.01, check: neverLit)   // quiet lead-in
+        voice.onSpeakingChange?(true)                                                     // "Breathe in, 3 seconds"
+        Self.feedWithCoach(model, now, &micT, seconds: 1.5, envelope: 0.2, check: neverLit)    // loud in the mic
+        voice.onSpeakingChange?(false)
+        Self.feedWithCoach(model, now, &micT, seconds: 1.5, envelope: 0.01, check: neverLit)
+        voice.onSpeakingChange?(true)                                                     // "Breathe out, 3 seconds"
+        Self.feedWithCoach(model, now, &micT, seconds: 1.5, envelope: 0.2, check: neverLit)
+        voice.onSpeakingChange?(false)
+        Self.feedWithCoach(model, now, &micT, seconds: 2.1, envelope: 0.01, check: neverLit)
+        #expect(model.phase == .breatheIn(2))
+    }
+
+    /// The voice during the lead-in doesn't raise the quiet level, so a soft breath (3x the room) right after a short
+    /// coach line still lights the sign.
+    @Test func aRealBreathJustAfterAShortCoachLineStillLightsTheSign() {
+        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: voice, defaults: BreathingCoachTests.defaults(), now: { now.date })
+        model.setMicAssist(true)
+        model.start()
+        var micT = 0.0
+        Self.feedWithCoach(model, now, &micT, seconds: 2.5, envelope: 0.01)          // quiet lead-in
+        voice.onSpeakingChange?(true)                                            // a short line, 2.5 s to 3.5 s
+        Self.feedWithCoach(model, now, &micT, seconds: 1, envelope: 0.2)
+        voice.onSpeakingChange?(false)
+        Self.feedWithCoach(model, now, &micT, seconds: 0.5, envelope: 0.01)          // the echo tail and a moment
+        #expect(!model.activityDetected)
+        Self.feedWithCoach(model, now, &micT, seconds: 0.6, envelope: 0.03)          // a soft breath, 4.0 s to 4.6 s
+        #expect(model.phase == .breatheIn(1))
+        #expect(model.activityDetected)
+    }
+
     @Test func theNotDetectedMessageNeverShowsWithDetectionOffOrForNatural() {
         for (pace, micOn) in [(BreathingPace.standard, false), (.slower, false), (.natural, true), (.natural, false)] {
             let now = FakeBreathingNow()
@@ -3274,8 +3334,7 @@ struct BreathingCoachTests {
     @Test func coachWordsFollowTheBreathingWordingRules() {
         var all = BreathingCoachScript.all
         all += BreathingVoiceChoice.allCases.flatMap {
-            [$0.coachName, $0.voiceDescription, BreathingCoachScript.betterVoiceTip(for: $0),
-             BreathingCoachScript.voiceOffWithMicrophone(for: $0)]
+            [$0.coachName, $0.voiceDescription, BreathingCoachScript.betterVoiceTip(for: $0)]
         }
         for pace in BreathingPace.allCases {
             all += BreathingPlan(pace: pace).cues.map(BreathingCoachScript.line(for:))
@@ -3315,17 +3374,29 @@ struct BreathingCoachTests {
         #expect(coached.status == .finished)
     }
 
-    /// Same rule as the cue sound: with detection on, the speaker stays quiet so it can never feed the microphone.
-    @Test func withDetectionOnTheCoachIsSilentAndTheTimerRunsTheSame() {
-        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
-        let model = Self.make(voice: voice, now: now)
+    /// Joel, option B (2026-12-08): the coach speaks with detection on too, with or without headphones, and the
+    /// microphone stays on all session. (The detector ignores what it hears while the coach speaks:
+    /// BreathingSessionModelTests.theCoachsVoiceAloneNeverLightsTheSign.) The timer is the same.
+    @Test func withDetectionOnTheCoachStillSpeaksAndTheMicrophoneStaysOn() {
+        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow(), mic = FakeBreathingMicrophone()
+        let model = BreathingSessionModel(microphone: mic, permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: voice, defaults: Self.defaults(), now: { now.date })
         model.pickCoach(.alex)
         model.setMicAssist(true)
         #expect(model.micAssistOn)
-        #expect(!model.coachVoiceActive)
-        let dueTicks = Self.run(model, now)
-        #expect(voice.said.isEmpty)
-        #expect(dueTicks.flatMap { $0 } == BreathingPlan(pace: .standard).cues)
+        #expect(model.coachVoiceActive)
+        #expect(BreathingCoachScript.shouldSpeak(voiceOn: true, coach: .alex, micAssistOn: true))
+        model.start()
+        var due: [BreathingCue] = []
+        while model.status == .running {
+            #expect(mic.isOn && model.micActive, "at \(model.elapsed)")
+            now.advance(0.1)
+            due += model.tick()
+        }
+        let cues = BreathingPlan(pace: .standard).cues
+        #expect(due == cues)
+        #expect(voice.said == cues.map(BreathingCoachScript.line(for:)) + [BreathingCoachScript.closingLine])
     }
 
     @Test func noCoachOrVoiceOffMeansSilence() {

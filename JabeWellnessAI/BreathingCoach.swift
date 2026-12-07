@@ -74,10 +74,6 @@ nonisolated enum BreathingCoachScript {
         }
     }
 
-    static func voiceOffWithMicrophone(for coach: BreathingVoiceChoice) -> String {
-        "\(coach.coachName)'s voice is off while breathing activity detection is on. The cues stay on screen."
-    }
-
     /// How to get a better voice (round 3, 2026-11-21: names no menu path, because Apple moves and renames them).
     static let betterVoiceSteps = "For a more natural voice, open Settings and type \"Voices\" or \"Spoken\" in the "
         + "search field at the top. Choose English voices and download one marked Enhanced or Premium, such as "
@@ -99,9 +95,11 @@ nonisolated enum BreathingCoachScript {
     static let voiceRate: Float = 0.46
     static let preLineDelay: TimeInterval = 0.05
 
-    /// Speaks only with a coach picked, the voice on, and the microphone off.
+    /// Speaks with a coach picked and the voice on. Joel, option B (2026-12-08): with breathing activity detection on
+    /// too, with or without headphones; the detector ignores the microphone while the coach speaks
+    /// (BreathingSessionModel.coachEchoSeconds). `micAssistOn` no longer silences the coach.
     static func shouldSpeak(voiceOn: Bool, coach: BreathingVoiceChoice?, micAssistOn: Bool) -> Bool {
-        voiceOn && coach != nil && !micAssistOn
+        voiceOn && coach != nil
     }
 }
 
@@ -256,9 +254,12 @@ final class SystemBreathingCoachVoice: NSObject, BreathingCoachSpeaking, AVSpeec
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    /// Plays through the silent switch and lowers other audio (music) while the coach speaks.
+    /// Plays through the silent switch and lowers other audio (music) while the coach speaks. When the microphone
+    /// already runs (play-and-record, BreathingSession), the coach speaks through that session and leaves it alone:
+    /// switching to playback would stop the microphone.
     private func prepareAudioSession() {
         guard !ownsAudioSession else { return }
+        if SystemBreathingMicrophone.isRunning { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .spokenAudio, options: .duckOthers)

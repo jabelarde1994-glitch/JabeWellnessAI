@@ -367,7 +367,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         attach(app, "coach-5-jabe-running")
         app.buttons["breathingEnd"].tap()
 
-        // With detection on, the coach stays quiet and the bar says so; the timer runs the same.
+        // With detection on, the coach speaks too (option B, 2026-12-08); the timer runs the same.
         XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
         app.switches["breathingMicToggle"].firstMatch.tap()
         let proceed = app.buttons["breathingMicContinue"]

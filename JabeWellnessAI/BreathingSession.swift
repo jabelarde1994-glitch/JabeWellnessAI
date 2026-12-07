@@ -547,15 +547,19 @@ final class SystemBreathingMicPermission: BreathingMicPermissionProviding {
 }
 
 final class SystemBreathingMicrophone: BreathingMicrophoneControlling {
+    /// True while the microphone holds the audio session; the coach then speaks through it (BreathingCoach).
+    private(set) static var isRunning = false
+
     private let microphone = MicBreathMicrophone()
     private var running = false
 
     func start(onPoints: @escaping @Sendable ([MicBreathEnvelopeFollower.Point]) -> Void) throws {
         guard !running else { return }
         let session = AVAudioSession.sharedInstance()
-        // Same settings as the device-tested spike: measurement mode turns off automatic volume, so a rise
-        // in sound is a real rise.
-        try session.setCategory(.record, mode: .measurement, options: [])
+        // Same mode as the device-tested spike: measurement mode turns off automatic volume, so a rise in sound is a
+        // real rise. Play-and-record (option B, 2026-12-08) so the coach can speak while the microphone listens:
+        // out of the loudspeaker, not the earpiece, and to Bluetooth headphones without taking their microphone.
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothA2DP])
         try session.setActive(true)
         do {
             try microphone.start { points, _ in onPoints(points) }
@@ -564,11 +568,13 @@ final class SystemBreathingMicrophone: BreathingMicrophoneControlling {
             throw error
         }
         running = true
+        Self.isRunning = true
     }
 
     func stop() {
         guard running else { return }
         running = false
+        Self.isRunning = false
         microphone.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -639,6 +645,10 @@ final class BreathingSessionModel: ObservableObject {
     /// The first 50 ms values after the microphone starts are skipped: the smoothing climbs from zero there,
     /// which could look like a rise.
     static let micWarmupSeconds = 0.25
+    /// Option B (2026-12-08): the coach speaks while the microphone listens, so the microphone hears the coach. From
+    /// the coach's line starting until this long after it ends (the smoothing's fall and the room's echo), what the
+    /// microphone hears is ignored: it never lights the sign and never counts towards the quiet level.
+    static let coachEchoSeconds = 0.4
 
     @Published var pace: BreathingPace = .standard
     @Published var showMicExplainer = false
@@ -711,6 +721,10 @@ final class BreathingSessionModel: ObservableObject {
     private var micOffset: Double?
     /// Session-clock time from which the microphone's values count (its start plus the warm-up); nil while off.
     private var micHeardFrom: Double?
+    /// When the coach's current line started (session clock); nil while the coach is quiet.
+    private var coachSpeechStart: Double?
+    /// Finished coach lines, start to end plus `coachEchoSeconds` (session clock). Only recent ones are kept.
+    private var coachSpeechWindows: [BreathingWindow] = []
 
     /// nil means the real microphone, permission, audio route, sound player and coach voice; tests pass fakes.
     init(microphone: BreathingMicrophoneControlling? = nil,
@@ -731,7 +745,7 @@ final class BreathingSessionModel: ObservableObject {
         self.lastCoach = BreathingVoiceChoice.saved(defaults.string(forKey: BreathingVoiceChoice.storageKey))
         self.streak = BreathingStreak.load(from: defaults)
         self.now = now
-        self.coachVoice.onSpeakingChange = { [weak self] speaking in self?.coachSpeaking = speaking }
+        self.coachVoice.onSpeakingChange = { [weak self] speaking in self?.coachSpeechChanged(speaking) }
     }
 
     // MARK: Coach
@@ -748,6 +762,25 @@ final class BreathingSessionModel: ObservableObject {
         coach = choice
         defaults.set(choice.rawValue, forKey: BreathingVoiceChoice.storageKey)
         coachVoiceIsBasic = coachVoice.use(choice)
+    }
+
+    /// Keeps the coach's speech windows on the session clock, for the detector to ignore (option B).
+    private func coachSpeechChanged(_ speaking: Bool) {
+        coachSpeaking = speaking
+        let t = clock.elapsed(at: now())
+        if speaking {
+            if coachSpeechStart == nil { coachSpeechStart = t }
+        } else if let start = coachSpeechStart {
+            coachSpeechWindows.append(BreathingWindow(start: start, end: t + Self.coachEchoSeconds))
+            coachSpeechWindows.removeAll { $0.end < t - BreathingActivityDetector.keepSeconds }
+            coachSpeechStart = nil
+        }
+    }
+
+    /// True when the microphone value at session time `t` may be the coach's voice.
+    private func heardDuringCoachSpeech(_ t: Double) -> Bool {
+        if let start = coachSpeechStart, t >= start { return true }
+        return coachSpeechWindows.contains { t >= $0.start && t < $0.end }
     }
 
     private func silenceCoach() {
@@ -806,6 +839,8 @@ final class BreathingSessionModel: ObservableObject {
         // A closing line still playing from the last session stops, and the coach hands the audio back before
         // the microphone can take it, so stopping the coach later can never cut the microphone off.
         silenceCoach()
+        coachSpeechStart = nil
+        coachSpeechWindows = []
         clock.start(at: now())
         status = .running
         if micAssistOn { startMic() }
@@ -816,8 +851,8 @@ final class BreathingSessionModel: ObservableObject {
         clock.pause(at: now())
         elapsed = min(clock.elapsed(at: now()), plan.totalSeconds)
         status = .paused
+        silenceCoach()          // the coach first, so it never speaks into an audio session being closed
         stopMic()
-        silenceCoach()
     }
 
     func resume() {
@@ -829,8 +864,8 @@ final class BreathingSessionModel: ObservableObject {
 
     /// Ends the session and goes back to the setup screen. Also used when the screen closes.
     func end() {
-        stopMic()
         silenceCoach()
+        stopMic()
         clock = BreathingClock()
         elapsed = 0
         activityDetected = false
@@ -852,7 +887,8 @@ final class BreathingSessionModel: ObservableObject {
             due.forEach(soundPlayer.play)
         }
         // The coach says the newest cue that came due, cutting off the last line, so the voice keeps to the timer.
-        // Silent with no coach, the voice off, or the microphone on.
+        // Silent with no coach or the voice off. With the microphone on it speaks too (option B); the detector
+        // ignores the microphone while it does.
         if let cue = due.last, coachVoiceActive {
             coachVoice.say(BreathingCoachScript.line(for: cue))
         }
@@ -887,7 +923,9 @@ final class BreathingSessionModel: ObservableObject {
         let offset = micOffset ?? (clock.elapsed(at: now()) - last.t)
         micOffset = offset
         for point in points where point.t >= Self.micWarmupSeconds {
-            detector.add(MicBreathEnvelopeFollower.Point(t: point.t + offset, rms: point.rms, envelope: point.envelope))
+            let t = point.t + offset
+            guard !heardDuringCoachSpeech(t) else { continue }        // the coach's voice, not breathing
+            detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope))
         }
         refreshActivity()
     }
