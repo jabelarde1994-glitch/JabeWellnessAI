@@ -72,9 +72,10 @@ nonisolated enum BreathingFigureLungs {
         return min(1, max(0, (scale - 1) / growth))
     }
 
-    /// Joel, 2026-12-07: the 3D lungs stay on Standard and Slower, on the video as on the drawn figure. Natural has
-    /// no in and out to fill and empty with, so none are drawn there.
-    static func shown(pace: BreathingPace) -> Bool { pace.phaseSeconds != nil }
+    /// Joel, 2026-12-08: the lungs look the same as in the "How it works" guide. Like the guide, the figure shows the
+    /// video's own lungs when the video is there (the video follows the cue timer, so they fill on "Breathe in" and
+    /// empty on "Breathe out"), and these 3D lungs only on the drawn fallback. Natural has no in and out: none.
+    static func shown(pace: BreathingPace, figureIsVideo: Bool) -> Bool { pace.phaseSeconds != nil && !figureIsVideo }
 }
 
 // MARK: The model (round 3, unchanged apart from dropping the round-3 timer hooks)

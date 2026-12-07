@@ -3586,10 +3586,25 @@ struct BreathingFigureLungsTests {
 
     // Joel, 2026-12-07: the figure's airflow and 3D lungs stay exactly as they are on Standard and Slower, now on top
     // of the real-breathing video. Natural has no in and out phases, so it shows the video alone.
-    @Test func theLungsStayOnStandardAndSlowerWithTheVideoAndAreNotDrawnForNatural() {
-        #expect(BreathingFigureLungs.shown(pace: .standard))
-        #expect(BreathingFigureLungs.shown(pace: .slower))
-        #expect(!BreathingFigureLungs.shown(pace: .natural))
+    // Joel, 2026-12-08: the Paced Breathing lungs must look the same as the "How it works" guide's. The guide shows
+    // the video and its own lungs, and the 3D lungs only when the video file is missing. The figure now does the
+    // same: over the video, no 3D lungs (the video's lungs fill and empty on the cue timer, since the video follows
+    // it); on the drawn fallback, the same 3D lungs the guide falls back to. None for Natural.
+    @Test func theFigureShowsTheSameLungsAsTheHowItWorksGuide() {
+        #expect(BreathingFigure.videoFileName == BreathingGuide.videoFileName)          // the same video and lungs
+        for pace in [BreathingPace.standard, .slower] {
+            #expect(!BreathingFigureLungs.shown(pace: pace, figureIsVideo: true), "\(pace)")
+            #expect(BreathingFigureLungs.shown(pace: pace, figureIsVideo: false), "\(pace)")
+        }
+        #expect(!BreathingFigureLungs.shown(pace: .natural, figureIsVideo: true))
+        #expect(!BreathingFigureLungs.shown(pace: .natural, figureIsVideo: false))
+        // The video's lungs are fullest at 3.0 s (BreathingGuide), the end of its breath in; on the figure that is
+        // the end of "Breathe in" at Standard and Slower.
+        for pace in [BreathingPace.standard, .slower] {
+            let plan = BreathingPlan(pace: pace)
+            let endOfIn = BreathingPlan.leadInSeconds + (pace.phaseSeconds ?? 0)
+            #expect(abs(BreathingFigure.videoTime(plan: plan, elapsed: endOfIn) - BreathingGuide.stepSeconds) < 1e-9)
+        }
     }
 }
 

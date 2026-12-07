@@ -306,9 +306,10 @@ struct BreathingAirflowPanel: View {
     var videoPlaying = false
 
     var body: some View {
-        // 2026-12-07: the 3D lungs sit inside the figure, under the airflow line, on Standard and Slower, over the
-        // video as over the drawn figure (which then leaves out its flat lungs). None for Natural.
-        let lungs = BreathingFigureLungs.shown(pace: pace) ? lungsAir : nil
+        // 2026-12-08: the same lungs as the "How it works" guide: the video's own lungs when the video is there; the
+        // 3D lungs, under the airflow line, only on the drawn fallback (which then leaves out its flat lungs).
+        let figureIsVideo = BreathingFigure.videoURL() != nil
+        let lungs = BreathingFigureLungs.shown(pace: pace, figureIsVideo: figureIsVideo) ? lungsAir : nil
         VStack(spacing: 8) {
             ZStack {
                 BreathingFigureBackground(drawsLungs: lungs == nil, videoTime: videoTime,
