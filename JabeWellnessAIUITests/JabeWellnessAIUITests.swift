@@ -378,7 +378,18 @@ final class JabeWellnessAIUITests: XCTestCase {
         }
         app.buttons["breathingStart"].tap()
         XCTAssertTrue(waitForValue(circle, "Breathe in, 2 seconds left", timeout: 10))
+        // Joel, 2026-12-08: the "Microphone on" bar and the coach bar stack cleanly, also after a scroll.
+        let micBar = app.otherElements["breathingMicIndicator"].firstMatch
+        let coachBar = app.otherElements["breathingCoachBar"].firstMatch
+        XCTAssertTrue(micBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(coachBar.exists)
+        XCTAssertLessThanOrEqual(micBar.frame.maxY, coachBar.frame.minY, "mic bar \(micBar.frame) over coach bar \(coachBar.frame)")
         attach(app, "coach-6-jabe-mic-on")
+        app.swipeUp()
+        XCTAssertLessThanOrEqual(micBar.frame.maxY, coachBar.frame.minY, "after a scroll: \(micBar.frame) / \(coachBar.frame)")
+        XCTAssertTrue(app.buttons["Turn off the microphone"].firstMatch.isHittable, "Turn off is covered")
+        XCTAssertTrue(app.switches["breathingVoiceToggle"].firstMatch.isHittable, "Voice switch is covered")
+        attach(app, "coach-7-jabe-mic-on-scrolled")
         app.buttons["breathingEnd"].tap()
     }
 

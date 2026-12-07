@@ -2683,13 +2683,13 @@ struct BreathingExerciseView: View {
     }
 
     private var exercise: some View {
+        ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 20) {
-                    if model.micActive { micIndicator }
-
                     // The picked coach (BreathingCoach.swift) speaks the timer's cues; the portrait glows while
                     // a line plays. The Voice switch mutes or unmutes without stopping the timer.
                     breathingCircle
+                        .id("breathingTop")
 
                     if inSession {
                         if model.micAssistOn { activityLine }
@@ -2736,13 +2736,26 @@ struct BreathingExerciseView: View {
                 }
                 .padding(24)
             }
-            // The coach bar is pinned under the navigation bar, outside the scroll view, so a scrolled
-            // screen can never slide it under Done.
+            // The "Microphone on" bar and the coach bar are pinned under the navigation bar, outside the scroll
+            // view, stacked one above the other (2026-12-08: the mic bar used to scroll and slide under the coach
+            // bar). The solid background keeps scrolled content from showing through either bar.
             .safeAreaInset(edge: .top, spacing: 0) {
-                if let coach = model.coach, inSession || model.status == .finished {
-                    coachBar(coach).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 4)
+                let coach = (inSession || model.status == .finished) ? model.coach : nil
+                if model.micActive || coach != nil {
+                    VStack(spacing: 8) {
+                        if model.micActive { micIndicator }
+                        if let coach { coachBar(coach) }
+                    }
+                    .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 8)
+                    .background(Color(.systemBackground))
                 }
             }
+            // A session starts at the top, so the circle is never half under the pinned bars after scrolling down
+            // to the options on the setup screen.
+            .onChange(of: inSession) { _, started in
+                if started { proxy.scrollTo("breathingTop", anchor: .top) }
+            }
+        }
     }
 
     // MARK: Pieces
