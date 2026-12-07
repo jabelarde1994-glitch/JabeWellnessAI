@@ -15,9 +15,10 @@
 // Reduce Motion: no moving path, only still arrows and a phase label. VoiceOver: decorative (hidden); the
 // phase announcements already exist.
 //
-// Until the video file is added, a drawn placeholder with the same framing is used (BreathingFigure, one
-// switch). All drawing is in normalised coordinates (0...1 across and down the figure's frame), so the overlay
-// lands in the same place on the video as long as the video keeps this framing.
+// Since 2026-12-07 the figure is Joel's real-breathing video (Jabe_breath_cloud.mp4) at all three paces, kept on
+// the session clock (BreathingFigure.videoTime). If the file is missing, the drawn figure is used (one switch,
+// BreathingFigure.videoFileName). All drawing is in normalised coordinates (0...1 across and down the figure's
+// frame), unchanged from the drawn figure.
 
 import SwiftUI
 import AVFoundation
@@ -28,10 +29,57 @@ nonisolated enum BreathingFigure {
     /// THE SWITCH. nil = the drawn placeholder. Once the 6-second loop is in the app, put its file name here
     /// (for example "breathing-figure.mp4"); the video then replaces the placeholder and the airflow is drawn
     /// over it unchanged. If the named file is missing, the placeholder is shown.
-    static let videoFileName: String? = nil
+    ///
+    /// Joel, 2026-12-07: the real-breathing video, the same file as the "How it works" guide (BreathingGuide), at
+    /// all three paces. The airflow line and the 3D lungs stay on top of it, unchanged, on Standard and Slower.
+    static let videoFileName: String? = BreathingGuide.videoFileName
 
-    /// Width over height of the figure's frame. Match the video when it arrives.
+    /// Width over height of the figure's frame. Kept at the drawn figure's 0.9 so the airflow and the 3D lungs land
+    /// exactly where they did; the video (960 x 878) fills the frame and its sides are trimmed a little.
     static let aspectRatio = 0.9
+
+    /// The video's own breath: 0-3 s in, 3-6 s out (Jabe_breath_cloud.mp4 is exactly 6.0 s, 30 fps).
+    static let videoLoopSeconds = 6.0
+
+    /// The video's URL, or nil (so the drawn figure is shown) when no name is set or the file is not in the app.
+    static func videoURL(named name: String? = videoFileName, in bundle: Bundle = .main) -> URL? {
+        guard let name, !name.isEmpty else { return nil }
+        return bundle.url(forResource: name, withExtension: nil)
+    }
+
+    /// Playback speed: the video's 6 s breath stretched to one in-and-out cycle of the pace. Standard 6/6 = 1,
+    /// Slower 6/8 = 0.75. Natural has no cycle, so it loops at normal speed.
+    static func videoRate(for pace: BreathingPace) -> Double {
+        guard let half = pace.phaseSeconds, half > 0 else { return 1 }
+        return videoLoopSeconds / (half * 2)
+    }
+
+    /// Where in the video the figure is at `t` seconds of the session clock. It starts at the first breath, so the
+    /// video's breath in lines up with "Breathe in" (Standard, Slower); Natural is a plain loop from the same start,
+    /// tied to nothing but the clock. The first frame during the lead-in. Under Reduce Motion, a still frame that
+    /// shows the phase (the guide's: the cloud going in, the cloud coming out).
+    static func videoTime(plan: BreathingPlan, elapsed t: Double, reduceMotion: Bool = false) -> Double {
+        guard t.isFinite else { return 0 }
+        if reduceMotion {
+            switch plan.phase(at: t) {
+            case .breatheIn:  return BreathingGuide.stillSeconds.first ?? 0
+            case .breatheOut: return BreathingGuide.stillSeconds.last ?? 0
+            case .gettingReady, .natural, .finished: return 0
+            }
+        }
+        let breathing = max(0, t - BreathingPlan.leadInSeconds)
+        let time = (breathing * videoRate(for: plan.pace)).truncatingRemainder(dividingBy: videoLoopSeconds)
+        return time.isFinite ? time : 0
+    }
+
+    /// The video moves only while the session runs past the lead-in, and never under Reduce Motion.
+    static func videoPlays(plan: BreathingPlan, elapsed t: Double, running: Bool, reduceMotion: Bool) -> Bool {
+        guard running, !reduceMotion else { return false }
+        switch plan.phase(at: t) {
+        case .breatheIn, .breatheOut, .natural: return true
+        case .gettingReady, .finished: return false
+        }
+    }
 }
 
 // MARK: What to draw (pure, tested)
@@ -252,15 +300,19 @@ struct BreathingAirflowPanel: View {
     /// How full the 3D lungs are (BreathingFigureLungs.air); nil draws the figure's flat lungs instead.
     var lungsAir: Double? = nil
     var paused = false
+    /// The pace, the video's place on the session clock and whether it moves (BreathingFigure.videoTime/videoPlays).
+    var pace: BreathingPace = .standard
+    var videoTime: Double = 0
+    var videoPlaying = false
 
     var body: some View {
-        // 2026-12-07: the 3D lungs sit inside the drawn figure, under the airflow line, in place of its flat lungs.
-        // A video figure has its own lungs, so they are not drawn over one.
-        let figureIsVideo = BreathingFigure.videoFileName.flatMap { Bundle.main.url(forResource: $0, withExtension: nil) } != nil
-        let lungs = BreathingFigureLungs.shown(figureIsVideo: figureIsVideo) ? lungsAir : nil
+        // 2026-12-07: the 3D lungs sit inside the figure, under the airflow line, on Standard and Slower, over the
+        // video as over the drawn figure (which then leaves out its flat lungs). None for Natural.
+        let lungs = BreathingFigureLungs.shown(pace: pace) ? lungsAir : nil
         VStack(spacing: 8) {
             ZStack {
-                BreathingFigureBackground(drawsLungs: lungs == nil)
+                BreathingFigureBackground(drawsLungs: lungs == nil, videoTime: videoTime,
+                                          videoRate: BreathingFigure.videoRate(for: pace), videoPlaying: videoPlaying)
                 if let lungs {
                     GeometryReader { geo in
                         let frame = BreathingFigureLungs.frame(in: geo.size)
@@ -359,16 +411,19 @@ struct BreathingRouteShape: Shape {
     }
 }
 
-/// The figure behind the airflow: the video once it is added (BreathingFigure.videoFileName), the placeholder
-/// until then.
+/// The figure behind the airflow: the real-breathing video (BreathingFigure.videoFileName), or the drawn figure
+/// when the file is missing.
 struct BreathingFigureBackground: View {
     /// False when the 3D lungs are drawn on top (BreathingLungs3D.swift): the drawn figure then leaves out its flat
     /// lungs and bronchi.
     var drawsLungs = true
+    var videoTime: Double = 0
+    var videoRate: Double = 1
+    var videoPlaying = false
 
     var body: some View {
-        if let name = BreathingFigure.videoFileName, let url = Bundle.main.url(forResource: name, withExtension: nil) {
-            BreathingLoopingVideo(url: url)
+        if let url = BreathingFigure.videoURL() {
+            BreathingLoopingVideo(url: url, time: videoTime, rate: videoRate, playing: videoPlaying)
         } else {
             BreathingFigurePlaceholder(drawsLungs: drawsLungs)
         }
@@ -474,31 +529,59 @@ struct BreathingFigurePlaceholder: View {
     }
 }
 
-/// The figure video, looped and muted. Only used once BreathingFigure.videoFileName is set.
+/// The figure video, muted, kept on the session clock: it plays at the pace's speed and, whenever it is more than
+/// `maxDrift` away from where the clock says it should be (a loop's end, a pause, a hiccup), it jumps back into
+/// place. So it can never run ahead of or behind the cues, and it never moves the timer.
 struct BreathingLoopingVideo: UIViewRepresentable {
     let url: URL
+    var time: Double = 0
+    var rate: Double = 1
+    var playing = false
 
-    func makeUIView(context: Context) -> BreathingLoopingVideoView { BreathingLoopingVideoView(url: url) }
-    func updateUIView(_ uiView: BreathingLoopingVideoView, context: Context) {}
+    func makeUIView(context: Context) -> BreathingLoopingVideoView {
+        let view = BreathingLoopingVideoView(url: url)
+        view.follow(time: time, rate: rate, playing: playing)
+        return view
+    }
+
+    func updateUIView(_ uiView: BreathingLoopingVideoView, context: Context) {
+        uiView.follow(time: time, rate: rate, playing: playing)
+    }
 }
 
 final class BreathingLoopingVideoView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
 
-    private let player = AVQueuePlayer()
-    private var looper: AVPlayerLooper?
+    /// How far the video may stray from the clock before it is put back (the screen updates ten times a second).
+    static let maxDrift = 0.15
+
+    private let player: AVPlayer
 
     init(url: URL) {
+        player = AVPlayer(url: url)
         super.init(frame: .zero)
         player.isMuted = true
         player.preventsDisplaySleepDuringVideoPlayback = false
-        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        player.actionAtItemEnd = .pause
         if let playerLayer = layer as? AVPlayerLayer {
             playerLayer.player = player
             playerLayer.videoGravity = .resizeAspectFill
         }
-        player.play()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func follow(time: Double, rate: Double, playing: Bool) {
+        let target = time.isFinite ? max(0, time) : 0
+        let now = player.currentTime().seconds
+        if !now.isFinite || abs(now - target) > Self.maxDrift {
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        let speed = Float(rate.isFinite && rate > 0 ? rate : 1)
+        if playing {
+            if player.rate != speed { player.rate = speed }
+        } else if player.rate != 0 {
+            player.pause()
+        }
+    }
 }

@@ -72,8 +72,9 @@ nonisolated enum BreathingFigureLungs {
         return min(1, max(0, (scale - 1) / growth))
     }
 
-    /// A video figure carries its own lungs, so the 3D lungs are drawn only on the drawn figure.
-    static func shown(figureIsVideo: Bool) -> Bool { !figureIsVideo }
+    /// Joel, 2026-12-07: the 3D lungs stay on Standard and Slower, on the video as on the drawn figure. Natural has
+    /// no in and out to fill and empty with, so none are drawn there.
+    static func shown(pace: BreathingPace) -> Bool { pace.phaseSeconds != nil }
 }
 
 // MARK: The model (round 3, unchanged apart from dropping the round-3 timer hooks)

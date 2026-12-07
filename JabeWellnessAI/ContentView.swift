@@ -2703,13 +2703,20 @@ struct BreathingExerciseView: View {
 
                     controls
 
-                    // The airflow figure (BreathingAirflow.swift), below the controls so Pause and End stay put.
-                    // It follows the cue timer only; natural breathing has no in and out phases to show. The 3D lungs
-                    // (BreathingLungs3D.swift) sit inside it and fill and empty with the same timer.
-                    if inSession && model.plan.pace != .natural {
+                    // The figure (BreathingAirflow.swift), below the controls so Pause and End stay put: the
+                    // real-breathing video on the session clock (Joel, 2026-12-07: Standard at normal speed, Slower at
+                    // 0.75x, Natural a plain loop). On Standard and Slower the airflow line and the 3D lungs
+                    // (BreathingLungs3D.swift) sit on top and follow the cue timer; Natural has no in and out to show.
+                    if inSession {
                         BreathingAirflowPanel(airflow: model.airflow(reduceMotion: reduceMotion), reduceMotion: reduceMotion,
                                               lungsAir: model.lungsAir(reduceMotion: reduceMotion),
-                                              paused: model.status == .paused)
+                                              paused: model.status == .paused,
+                                              pace: model.plan.pace,
+                                              videoTime: BreathingFigure.videoTime(plan: model.plan, elapsed: model.elapsed,
+                                                                                   reduceMotion: reduceMotion),
+                                              videoPlaying: BreathingFigure.videoPlays(plan: model.plan, elapsed: model.elapsed,
+                                                                                       running: model.status == .running,
+                                                                                       reduceMotion: reduceMotion))
                     }
 
                     if !inSession { options }

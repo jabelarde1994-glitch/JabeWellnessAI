@@ -2435,8 +2435,71 @@ struct BreathingAirflowTests {
         #expect(rightOut.last == outRoute.last)
     }
 
-    @Test func thePlaceholderFigureIsInUseUntilTheVideoIsAdded() {
-        #expect(BreathingFigure.videoFileName == nil)
+    // MARK: The real-breathing video in the figure (Joel, 2026-12-07)
+    // Jabe_breath_cloud.mp4: 6 s, breathing in for 0-3 s and out for 3-6 s. Standard plays it at normal speed in step
+    // with the cues; Slower at 0.75x so its 6 s breath fills the 8 s cycle; Natural loops it at normal speed. The
+    // video's place comes from the session clock only, never from the microphone.
+
+    @Test func theFigureUsesTheRealBreathingVideoAndTheDrawnFigureIsTheFallback() {
+        #expect(BreathingFigure.videoFileName == "Jabe_breath_cloud.mp4")
+        #expect(BreathingFigure.videoLoopSeconds == 6)
+        #expect(BreathingFigure.videoURL(named: nil) == nil)
+        #expect(BreathingFigure.videoURL(named: "") == nil)
+        #expect(BreathingFigure.videoURL(named: "no-such-figure.mp4") == nil)          // missing: drawn figure
+        #expect(BreathingFigure.videoURL(in: Bundle(for: BreathingLoopingVideoView.self)) != nil)
+    }
+
+    @Test func theVideoSpeedFitsEachPaceSoOneVideoBreathIsOneCueBreath() {
+        #expect(BreathingFigure.videoRate(for: .standard) == 1)
+        #expect(BreathingFigure.videoRate(for: .slower) == 0.75)
+        #expect(BreathingFigure.videoRate(for: .natural) == 1)
+        // The cycle maths: the video's 6 s breath, played at the pace's speed, lasts exactly one in-and-out cycle.
+        for pace in [BreathingPace.standard, .slower] {
+            let cycle = BreathingPlan(pace: pace).cycleSeconds ?? 0
+            #expect(abs(BreathingFigure.videoLoopSeconds / BreathingFigure.videoRate(for: pace) - cycle) < 1e-9, "\(pace)")
+        }
+        #expect(abs(6.0 / 0.75 - 8.0) < 1e-9)
+    }
+
+    @Test func theVideoBreathesInDuringBreatheInAndOutDuringBreatheOut() {
+        let standard = BreathingPlan(pace: .standard)
+        #expect(BreathingFigure.videoTime(plan: standard, elapsed: 0) == 0)          // lead-in: first frame
+        #expect(BreathingFigure.videoTime(plan: standard, elapsed: 3) == 0)          // Breathe in 1 starts
+        #expect(abs(BreathingFigure.videoTime(plan: standard, elapsed: 6) - 3) < 1e-9) // Breathe out 1 starts
+        #expect(abs(BreathingFigure.videoTime(plan: standard, elapsed: 9)) < 1e-9)     // Breathe in 2: loop again
+        let slower = BreathingPlan(pace: .slower)
+        #expect(abs(BreathingFigure.videoTime(plan: slower, elapsed: 5) - 1.5) < 1e-9)  // 2 s into 4 s in
+        #expect(abs(BreathingFigure.videoTime(plan: slower, elapsed: 7) - 3) < 1e-9)    // Breathe out starts
+        for plan in [standard, slower] {
+            for t in stride(from: 3.0, to: plan.totalSeconds, by: 0.1) {
+                let videoIn = BreathingFigure.videoTime(plan: plan, elapsed: t) < 3 - 1e-6
+                if case .breatheIn = plan.phase(at: t + 1e-6) {
+                    #expect(videoIn, "\(plan.pace) at \(t)")
+                } else {
+                    #expect(!videoIn, "\(plan.pace) at \(t)")
+                }
+            }
+        }
+    }
+
+    @Test func naturalLoopsTheVideoAtNormalSpeedFromTheClockAlone() {
+        let natural = BreathingPlan(pace: .natural)
+        #expect(BreathingFigure.videoTime(plan: natural, elapsed: 3) == 0)
+        #expect(abs(BreathingFigure.videoTime(plan: natural, elapsed: 4.5) - 1.5) < 1e-9)
+        #expect(abs(BreathingFigure.videoTime(plan: natural, elapsed: 10) - 1) < 1e-9)  // 7 s in: one loop + 1 s
+        #expect(BreathingFigure.videoPlays(plan: natural, elapsed: 50, running: true, reduceMotion: false))
+    }
+
+    @Test func theVideoPlaysOnlyWhileBreathingRunsAndStandsStillUnderReduceMotion() {
+        let plan = BreathingPlan(pace: .standard)
+        #expect(!BreathingFigure.videoPlays(plan: plan, elapsed: 1, running: true, reduceMotion: false))   // lead-in
+        #expect(BreathingFigure.videoPlays(plan: plan, elapsed: 4, running: true, reduceMotion: false))
+        #expect(!BreathingFigure.videoPlays(plan: plan, elapsed: 4, running: false, reduceMotion: false))  // paused
+        #expect(!BreathingFigure.videoPlays(plan: plan, elapsed: 4, running: true, reduceMotion: true))
+        #expect(!BreathingFigure.videoPlays(plan: plan, elapsed: plan.totalSeconds, running: true, reduceMotion: false))
+        // Reduce Motion: a still frame that shows the phase (the guide's frames: cloud going in, cloud coming out).
+        #expect(BreathingFigure.videoTime(plan: plan, elapsed: 4, reduceMotion: true) == BreathingGuide.stillSeconds[0])
+        #expect(BreathingFigure.videoTime(plan: plan, elapsed: 7, reduceMotion: true) == BreathingGuide.stillSeconds[1])
     }
 }
 
@@ -2881,11 +2944,12 @@ struct BreathingFigureLungsTests {
         #expect(frame.minX >= 0 && frame.maxX <= 234 && frame.minY >= 0 && frame.maxY <= 260)
     }
 
-    // The video figure (when one is set) already has its own lungs, so the 3D lungs are only drawn on the
-    // drawn figure, never on top of a video.
-    @Test func theLungsAreDrawnOnlyOnTheDrawnFigure() {
-        #expect(BreathingFigureLungs.shown(figureIsVideo: false))
-        #expect(!BreathingFigureLungs.shown(figureIsVideo: true))
+    // Joel, 2026-12-07: the figure's airflow and 3D lungs stay exactly as they are on Standard and Slower, now on top
+    // of the real-breathing video. Natural has no in and out phases, so it shows the video alone.
+    @Test func theLungsStayOnStandardAndSlowerWithTheVideoAndAreNotDrawnForNatural() {
+        #expect(BreathingFigureLungs.shown(pace: .standard))
+        #expect(BreathingFigureLungs.shown(pace: .slower))
+        #expect(!BreathingFigureLungs.shown(pace: .natural))
     }
 }
 

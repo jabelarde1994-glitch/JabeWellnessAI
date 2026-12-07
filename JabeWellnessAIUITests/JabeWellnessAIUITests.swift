@@ -276,6 +276,47 @@ final class JabeWellnessAIUITests: XCTestCase {
         XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
     }
 
+    // The real-breathing video in the figure (Joel, 2026-12-07) at Standard, Slower and Natural, caught mid-breath
+    // for the task log's screenshots. Pause and End stay on screen. No chat message is sent.
+    func testBreathingFigureShowsTheVideoAtEveryPace() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        dismissBreathingGuideIfPresent(app)
+        let circle = app.otherElements["breathingCircle"]
+
+        for (pace, inValue, outValue) in [("Standard", "Breathe in, 2 seconds left", "Breathe out, 2 seconds left"),
+                                          ("Slower", "Breathe in, 2 seconds left", "Breathe out, 2 seconds left")] {
+            XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+            app.segmentedControls["breathingPace"].buttons[pace].tap()
+            app.buttons["breathingStart"].tap()
+            XCTAssertTrue(waitForValue(circle, inValue, timeout: 10), "\(pace): breathe in")
+            attach(app, "figure-\(pace.lowercased())-in")
+            XCTAssertTrue(app.buttons["breathingPauseResume"].isHittable, "Pause stays on screen with the video")
+            XCTAssertTrue(waitForValue(circle, outValue, timeout: 8), "\(pace): breathe out")
+            attach(app, "figure-\(pace.lowercased())-out")
+            app.buttons["breathingEnd"].tap()
+        }
+
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+        app.segmentedControls["breathingPace"].buttons["Natural"].tap()
+        app.buttons["breathingStart"].tap()
+        let natural = NSPredicate(format: "value BEGINSWITH 'Breathe naturally'")
+        expectation(for: natural, evaluatedWith: circle)
+        waitForExpectations(timeout: 8)
+        sleep(2)
+        attach(app, "figure-natural")
+        XCTAssertTrue(app.buttons["breathingEnd"].isHittable, "End stays on screen with the video")
+        app.buttons["breathingEnd"].tap()
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 5))
+    }
+
     // The coaches (2026-12-06): nothing preselected, pick Alex, the timer runs with her bar on screen and the
     // Voice switch mutes her without stopping the timer. Then the same with Jabe. No chat message is sent.
     func testBreathingCoachesSpeakOnThePacedTimer() throws {
