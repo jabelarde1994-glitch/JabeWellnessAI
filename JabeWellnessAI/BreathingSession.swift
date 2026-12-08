@@ -568,8 +568,8 @@ nonisolated enum BreathingMoodChange: CaseIterable, Equatable, Sendable {
 
     var line: String {
         switch self {
-        case .better:        return "You feel better than before."
-        case .aLittleBetter: return "You feel a little better than before."
+        case .better:        return "You feel better and calmer than before."
+        case .aLittleBetter: return "You feel a little better and calmer than before."
         case .same:          return "You feel about the same as before."
         case .different:     return "You feel different from before."
         case .aLittleLower:  return "You feel a little lower than before. That's okay."

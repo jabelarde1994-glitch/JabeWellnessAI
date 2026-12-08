@@ -497,7 +497,7 @@ final class JabeWellnessAIUITests: XCTestCase {
             app.buttons["breathingMoodAfterNeutral"].tap()
             let change = app.staticTexts["breathingMoodChange"]
             XCTAssertTrue(change.waitForExistence(timeout: 5))
-            XCTAssertEqual(change.label, "You feel a little better than before.")
+            XCTAssertEqual(change.label, "You feel a little better and calmer than before.")
             attach(app, "rewards-\(scheme)-3-finished-mood-change")
             app.swipeUp()
             attach(app, "rewards-\(scheme)-4-finished-scrolled")

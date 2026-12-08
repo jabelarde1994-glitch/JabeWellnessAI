@@ -3105,9 +3105,15 @@ struct BreathingRewardsTests {
     }
 
     /// Neutral words about how the user says they feel. Nothing about the body, and the wording rules apply.
+    /// Joel, 2026-12-08: the improved lines say "better and calmer" as one phrase; only those two say "calmer".
     @Test func theMoodChangeLinesAreNeutral() {
-        #expect(BreathingMoodChange.better.line == "You feel better than before.")
-        #expect(BreathingMoodChange.aLittleBetter.line == "You feel a little better than before.")
+        #expect(BreathingMoodChange.better.line == "You feel better and calmer than before.")
+        #expect(BreathingMoodChange.aLittleBetter.line == "You feel a little better and calmer than before.")
+        for change in BreathingMoodChange.allCases {
+            let improved = change == .better || change == .aLittleBetter
+            #expect(change.line.contains("better and calmer") == improved, "\(change)")
+            #expect(change.line.lowercased().contains("calm") == improved, "\(change)")
+        }
         #expect(BreathingMoodChange.same.line == "You feel about the same as before.")
         #expect(BreathingMoodChange.different.line == "You feel different from before.")
         #expect(BreathingMoodChange.aLittleLower.line == "You feel a little lower than before. That's okay.")
@@ -3116,7 +3122,7 @@ struct BreathingRewardsTests {
             + [BreathingCopy.moodBeforeQuestion, BreathingCopy.moodAfterQuestion, BreathingCopy.moodHint]
         for text in texts {
             #expect(BreathingCopy.all.contains(text), "\(text) is checked by the wording rules")
-            for word in ["calm", "relax", "body", "stress", "breathing made", "because", "lung", "heart", "nervous"] {
+            for word in ["relax", "body", "stress", "breathing made", "because", "lung", "heart", "nervous"] {
                 #expect(!text.lowercased().contains(word), "\"\(word)\" in: \(text)")
             }
         }
