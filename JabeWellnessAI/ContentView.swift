@@ -2694,6 +2694,14 @@ struct BreathingExerciseView: View {
                     if inSession {
                         if model.micAssistOn { activityLine }
                     }
+                    // Option A (2026-12-08): a session with detection on that did not count. On screen only.
+                    if model.status == .finished && model.breathNotDetected {
+                        Text(BreathingCopy.notDetected)
+                            .font(.subheadline).foregroundColor(.orange)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("breathingNotDetected")
+                    }
                     // Natural breathing already shows the time left inside the circle.
                     if inSession && model.plan.pace != .natural {
                         Text("\(BreathingDisplay.clock(seconds: model.plan.secondsLeftInSession(at: model.elapsed))) left")
@@ -2784,10 +2792,14 @@ struct BreathingExerciseView: View {
 
     private var breathingCircle: some View {
         let showing = inSession || model.status == .finished
+        // A finished session that did not count (Option A) never says "Well done".
+        let uncounted = model.status == .finished && !model.sessionCounted
         let label = model.status == .paused ? BreathingCopy.paused
-                  : model.status == .setup ? BreathingCopy.ready : display.label
+                  : model.status == .setup ? BreathingCopy.ready
+                  : model.status == .finished ? model.finishTitle : display.label
         let symbol = model.status == .paused ? "pause.circle"
-                   : model.status == .setup ? "circle" : display.symbol
+                   : model.status == .setup ? "circle"
+                   : uncounted ? "stop.circle" : display.symbol
         return ZStack {
             Circle()
                 .fill(LinearGradient(colors: [.teal.opacity(0.25), .blue.opacity(0.25)],
@@ -2806,7 +2818,7 @@ struct BreathingExerciseView: View {
                          ? BreathingDisplay.clock(seconds: display.countdown) : "\(display.countdown)")
                         .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundColor(.secondary)
-                } else if model.status == .finished {
+                } else if model.status == .finished && model.sessionCounted {
                     Text(BreathingCopy.finishedDetail).font(.caption).foregroundColor(.secondary)
                         .multilineTextAlignment(.center).frame(maxWidth: 160)
                 }
@@ -3106,6 +3118,12 @@ struct BreathingExerciseView: View {
     }
 
     private func finished() {
+        // A session that did not count (Option A) gets no closing line and no review request; VoiceOver hears the
+        // circle's "Session ended" title only (the not-detected message is never announced).
+        guard model.sessionCounted else {
+            announce(text: BreathingCopy.sessionEnded)
+            return
+        }
         if !model.coachVoiceActive { announce(text: BreathingCoachScript.closingLine) }
         // A calm, finished moment: let it land, then maybe ask. Skipped if closed or restarted.
         Task { @MainActor in

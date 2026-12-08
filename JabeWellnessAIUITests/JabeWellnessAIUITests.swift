@@ -505,6 +505,53 @@ final class JabeWellnessAIUITests: XCTestCase {
         }
     }
 
+    // Option A (Joel, 2026-12-08): with detection on and nobody breathing (the simulator's microphone hears silence), a
+    // Slower session runs to the end on its timer but does not count: no "Well done", no badge, no mood question, the
+    // streak stays, and "Sorry, your breathing was not detected properly, please try again." shows. The streak is 6
+    // days ending yesterday through launch arguments, as in the rewards test. No chat message is sent.
+    func testBreathingWithDetectionOnAndNoBreathingDoesNotCount() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+        let c = calendar.dateComponents([.year, .month, .day], from: yesterday)
+        let lastDay = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+        let app = XCUIApplication()
+        app.launchArguments += ["-breathingStreakCurrent", "6", "-breathingStreakLongest", "6",
+                                "-breathingStreakTotalDays", "6", "-breathingStreakLastDay", lastDay]
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        dismissBreathingGuideIfPresent(app)
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+        app.buttons["breathingMoodBeforeSad"].tap()
+        app.segmentedControls["breathingPace"].buttons["Slower"].tap()
+        app.switches["breathingMicToggle"].firstMatch.tap()
+        let proceed = app.buttons["breathingMicContinue"]
+        if proceed.waitForExistence(timeout: 3) {
+            proceed.tap()
+            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+            if allow.waitForExistence(timeout: 5) { allow.tap() }
+        }
+        app.swipeDown()
+        app.buttons["breathingStart"].tap()
+        let circle = app.otherElements["breathingCircle"]
+        XCTAssertTrue(circle.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForValue(circle, "Session ended", timeout: 20), "Got \(circle.value ?? "nil") instead")
+        XCTAssertNotEqual(circle.value as? String, "Well done")
+        XCTAssertTrue(app.staticTexts["breathingNotDetected"].exists, "The not-detected message shows at the end")
+        XCTAssertEqual(app.staticTexts["breathingStreak"].label, "🔥 6-day breathing streak", "Not counted")
+        XCTAssertFalse(app.staticTexts["breathingMilestoneBadge"].exists, "No badge")
+        XCTAssertFalse(app.staticTexts["How do you feel now?"].exists, "No after question")
+        attach(app, "completion-1-not-counted")
+        app.swipeUp()
+        attach(app, "completion-2-not-counted-scrolled")
+    }
+
     /// The guide shows on the first open of Breathing; tests that are about the exercise close it.
     private func dismissBreathingGuideIfPresent(_ app: XCUIApplication) {
         let skip = app.buttons["breathingGuideSkip"]

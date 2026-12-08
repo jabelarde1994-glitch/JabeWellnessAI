@@ -381,6 +381,13 @@ nonisolated struct BreathingActivityDetector: Sendable {
         return false
     }
 
+    /// True when there is something to judge in the window: the quiet level is known and at least one value from
+    /// inside the window arrived. Reads only (Option A, 2026-12-08: which phases count towards completion).
+    func heard(in window: BreathingWindow) -> Bool {
+        guard let baseline, baseline.isFinite else { return false }
+        return recent.contains { $0.t >= window.start && $0.t < window.end }
+    }
+
     /// How long the sign stays on after the sound drops back (Joel, 2026-12-07: it must clear when breathing stops).
     /// Long enough not to flicker in the short dip between breathing in and out, and to cover the microphone's
     /// buffer delay.
@@ -496,6 +503,9 @@ nonisolated enum BreathingCopy {
     static let ready = "Ready"
     static let paused = "Paused"
     static let finishedDetail = "You took a moment for yourself."
+    /// The circle's title when a session with detection on ran to the end but did not count (Option A, 2026-12-08),
+    /// in place of "Well done". The not-detected message shows under the circle.
+    static let sessionEnded = "Session ended"
 
     static let micToggleTitle = "Breathing activity detection"
     static let micToggleDetail = "Optional. Uses the microphone to show a small sign when it notices breathing. The timer is the same either way."
@@ -542,7 +552,7 @@ nonisolated enum BreathingCopy {
         [title, intro, safety, ready, paused, finishedDetail, micToggleTitle, micToggleDetail, explainerTitle,
          explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, notDetected, deniedNotice,
          unavailableNotice, openSettings, soundToggleTitle, soundToggleDetail, airflowIn, airflowOut,
-         moodBeforeQuestion, moodAfterQuestion, moodHint]
+         moodBeforeQuestion, moodAfterQuestion, moodHint, sessionEnded]
         + BreathingStreak.milestones.flatMap { [milestoneBadge($0), milestoneLine($0)] }
         + BreathingMoodChange.allCases.map(\.line)
     }
@@ -723,9 +733,32 @@ final class BreathingSessionModel: ObservableObject {
     @Published private(set) var activityDetected = false
     /// "Sorry, your breathing was not detected properly, please try again." (BreathingCopy.notDetected). True from
     /// the end of a Breathe in or Breathe out phase that the microphone heard from its start, with detection on, in
-    /// which no breathing activity was noticed. False again as soon as activity is noticed, and on Pause, End, the
-    /// end of the session, Start, or detection off. Never for Natural (no in and out phases).
+    /// which no breathing activity was noticed. False again as soon as activity is noticed, and on Pause, End, Start,
+    /// or detection off. At the end of the session it is false, unless the session did not count (Option A, below),
+    /// at any pace: then it stays on the finished screen.
     @Published private(set) var breathNotDetected = false
+
+    // Completion (Joel, Option A, 2026-12-08). With detection on, a session that runs to the end counts only if
+    // breathing was noticed in at least half of the breath phases the microphone heard.
+    /// The share of heard breath phases that must have breathing. Half, rounded up: Standard 2 of 4, Slower 1 of 2,
+    /// Natural 15 of its 30 four-second stretches. Half because the detector does miss some real, soft breaths (Joel's
+    /// iPhone 11 runs), so asking for every phase would turn away people who did breathe; while a silent session
+    /// (0) or one with a single breath in four does not count.
+    static let completionShare = 0.5
+    /// Breath phases (Breathe in / Breathe out; Natural: its 4 s stretches) the microphone heard from their start with
+    /// sound arriving, this session, and how many of them had breathing activity.
+    @Published private(set) var heardPhases = 0
+    @Published private(set) var phasesWithBreathing = 0
+    /// Whether the session that just finished counts (streak, badge, "Well done", closing line, mood question).
+    /// Always true with detection off, or when the microphone gave nothing to judge.
+    @Published private(set) var sessionCounted = true
+
+    static func counts(heardPhases: Int, withBreathing breathing: Int) -> Bool {
+        heardPhases == 0 || Double(breathing) >= (Double(heardPhases) * completionShare).rounded(.up)
+    }
+
+    /// The big word in the circle on the finished screen: "Well done" only for a session that counts.
+    var finishTitle: String { sessionCounted ? BreathingPhase.finished.label : BreathingCopy.sessionEnded }
     @Published private(set) var plan = BreathingPlan(pace: .standard)
     /// The breathing streak (BreathingStreak), read from the device on open and saved when a session completes.
     @Published private(set) var streak: BreathingStreak.State
@@ -741,7 +774,8 @@ final class BreathingSessionModel: ObservableObject {
     /// "How do you feel right now?" is on the setup screen.
     var asksMoodBefore: Bool { status == .setup }
     /// "How do you feel now?" is on the finished screen, when the user answered before the session.
-    var asksMoodAfter: Bool { status == .finished && moodBefore != nil }
+    /// Not after a session that did not count (Option A).
+    var asksMoodAfter: Bool { status == .finished && sessionCounted && moodBefore != nil }
     /// The line under the after question, once both are answered.
     var moodChange: BreathingMoodChange? {
         guard let moodBefore, let moodAfter else { return nil }
@@ -922,7 +956,8 @@ final class BreathingSessionModel: ObservableObject {
         guard status == .setup || status == .finished else { return }
         // Start again: the answer given after the last session is how the user feels before this one. The mood check
         // only reads and writes these two values; nothing below depends on them.
-        if status == .finished { moodBefore = moodAfter }
+        // After a session that did not count, the before answer stays (nothing was asked after it).
+        if status == .finished && sessionCounted { moodBefore = moodAfter }
         moodAfter = nil
         plan = BreathingPlan(pace: pace)
         clock = BreathingClock()
@@ -932,6 +967,9 @@ final class BreathingSessionModel: ObservableObject {
         activityDetected = false
         breathNotDetected = false
         newBadge = nil
+        heardPhases = 0
+        phasesWithBreathing = 0
+        sessionCounted = true
         if micNotice == .unavailable { micNotice = nil }
         // A closing line still playing from the last session stops, and the coach hands the audio back before
         // the microphone can take it, so stopping the coach later can never cut the microphone off.
@@ -989,12 +1027,20 @@ final class BreathingSessionModel: ObservableObject {
         if let cue = due.last, coachVoiceActive {
             coachVoice.say(BreathingCoachScript.line(for: cue))
         }
+        countPhases(endedAfter: previous, through: t)
         if t >= plan.totalSeconds {
             clock.pause(at: now())
+            // Option A: with detection on, the session counts only if breathing was noticed in enough heard phases.
+            let counted = !micAssistOn || Self.counts(heardPhases: heardPhases, withBreathing: phasesWithBreathing)
             stopMic()
-            recordCompletedSession()
+            sessionCounted = counted
+            if counted {
+                recordCompletedSession()
+            } else {
+                breathNotDetected = true             // on the finished screen; never a cue, announcement or coach line
+            }
             status = .finished
-            if coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }
+            if counted && coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }
         } else {
             judgePhase(endedAfter: previous, at: t)
             refreshActivity()
@@ -1040,6 +1086,21 @@ final class BreathingSessionModel: ObservableObject {
     /// clears the not-detected message for it. Only phases the microphone heard from their start are judged, so a
     /// Resume part-way through a phase never brings the message. Natural has no phases to judge. Reads only; it never
     /// changes the timer.
+    /// Option A: every breath phase (Natural: 4 s stretch) that ended after `previous` and by `t` is counted if the
+    /// microphone heard it from its start with sound arriving, and counted again as breathing if activity was noticed
+    /// in it (the same test as the not-detected message). Reads only; it never changes the timer.
+    private func countPhases(endedAfter previous: Double, through t: Double) {
+        guard micActive, let heardFrom = micHeardFrom else { return }
+        var cursor = max(previous, BreathingPlan.leadInSeconds)
+        while let window = plan.detectionWindow(at: cursor), window.end <= t {
+            if heardFrom <= window.start, detector.heard(in: window) {
+                heardPhases += 1
+                if detector.activityDetected(in: window) { phasesWithBreathing += 1 }
+            }
+            cursor = window.end
+        }
+    }
+
     private func judgePhase(endedAfter previous: Double, at t: Double) {
         guard micActive, plan.pace.phaseSeconds != nil,
               let window = plan.detectionWindow(at: previous), t >= window.end,

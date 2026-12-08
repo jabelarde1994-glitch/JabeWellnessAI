@@ -2603,8 +2603,13 @@ struct BreathingSessionModelTests {
             let feed = Self.feeder(model, now)
             while model.status == .running {
                 feed(0.5, 0.01)                                              // nothing but a quiet room
-                #expect(!model.breathNotDetected, "\(pace), mic \(micOn), at \(model.elapsed)")
+                if model.status == .running {
+                    #expect(!model.breathNotDetected, "\(pace), mic \(micOn), at \(model.elapsed)")
+                }
             }
+            // Option A (2026-12-08): at the end, a silent session with detection on does not count and the message
+            // shows on the finished screen, Natural included. With detection off it never shows.
+            #expect(model.breathNotDetected == micOn, "\(pace), mic \(micOn), finished")
         }
     }
 
@@ -2630,8 +2635,9 @@ struct BreathingSessionModelTests {
         feed = Self.feeder(model, now)
         while model.status == .running { feed(0.05, 0.01) }                  // a whole silent session
         #expect(model.status == .finished)
-        #expect(!model.breathNotDetected)                                    // the end stays calm
-        model.start()                                                        // and a new Start begins clear
+        #expect(!model.sessionCounted)                                       // Option A (2026-12-08): it does not count
+        #expect(model.breathNotDetected)                                     // and the message stays on the end screen
+        model.start()                                                        // a new Start begins clear
         #expect(!model.breathNotDetected)
     }
 
@@ -2672,11 +2678,14 @@ struct BreathingSessionModelTests {
                 model.receive([point])
                 _ = model.tick()
                 if model.activityDetected { lit += 1 }
-                if model.breathNotDetected { sawMessage = true }
+                if model.breathNotDetected && model.status == .running { sawMessage = true }
             }
             #expect(model.status == .finished, "\(pace)")
             #expect(lit == 0, "\(pace): lit for \(lit) ticks with nobody breathing")
-            #expect(sawMessage == (pace != .natural), "\(pace)")
+            #expect(sawMessage == (pace != .natural), "\(pace): during the session")
+            // Option A (2026-12-08): nobody breathed, so the session does not count and the message ends it.
+            #expect(!model.sessionCounted, "\(pace)")
+            #expect(model.breathNotDetected, "\(pace): at the end")
         }
     }
 
@@ -2774,6 +2783,10 @@ struct BreathingSessionModelTests {
                 }
             }
             #expect(models.allSatisfy { $0.status == .finished }, "\(pace)")
+            // Option A (2026-12-08): all four count. Models 1 and 2's fake coach never ends a line, so after the first
+            // cue everything they hear is set aside as the coach's voice: nothing reaches a phase, nothing is judged,
+            // and the timer decides. (Silent vs breathing sessions: BreathingCompletionTests.)
+            #expect(models.allSatisfy { $0.sessionCounted }, "\(pace)")
             #expect(voices[1].said == voices[2].said && voices[2].said == voices[3].said, "\(pace): the coach")
             #expect(!voices[0].said.isEmpty, "\(pace): with detection off the coach speaks the cues")
             #expect(breathingLit > 0, "\(pace): the soft breathing never lit the sign")
@@ -3258,6 +3271,214 @@ struct BreathingRewardsTests {
             models[1].pickMoodAfter(.neutral); models[3].pickMoodAfter(.neutral)
             #expect(models.map(\.newBadge) == [nil, nil, 7, 7], "\(pace)")
             #expect(models.map(\.moodChange) == [nil, .aLittleBetter, nil, .aLittleBetter], "\(pace)")
+        }
+    }
+}
+
+// MARK: - Completion with detection on (Joel, Option A, 2026-12-08)
+// With breathing activity detection on, a session that runs to the end counts as completed only if breathing was
+// noticed in at least half of the breath phases the microphone heard (Breathe in / Breathe out; for Natural, its
+// 4-second stretches). Otherwise: no "Well done", no streak, and "Sorry, your breathing was not detected properly,
+// please try again." With detection off nothing changes. The timer and everything on it stay the same.
+
+@MainActor
+struct BreathingCompletionTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    static func make(_ now: FakeBreathingNow, _ defaults: UserDefaults, _ voice: FakeBreathingCoachVoice,
+                     mic: Bool) -> BreathingSessionModel {
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: voice, defaults: defaults, now: { now.date })
+        model.pickCoach(.alex)
+        model.setMicAssist(mic)
+        return model
+    }
+
+    static func defaults() -> UserDefaults {
+        UserDefaults(suiteName: "BreathingCompletionTests-\(UUID().uuidString)") ?? .standard
+    }
+
+    /// Runs a session to the end in 50 ms ticks, the microphone hearing `samples` (nil: it delivers nothing).
+    static func run(_ model: BreathingSessionModel, _ now: FakeBreathingNow, _ voice: FakeBreathingCoachVoice,
+                    samples: [Float]?) {
+        var points: [Point] = []
+        if let samples {
+            var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            points = follower.add(samples, startingAt: 0)
+        }
+        model.start()
+        var step = 0
+        while model.status == .running {
+            now.advance(0.05)
+            if step < points.count { model.receive([points[step]]) }
+            step += 1
+            _ = model.tick()
+            voice.onSpeakingChange?(false)                  // the fake never finishes a line; end each one at once
+        }
+    }
+
+    /// A quiet room, no breathing at all.
+    static func silence(_ pace: BreathingPace) -> [Float] {
+        BreathingActivityDetectorTests.softBreathing([], leadIn: [], seconds: BreathingPlan(pace: pace).totalSeconds + 1)
+    }
+
+    /// Soft breathing in the breath phases whose index (from 0) is in `phases`, nothing in the others.
+    static func breathing(_ pace: BreathingPace, inPhases phases: Set<Int>) -> [Float] {
+        let plan = BreathingPlan(pace: pace)
+        let windows = BreathingActivityDetectorTests.windows(for: pace, seconds: plan.totalSeconds - 3)
+            .filter { $0.end <= plan.totalSeconds + 1e-9 }
+        let chosen = windows.enumerated().filter { phases.contains($0.offset) }.map(\.element)
+        return BreathingActivityDetectorTests.softBreathing(chosen, leadIn: [], seconds: plan.totalSeconds + 1)
+    }
+
+    @Test func theRuleIsAtLeastHalfOfTheHeardBreathPhases() {
+        #expect(BreathingSessionModel.completionShare == 0.5)
+        #expect(BreathingSessionModel.counts(heardPhases: 0, withBreathing: 0))        // nothing to judge: the timer decides
+        #expect(BreathingSessionModel.counts(heardPhases: 4, withBreathing: 4))
+        #expect(BreathingSessionModel.counts(heardPhases: 4, withBreathing: 2))        // Standard: 2 of 4
+        #expect(!BreathingSessionModel.counts(heardPhases: 4, withBreathing: 1))
+        #expect(!BreathingSessionModel.counts(heardPhases: 4, withBreathing: 0))
+        #expect(BreathingSessionModel.counts(heardPhases: 2, withBreathing: 1))        // Slower: 1 of 2
+        #expect(!BreathingSessionModel.counts(heardPhases: 2, withBreathing: 0))
+        #expect(BreathingSessionModel.counts(heardPhases: 30, withBreathing: 15))      // Natural: 15 of 30
+        #expect(!BreathingSessionModel.counts(heardPhases: 30, withBreathing: 14))
+        #expect(!BreathingSessionModel.counts(heardPhases: 3, withBreathing: 1))       // half rounds up
+        #expect(BreathingSessionModel.counts(heardPhases: 3, withBreathing: 2))
+    }
+
+    /// The case Joel named: detection on, nobody breathing. No "Well done", no streak, no badge, no closing line, no
+    /// "How do you feel now?", and the not-detected message shows. At every pace.
+    @Test func aSilentSessionWithDetectionOnDoesNotCount() {
+        for pace in BreathingPace.allCases {
+            let now = FakeBreathingNow(), defaults = Self.defaults(), voice = FakeBreathingCoachVoice()
+            let yesterday = BreathingStreak.dayKey(now.date.addingTimeInterval(-86_400), calendar: .current)
+            BreathingStreak.save(BreathingStreak.State(current: 6, longest: 6, totalDays: 6, lastDay: yesterday), to: defaults)
+            let model = Self.make(now, defaults, voice, mic: true)
+            model.pace = pace
+            model.pickMoodBefore(.sad)
+            Self.run(model, now, voice, samples: Self.silence(pace))
+            #expect(model.status == .finished, "\(pace)")
+            #expect(model.heardPhases > 0, "\(pace): the microphone heard the room")
+            #expect(model.phasesWithBreathing == 0, "\(pace)")
+            #expect(!model.sessionCounted, "\(pace)")
+            #expect(model.finishTitle == BreathingCopy.sessionEnded, "\(pace)")
+            #expect(model.finishTitle != "Well done", "\(pace)")
+            #expect(model.breathNotDetected, "\(pace): the message shows")
+            #expect(BreathingStreak.load(from: defaults).current == 6, "\(pace): not counted, not saved")
+            #expect(model.streakDays == 6, "\(pace)")
+            #expect(model.newBadge == nil, "\(pace): the 7th day was not earned")
+            #expect(!voice.said.contains(BreathingCoachScript.closingLine), "\(pace)")
+            #expect(!model.asksMoodAfter, "\(pace)")
+        }
+    }
+
+    /// Breathing noticed in half of the heard phases counts; less does not.
+    @Test func breathingInAtLeastHalfThePhasesCounts() {
+        let cases: [(BreathingPace, Set<Int>, Bool)] = [
+            (.standard, [0, 1, 2, 3], true), (.standard, [1, 3], true), (.standard, [1], false),
+            (.slower, [0, 1], true), (.slower, [1], true),
+            (.natural, Set(0..<30), true), (.natural, Set(0..<15), true), (.natural, Set(0..<10), false),
+        ]
+        for (pace, phases, counts) in cases {
+            let now = FakeBreathingNow(), defaults = Self.defaults(), voice = FakeBreathingCoachVoice()
+            let model = Self.make(now, defaults, voice, mic: true)
+            model.pace = pace
+            Self.run(model, now, voice, samples: Self.breathing(pace, inPhases: phases))
+            let label = "\(pace) breathing in \(phases.count) phases"
+            #expect(model.status == .finished, "\(label)")
+            #expect(model.heardPhases == (pace == .natural ? 30 : pace == .standard ? 4 : 2), "\(label)")
+            #expect(model.phasesWithBreathing == phases.count, "\(label)")
+            #expect(model.sessionCounted == counts, "\(label)")
+            #expect(model.streakDays == (counts ? 1 : 0), "\(label)")
+            #expect(model.finishTitle == (counts ? "Well done" : BreathingCopy.sessionEnded), "\(label)")
+            #expect(model.breathNotDetected == !counts, "\(label)")
+            #expect(voice.said.contains(BreathingCoachScript.closingLine) == counts, "\(label)")
+        }
+    }
+
+    /// Detection off: a session that runs to the end completes and counts, exactly as before.
+    @Test func withDetectionOffEverySessionThatRunsToTheEndCounts() {
+        for pace in BreathingPace.allCases {
+            let now = FakeBreathingNow(), defaults = Self.defaults(), voice = FakeBreathingCoachVoice()
+            let model = Self.make(now, defaults, voice, mic: false)
+            model.pace = pace
+            Self.run(model, now, voice, samples: Self.silence(pace))     // the microphone is off: nothing arrives
+            #expect(model.sessionCounted, "\(pace)")
+            #expect(model.heardPhases == 0, "\(pace)")
+            #expect(model.finishTitle == "Well done", "\(pace)")
+            #expect(!model.breathNotDetected, "\(pace)")
+            #expect(model.streakDays == 1, "\(pace)")
+            #expect(voice.said.last == BreathingCoachScript.closingLine, "\(pace)")
+        }
+    }
+
+    /// A microphone that delivers no sound at all (none arrives, so nothing can be judged) falls back to the timer.
+    @Test func aMicrophoneThatDeliversNothingFallsBackToTheTimer() {
+        let now = FakeBreathingNow(), defaults = Self.defaults(), voice = FakeBreathingCoachVoice()
+        let model = Self.make(now, defaults, voice, mic: true)
+        Self.run(model, now, voice, samples: nil)
+        #expect(model.heardPhases == 0)
+        #expect(model.sessionCounted)
+        #expect(model.streakDays == 1)
+    }
+
+    /// Start again after a session that did not count: the message clears, the session runs, and the mood answered
+    /// before is kept for the new one.
+    @Test func startAgainAfterAnUncountedSessionStartsClean() {
+        let now = FakeBreathingNow(), defaults = Self.defaults(), voice = FakeBreathingCoachVoice()
+        let model = Self.make(now, defaults, voice, mic: true)
+        model.pickMoodBefore(.anxious)
+        Self.run(model, now, voice, samples: Self.silence(.standard))
+        #expect(!model.sessionCounted && model.breathNotDetected)
+        model.start()
+        #expect(model.status == .running)
+        #expect(!model.breathNotDetected)
+        #expect(model.heardPhases == 0 && model.phasesWithBreathing == 0)
+        #expect(model.moodBefore == .anxious)
+    }
+
+    /// The new title follows the wording rules.
+    @Test func theSessionEndedTitleFollowsTheWordingRules() {
+        #expect(BreathingCopy.sessionEnded == "Session ended")
+        #expect(BreathingCopy.all.contains(BreathingCopy.sessionEnded))
+    }
+
+    /// The timer, cues, coach's cue lines, session length, circle, airflow, lungs and video are the same whether the
+    /// session counts or not: a silent session and a breathing one, side by side at every pace.
+    @Test func completionNeverChangesTheTimerCuesCoachVideoLungsOrFigure() {
+        for pace in BreathingPace.allCases {
+            let nows = [FakeBreathingNow(), FakeBreathingNow()]
+            let voices = [FakeBreathingCoachVoice(), FakeBreathingCoachVoice()]
+            let models = (0..<2).map { Self.make(nows[$0], Self.defaults(), voices[$0], mic: true) }
+            models.forEach { $0.pace = pace; $0.start() }
+            var followers = [MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate),
+                             MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)]
+            let points = [followers[0].add(Self.silence(pace), startingAt: 0),
+                          followers[1].add(Self.breathing(pace, inPhases: Set(0..<30)), startingAt: 0)]
+            var step = 0
+            while models[0].status == .running {
+                nows.forEach { $0.advance(0.05) }
+                for i in 0..<2 where step < points[i].count { models[i].receive([points[i][step]]) }
+                step += 1
+                let due = models.map { $0.tick() }
+                voices.forEach { $0.onSpeakingChange?(false) }
+                #expect(due[0] == due[1], "\(pace)")
+                #expect(models[0].status == models[1].status)
+                #expect(models[0].elapsed == models[1].elapsed)
+                #expect(models[0].plan == models[1].plan)
+                #expect(BreathingDisplay(plan: models[0].plan, elapsed: models[0].elapsed, reduceMotion: false)
+                        == BreathingDisplay(plan: models[1].plan, elapsed: models[1].elapsed, reduceMotion: false))
+                #expect(models[0].airflow(reduceMotion: false) == models[1].airflow(reduceMotion: false))
+                #expect(models[0].lungsAir(reduceMotion: false) == models[1].lungsAir(reduceMotion: false))
+                #expect(BreathingFigure.videoTime(plan: models[0].plan, elapsed: models[0].elapsed)
+                        == BreathingFigure.videoTime(plan: models[1].plan, elapsed: models[1].elapsed))
+            }
+            #expect(models.allSatisfy { $0.status == .finished }, "\(pace)")
+            #expect([models[0].sessionCounted, models[1].sessionCounted] == [false, true], "\(pace)")
+            // The cue lines are identical; only the counted session adds the closing line.
+            #expect(voices[0].said == Array(voices[1].said.dropLast()), "\(pace)")
+            #expect(voices[1].said.last == BreathingCoachScript.closingLine, "\(pace)")
         }
     }
 }
