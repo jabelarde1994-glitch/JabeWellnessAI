@@ -445,6 +445,66 @@ final class JabeWellnessAIUITests: XCTestCase {
         XCTAssertTrue(start.waitForExistence(timeout: 5))
     }
 
+    // The rewards (Joel, 2026-12-08), in light and dark: "How do you feel right now?" on the setup screen; a Slower
+    // session run to the end; then the 7-day badge, "How do you feel now?" and the mood change line on the finished
+    // screen. The streak is set to 6 days ending yesterday through launch arguments (the argument domain of
+    // UserDefaults sits in front of the app's own saved values for this launch only). No chat message is sent.
+    func testBreathingRewardsShowTheBadgeAndTheMoodChange() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+        let c = calendar.dateComponents([.year, .month, .day], from: yesterday)
+        let lastDay = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+
+        for scheme in ["light", "dark"] {
+            let app = XCUIApplication()
+            app.launchArguments += ["-breathingStreakCurrent", "6", "-breathingStreakLongest", "6",
+                                    "-breathingStreakTotalDays", "6", "-breathingStreakLastDay", lastDay,
+                                    "-colorSchemePreference", scheme]
+            app.launch()
+            dismissOnboardingIfPresent(app)
+
+            XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+            app.tabBars.buttons["Exercises"].tap()
+            let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            dismissBreathingGuideIfPresent(app)
+
+            XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.staticTexts["How do you feel right now?"].exists, "The before question is on the setup screen")
+            XCTAssertFalse(app.staticTexts["breathingMilestoneBadge"].exists, "No badge before a session")
+            app.buttons["breathingMoodBeforeAnxious"].tap()
+            XCTAssertTrue(app.buttons["breathingMoodBeforeAnxious"].isSelected)
+            attach(app, "rewards-\(scheme)-1-setup-mood-before")
+
+            app.segmentedControls["breathingPace"].buttons["Slower"].tap()
+            app.buttons["breathingStart"].tap()
+            let circle = app.otherElements["breathingCircle"]
+            XCTAssertTrue(circle.waitForExistence(timeout: 5))
+            XCTAssertFalse(app.staticTexts["How do you feel right now?"].exists, "No mood question while running")
+            XCTAssertTrue(waitForValue(circle, "Well done", timeout: 20), "The Slower session runs to the end")
+
+            let badge = app.staticTexts["breathingMilestoneBadge"]
+            XCTAssertTrue(badge.waitForExistence(timeout: 5), "The 7-day badge shows on the finished screen")
+            XCTAssertTrue(badge.label.contains("7-day badge") && badge.label.contains("7 days of breathing in a row"),
+                          badge.label)
+            XCTAssertTrue(app.staticTexts["breathingStreak"].label == "🔥 7-day breathing streak")
+            XCTAssertTrue(app.staticTexts["How do you feel now?"].exists, "The after question is on the finished screen")
+            XCTAssertFalse(app.staticTexts["breathingMoodChange"].exists, "No change line until after is answered")
+            attach(app, "rewards-\(scheme)-2-finished-badge")
+
+            app.buttons["breathingMoodAfterNeutral"].tap()
+            let change = app.staticTexts["breathingMoodChange"]
+            XCTAssertTrue(change.waitForExistence(timeout: 5))
+            XCTAssertEqual(change.label, "You feel a little better than before.")
+            attach(app, "rewards-\(scheme)-3-finished-mood-change")
+            app.swipeUp()
+            attach(app, "rewards-\(scheme)-4-finished-scrolled")
+            app.terminate()
+        }
+    }
+
     /// The guide shows on the first open of Breathing; tests that are about the exercise close it.
     private func dismissBreathingGuideIfPresent(_ app: XCUIApplication) {
         let skip = app.buttons["breathingGuideSkip"]
