@@ -528,11 +528,53 @@ nonisolated enum BreathingCopy {
         return badge.map { base + " · 🏅 \($0)-day badge" } ?? base
     }
 
+    /// The milestone badge on the finished screen (Joel, 2026-12-08), for BreathingStreak.milestones only.
+    static func milestoneBadge(_ days: Int) -> String { "\(days)-day badge" }
+    static func milestoneLine(_ days: Int) -> String { "\(days) days of breathing in a row" }
+
+    /// The before-and-after mood check (Joel, 2026-12-08). Optional; the answers are never saved.
+    static let moodBeforeQuestion = "How do you feel right now?"
+    static let moodAfterQuestion = "How do you feel now?"
+    static let moodHint = "Optional. Your answer stays on this screen and is not saved."
+
     /// Everything the user can read or hear about the breathing and the microphone (BreathingCopyTests).
     static var all: [String] {
         [title, intro, safety, ready, paused, finishedDetail, micToggleTitle, micToggleDetail, explainerTitle,
          explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, notDetected, deniedNotice,
-         unavailableNotice, openSettings, soundToggleTitle, soundToggleDetail, airflowIn, airflowOut]
+         unavailableNotice, openSettings, soundToggleTitle, soundToggleDetail, airflowIn, airflowOut,
+         moodBeforeQuestion, moodAfterQuestion, moodHint]
+        + BreathingStreak.milestones.flatMap { [milestoneBadge($0), milestoneLine($0)] }
+        + BreathingMoodChange.allCases.map(\.line)
+    }
+}
+
+// MARK: Mood change (Joel, 2026-12-08)
+
+/// How the mood the user picked after a session compares with the one picked before, on the app's mood scale
+/// (MoodType.score, the mood chart's 1-5: Happy 5, Neutral 3, Sad 2, Anxious 2, Angry 1). The words only repeat
+/// what the user said about how they feel; they never say the breathing caused it or claim anything about the body.
+nonisolated enum BreathingMoodChange: CaseIterable, Equatable, Sendable {
+    case better, aLittleBetter, same, different, aLittleLower, lower
+
+    @MainActor static func between(_ before: MoodType, _ after: MoodType) -> BreathingMoodChange {
+        switch after.score - before.score {
+        case 2...:  return .better
+        case 1:     return .aLittleBetter
+        case 0:     return before == after ? .same : .different
+        case -1:    return .aLittleLower
+        default:    return .lower
+        }
+    }
+
+    var line: String {
+        switch self {
+        case .better:        return "You feel better than before."
+        case .aLittleBetter: return "You feel a little better than before."
+        case .same:          return "You feel about the same as before."
+        case .different:     return "You feel different from before."
+        case .aLittleLower:  return "You feel a little lower than before. That's okay."
+        case .lower:         return "You feel lower than before. That's okay."
+        }
     }
 }
 
@@ -687,8 +729,24 @@ final class BreathingSessionModel: ObservableObject {
     @Published private(set) var plan = BreathingPlan(pace: .standard)
     /// The breathing streak (BreathingStreak), read from the device on open and saved when a session completes.
     @Published private(set) var streak: BreathingStreak.State
-    /// The milestone (7, 14, 21, 30 days) the session just finished reached, shown with the streak; nil otherwise.
+    /// The milestone (7, 14, 21, 30 days) the session just finished reached, shown as a badge on the finished
+    /// screen; nil otherwise.
     @Published private(set) var newBadge: Int?
+
+    /// The before-and-after mood check (Joel, 2026-12-08). Kept in memory while the screen is open; never saved.
+    @Published private(set) var moodBefore: MoodType?
+    @Published private(set) var moodAfter: MoodType?
+    /// The app's moods, in the journal's order.
+    static let moodChoices: [MoodType] = [.happy, .neutral, .sad, .anxious, .angry]
+    /// "How do you feel right now?" is on the setup screen.
+    var asksMoodBefore: Bool { status == .setup }
+    /// "How do you feel now?" is on the finished screen, when the user answered before the session.
+    var asksMoodAfter: Bool { status == .finished && moodBefore != nil }
+    /// The line under the after question, once both are answered.
+    var moodChange: BreathingMoodChange? {
+        guard let moodBefore, let moodAfter else { return nil }
+        return BreathingMoodChange.between(moodBefore, moodAfter)
+    }
     /// The streak to show now: 0 once a day has been missed.
     var streakDays: Int { BreathingStreak.displayed(streak, on: now()) }
     /// The optional cue sound (BreathingSound). Saved on the device as one Bool.
@@ -844,10 +902,28 @@ final class BreathingSessionModel: ObservableObject {
         micAssistOn = false
     }
 
+    // MARK: Mood check
+
+    /// A tap on a mood under "How do you feel right now?". Tapping the picked mood again clears it.
+    func pickMoodBefore(_ mood: MoodType) {
+        guard asksMoodBefore else { return }
+        moodBefore = moodBefore == mood ? nil : mood
+    }
+
+    /// A tap on a mood under "How do you feel now?". It can be changed while the finished screen shows.
+    func pickMoodAfter(_ mood: MoodType) {
+        guard asksMoodAfter else { return }
+        moodAfter = mood
+    }
+
     // MARK: Session
 
     func start() {
         guard status == .setup || status == .finished else { return }
+        // Start again: the answer given after the last session is how the user feels before this one. The mood check
+        // only reads and writes these two values; nothing below depends on them.
+        if status == .finished { moodBefore = moodAfter }
+        moodAfter = nil
         plan = BreathingPlan(pace: pace)
         clock = BreathingClock()
         detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)

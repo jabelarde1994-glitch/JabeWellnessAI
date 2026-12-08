@@ -3014,6 +3014,248 @@ struct BreathingCopyTests {
     }
 }
 
+// MARK: - Breathing rewards (Joel, 2026-12-08)
+// 1. A milestone badge on the finished screen when a session reaches 7, 14, 21 or 30 days (BreathingStreak, unchanged).
+// 2. A before-and-after mood check on the app's mood scale (MoodType and its 1-5 score), shown as a neutral line.
+// Nothing new is saved, and neither changes the timer, cues, coach, video, figure, session length or detection.
+
+@MainActor
+struct BreathingRewardsTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    static func defaults() -> (UserDefaults, String) {
+        let suite = "BreathingRewardsTests-\(UUID().uuidString)"
+        return (UserDefaults(suiteName: suite) ?? .standard, suite)
+    }
+
+    static func make(_ now: FakeBreathingNow, _ defaults: UserDefaults,
+                     voice: FakeBreathingCoachVoice? = nil) -> BreathingSessionModel {
+        BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                              route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                              coachVoice: voice ?? FakeBreathingCoachVoice(), defaults: defaults, now: { now.date })
+    }
+
+    /// A streak of `days` whose last session was yesterday, so today's session adds one.
+    static func streak(_ days: Int, _ now: FakeBreathingNow, _ defaults: UserDefaults) {
+        let yesterday = BreathingStreak.dayKey(now.date.addingTimeInterval(-86_400), calendar: .current)
+        BreathingStreak.save(BreathingStreak.State(current: days, longest: days, totalDays: days, lastDay: yesterday),
+                             to: defaults)
+    }
+
+    // MARK: Badge
+
+    @Test func theBadgeWordsNameTheMilestone() {
+        #expect(BreathingCopy.milestoneBadge(7) == "7-day badge")
+        #expect(BreathingCopy.milestoneLine(7) == "7 days of breathing in a row")
+        #expect(BreathingCopy.milestoneLine(30) == "30 days of breathing in a row")
+        for days in BreathingStreak.milestones {                              // so the wording rules check them
+            #expect(BreathingCopy.all.contains(BreathingCopy.milestoneBadge(days)))
+            #expect(BreathingCopy.all.contains(BreathingCopy.milestoneLine(days)))
+        }
+    }
+
+    /// The badge uses the existing milestone value: it shows when a finished session reaches 7, 14, 21 or 30, and
+    /// not on the days between. The streak rule is untouched (BreathingStreakTests still pin it).
+    @Test func aFinishedSessionShowsTheBadgeOnlyOnAMilestone() {
+        #expect(BreathingStreak.milestones == [7, 14, 21, 30])
+        for reached in 2...31 {
+            let now = FakeBreathingNow(), (defaults, _) = Self.defaults()
+            Self.streak(reached - 1, now, defaults)
+            let model = Self.make(now, defaults)
+            model.start()
+            now.advance(model.plan.totalSeconds + 1); _ = model.tick()
+            #expect(model.status == .finished)
+            #expect(model.streakDays == reached)
+            let expected: Int? = BreathingStreak.milestones.contains(reached) ? reached : nil
+            #expect(model.newBadge == expected, "day \(reached)")
+        }
+    }
+
+    /// The badge is on the finished screen only: not on setup, not while running, and not after Start again.
+    @Test func theBadgeIsOnTheFinishedScreenOnly() {
+        let now = FakeBreathingNow(), (defaults, _) = Self.defaults()
+        Self.streak(6, now, defaults)
+        let model = Self.make(now, defaults)
+        #expect(model.newBadge == nil)
+        model.start()
+        now.advance(5); _ = model.tick()
+        #expect(model.newBadge == nil)
+        now.advance(model.plan.totalSeconds); _ = model.tick()
+        #expect(model.newBadge == 7)
+        model.start()                                                       // Start again, same day: no new badge
+        #expect(model.newBadge == nil)
+        now.advance(model.plan.totalSeconds + 1); _ = model.tick()
+        #expect(model.newBadge == nil)
+    }
+
+    // MARK: Mood change
+
+    /// The app's mood scale: Happy 5, Neutral 3, Sad 2, Anxious 2, Angry 1 (MoodType.score, the mood chart's).
+    @Test func theMoodChangeFollowsTheAppsMoodScale() {
+        #expect(BreathingMoodChange.between(.neutral, .happy) == .better)
+        #expect(BreathingMoodChange.between(.angry, .happy) == .better)
+        #expect(BreathingMoodChange.between(.anxious, .neutral) == .aLittleBetter)
+        #expect(BreathingMoodChange.between(.angry, .sad) == .aLittleBetter)
+        #expect(BreathingMoodChange.between(.neutral, .neutral) == .same)
+        #expect(BreathingMoodChange.between(.anxious, .anxious) == .same)
+        #expect(BreathingMoodChange.between(.anxious, .sad) == .different)       // same point on the scale, other mood
+        #expect(BreathingMoodChange.between(.neutral, .sad) == .aLittleLower)
+        #expect(BreathingMoodChange.between(.happy, .neutral) == .lower)
+        #expect(BreathingMoodChange.between(.happy, .angry) == .lower)
+    }
+
+    /// Neutral words about how the user says they feel. Nothing about the body, and the wording rules apply.
+    @Test func theMoodChangeLinesAreNeutral() {
+        #expect(BreathingMoodChange.better.line == "You feel better than before.")
+        #expect(BreathingMoodChange.aLittleBetter.line == "You feel a little better than before.")
+        #expect(BreathingMoodChange.same.line == "You feel about the same as before.")
+        #expect(BreathingMoodChange.different.line == "You feel different from before.")
+        #expect(BreathingMoodChange.aLittleLower.line == "You feel a little lower than before. That's okay.")
+        #expect(BreathingMoodChange.lower.line == "You feel lower than before. That's okay.")
+        let texts = BreathingMoodChange.allCases.map(\.line)
+            + [BreathingCopy.moodBeforeQuestion, BreathingCopy.moodAfterQuestion, BreathingCopy.moodHint]
+        for text in texts {
+            #expect(BreathingCopy.all.contains(text), "\(text) is checked by the wording rules")
+            for word in ["calm", "relax", "body", "stress", "breathing made", "because", "lung", "heart", "nervous"] {
+                #expect(!text.lowercased().contains(word), "\"\(word)\" in: \(text)")
+            }
+        }
+        #expect(BreathingSessionModel.moodChoices == [.happy, .neutral, .sad, .anxious, .angry])   // the journal's order
+    }
+
+    /// Before is asked on the setup screen, after on the finished screen and only if before was answered. Both are
+    /// optional: Start works without them. Tapping the picked mood again clears it.
+    @Test func theMoodCheckAsksBeforeAndAfterAndIsOptional() {
+        let now = FakeBreathingNow(), (defaults, _) = Self.defaults()
+        let model = Self.make(now, defaults)
+        #expect(model.asksMoodBefore)
+        #expect(!model.asksMoodAfter)
+        model.pickMoodAfter(.happy)                                         // not asked yet: ignored
+        #expect(model.moodAfter == nil)
+        model.pickMoodBefore(.anxious)
+        #expect(model.moodBefore == .anxious)
+        model.pickMoodBefore(.anxious)                                      // tapped again: cleared
+        #expect(model.moodBefore == nil)
+        model.pickMoodBefore(.anxious)
+
+        model.start()
+        #expect(!model.asksMoodBefore && !model.asksMoodAfter)
+        model.pickMoodBefore(.happy)                                        // not while running
+        #expect(model.moodBefore == .anxious)
+        now.advance(model.plan.totalSeconds + 1); _ = model.tick()
+        #expect(model.status == .finished)
+        #expect(model.asksMoodAfter)
+        #expect(model.moodChange == nil)
+        model.pickMoodAfter(.neutral)
+        #expect(model.moodChange == .aLittleBetter)
+        model.pickMoodAfter(.happy)                                         // can be changed
+        #expect(model.moodChange == .better)
+
+        // Start again: the answer just given is how they feel before the next one.
+        model.start()
+        #expect(model.moodBefore == .happy)
+        #expect(model.moodAfter == nil)
+        #expect(model.moodChange == nil)
+
+        // No answer before: nothing is asked after, and Start still works.
+        let quiet = Self.make(now, defaults)
+        quiet.start()
+        #expect(quiet.status == .running)
+        now.advance(quiet.plan.totalSeconds + 1); _ = quiet.tick()
+        #expect(!quiet.asksMoodAfter)
+        quiet.pickMoodAfter(.happy)
+        #expect(quiet.moodChange == nil)
+    }
+
+    /// Nothing new is saved: after a session with a badge and both mood answers, the only saved values are the
+    /// breathing streak's four keys, which were already saved before this change.
+    @Test func neitherRewardSavesAnything() throws {
+        let now = FakeBreathingNow(), (defaults, suite) = Self.defaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        Self.streak(6, now, defaults)
+        let model = Self.make(now, defaults)
+        model.pickMoodBefore(.sad)
+        model.start()
+        now.advance(model.plan.totalSeconds + 1); _ = model.tick()
+        model.pickMoodAfter(.neutral)
+        #expect(model.newBadge == 7)
+        #expect(model.moodChange == .aLittleBetter)
+        let written = defaults.persistentDomain(forName: suite)?.keys.sorted() ?? []
+        #expect(written == ["breathingStreakCurrent", "breathingStreakLastDay", "breathingStreakLongest", "breathingStreakTotalDays"])
+        let reopened = Self.make(now, defaults)                             // a new visit remembers no mood
+        #expect(reopened.moodBefore == nil && reopened.moodAfter == nil)
+    }
+
+    // MARK: Invariance
+
+    /// Joel, 2026-12-08: the rewards must not touch anything else. Four models on the same clock, Alex picked, voice
+    /// and detection on, hearing the same soft breathing: no rewards; a mood answered before; a streak about to earn
+    /// the 7-day badge; and both. The timer and its phases, the cues, the session length, the circle, the airflow, the
+    /// 3D lungs, the video, the coach's words, and the detection sign and message are identical in all four.
+    @Test func rewardsNeverChangeTheTimerCuesCoachVideoLungsFigureOrDetection() {
+        #expect([BreathingPlan(pace: .standard), BreathingPlan(pace: .slower), BreathingPlan(pace: .natural)]
+                    .map(\.totalSeconds) == [15, 11, 123])
+        #expect(BreathingFigure.videoFileName == "Jabe_breath_cloud.mp4")
+        for pace in BreathingPace.allCases {
+            let nows = (0..<4).map { _ in FakeBreathingNow() }
+            let voices = (0..<4).map { _ in FakeBreathingCoachVoice() }
+            let models = (0..<4).map { i -> BreathingSessionModel in
+                let (defaults, _) = Self.defaults()
+                if i >= 2 { Self.streak(6, nows[i], defaults) }
+                return Self.make(nows[i], defaults, voice: voices[i])
+            }
+            for (i, model) in models.enumerated() {
+                model.pace = pace
+                model.pickCoach(.alex)
+                model.setMicAssist(true)
+                if i == 1 || i == 3 { model.pickMoodBefore(.anxious) }
+                model.start()
+            }
+            var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
+            let size = pace.phaseSeconds ?? BreathingPlan.naturalWindowSeconds
+            let breathing = follower.add(BreathingActivityDetectorTests.softBreathing(
+                BreathingActivityDetectorTests.windows(for: pace, seconds: models[0].plan.totalSeconds - 3)
+                    .filter { $0.end - $0.start == size }, leadIn: [(0.3, 2.5)],
+                seconds: models[0].plan.totalSeconds + 1), startingAt: 0)
+            var step = 0
+            while models[0].status == .running {
+                nows.forEach { $0.advance(0.05) }
+                if step < breathing.count { models.forEach { $0.receive([breathing[step]]) } }
+                step += 1
+                let due = models.map { $0.tick() }
+                voices.forEach { $0.onSpeakingChange?(false) }          // the fake never finishes a line; end each at once
+                for (i, model) in models.enumerated().dropFirst() {
+                    #expect(due[i] == due[0], "\(pace) cues")
+                    #expect(model.status == models[0].status)
+                    #expect(model.elapsed == models[0].elapsed)
+                    #expect(model.phase == models[0].phase)
+                    #expect(model.plan == models[0].plan)
+                    #expect(model.activityDetected == models[0].activityDetected)
+                    #expect(model.breathNotDetected == models[0].breathNotDetected)
+                    #expect(model.micActive == models[0].micActive)
+                    #expect(BreathingDisplay(plan: model.plan, elapsed: model.elapsed, reduceMotion: false)
+                            == BreathingDisplay(plan: models[0].plan, elapsed: models[0].elapsed, reduceMotion: false))
+                    #expect(model.airflow(reduceMotion: false) == models[0].airflow(reduceMotion: false))
+                    #expect(model.lungsAir(reduceMotion: false) == models[0].lungsAir(reduceMotion: false))
+                    #expect(BreathingFigure.videoTime(plan: model.plan, elapsed: model.elapsed)
+                            == BreathingFigure.videoTime(plan: models[0].plan, elapsed: models[0].elapsed))
+                    #expect(BreathingFigure.videoPlays(plan: model.plan, elapsed: model.elapsed,
+                                                       running: model.status == .running, reduceMotion: false)
+                            == BreathingFigure.videoPlays(plan: models[0].plan, elapsed: models[0].elapsed,
+                                                          running: models[0].status == .running, reduceMotion: false))
+                }
+            }
+            #expect(models.allSatisfy { $0.status == .finished }, "\(pace)")
+            #expect(voices.allSatisfy { $0.said == voices[0].said }, "\(pace): the coach")
+            #expect(!voices[0].said.isEmpty)
+            // The rewards themselves differ, and only them.
+            models[1].pickMoodAfter(.neutral); models[3].pickMoodAfter(.neutral)
+            #expect(models.map(\.newBadge) == [nil, nil, 7, 7], "\(pace)")
+            #expect(models.map(\.moodChange) == [nil, .aLittleBetter, nil, .aLittleBetter], "\(pace)")
+        }
+    }
+}
+
 // MARK: - Breathing cue sound, timer mode only (Joel, option A, 2026-12-05)
 // Optional and off by default. Plays only with the microphone off AND headphones connected, so the speaker can
 // never feed the microphone. No sound file ships yet (BreathingSound.sourceReady is false).

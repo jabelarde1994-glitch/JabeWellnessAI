@@ -2702,11 +2702,33 @@ struct BreathingExerciseView: View {
                     }
 
                     // The breathing streak (round 3, restored 2026-12-08): before a session and after one ends.
+                    // The milestone badge has its own card now (2026-12-08), so the streak line no longer repeats it.
                     if !inSession {
-                        Text(BreathingCopy.streakLine(days: model.streakDays, badge: model.newBadge))
+                        Text(BreathingCopy.streakLine(days: model.streakDays, badge: nil))
                             .font(.subheadline).fontWeight(.semibold).foregroundColor(.teal)
                             .multilineTextAlignment(.center)
                             .accessibilityIdentifier("breathingStreak")
+                    }
+
+                    // Rewards (Joel, 2026-12-08): the milestone badge and the before-and-after mood check. Setup and
+                    // finished screens only; nothing here reaches the timer, and the mood answers are never saved.
+                    if model.status == .finished, let days = model.newBadge {
+                        milestoneBadge(days)
+                    }
+                    if model.asksMoodBefore {
+                        moodCheck(question: BreathingCopy.moodBeforeQuestion, hint: BreathingCopy.moodHint,
+                                  picked: model.moodBefore, id: "breathingMoodBefore") { model.pickMoodBefore($0) }
+                    }
+                    if model.asksMoodAfter {
+                        moodCheck(question: BreathingCopy.moodAfterQuestion, hint: nil,
+                                  picked: model.moodAfter, id: "breathingMoodAfter") { model.pickMoodAfter($0) }
+                        if let change = model.moodChange {
+                            Text(change.line)
+                                .font(.subheadline).fontWeight(.semibold).foregroundColor(.teal)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("breathingMoodChange")
+                        }
                     }
 
                     controls
@@ -2884,6 +2906,56 @@ struct BreathingExerciseView: View {
                 }
             }
         }
+    }
+
+    /// The badge for a session that reached 7, 14, 21 or 30 days in a row (BreathingStreak.milestones).
+    private func milestoneBadge(_ days: Int) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: "medal.fill").font(.system(size: 34)).foregroundColor(.orange)
+                .accessibilityHidden(true)
+            Text(BreathingCopy.milestoneBadge(days)).font(.headline)
+            Text(BreathingCopy.milestoneLine(days)).font(.subheadline).foregroundColor(.secondary)
+        }
+        .padding(.vertical, 14).frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.orange.opacity(0.1)))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("breathingMilestoneBadge")
+    }
+
+    /// One row of the app's moods (the journal's order) under a question. Tapping a mood picks it.
+    private func moodCheck(question: String, hint: String?, picked: MoodType?, id: String,
+                           pick: @escaping (MoodType) -> Void) -> some View {
+        VStack(spacing: 10) {
+            Text(question).font(.subheadline).fontWeight(.semibold)
+            HStack(spacing: 8) {
+                ForEach(BreathingSessionModel.moodChoices, id: \.self) { mood in
+                    let selected = picked == mood
+                    Button { pick(mood) } label: {
+                        VStack(spacing: 4) {
+                            Text(mood.emoji).font(.title2)
+                            Text(mood.rawValue).font(.caption2).fontWeight(.semibold).foregroundColor(.primary)
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                        }
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity)
+                        .background(RoundedRectangle(cornerRadius: 12)
+                            .fill(selected ? mood.color.opacity(0.2) : Color.secondary.opacity(0.06)))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? mood.color : .clear, lineWidth: 2))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(mood.rawValue)
+                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityIdentifier("\(id)\(mood.rawValue)")
+                }
+            }
+            if let hint {
+                Text(hint).font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(id)
     }
 
     /// Light feedback: a sign when activity is noticed and, after a Breathe in or Breathe out phase with none
