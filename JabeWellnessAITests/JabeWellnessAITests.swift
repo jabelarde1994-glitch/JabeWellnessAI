@@ -3738,6 +3738,15 @@ struct BreathingCoachTests {
         }
     }
 
+    /// Joel, Option A, 2026-12-08: the coach's (and VoiceOver's) closing line thanks the user. The screen keeps its
+    /// own detail line under "Well done".
+    @Test func theClosingLineThanksTheUser() {
+        #expect(BreathingCoachScript.closingLine == "Well done. Thank you for taking a moment for yourself.")
+        #expect(BreathingCoachScript.all.contains(BreathingCoachScript.closingLine))    // checked by the wording rules
+        #expect(BreathingCopy.finishedDetail == "You took a moment for yourself.")
+        #expect(BreathingPhase.finished.label == "Well done")
+    }
+
     /// The first in and out say how long; after that the coach keeps it short, so the voice is done well
     /// before the next cue.
     @Test func theFirstCycleSaysTheLengthAndLaterCyclesKeepItShort() {

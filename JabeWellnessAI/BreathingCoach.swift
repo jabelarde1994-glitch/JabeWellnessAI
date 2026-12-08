@@ -60,8 +60,9 @@ nonisolated enum BreathingCoachScript {
     static let lastTimeLabel = "Last time"
     static let voiceToggleTitle = "Coach voice"
 
-    /// Said when the timer reaches the end, the same words the screen shows.
-    static var closingLine: String { "\(BreathingPhase.finished.label). \(BreathingCopy.finishedDetail)" }
+    /// Said (by the coach, or VoiceOver without one) when a session ends and counts. Joel, Option A, 2026-12-08: it
+    /// thanks the user; the screen keeps "Well done" with "You took a moment for yourself." under it.
+    static var closingLine: String { "\(BreathingPhase.finished.label). Thank you for taking a moment for yourself." }
 
     /// The words for one cue of the timer. The first in and out say how long (the cue's own announcement);
     /// after that only "Breathe in" / "Breathe out", so a line ends well before the next cue.
