@@ -564,9 +564,9 @@ nonisolated enum BreathingCopy {
     /// The circle's title when a session with detection on ran to the end but did not count (Option A, 2026-12-08),
     /// in place of "Well done". `notCounted` shows under the circle (since 2026-12-11; was the not-detected message).
     static let sessionEnded = "Session ended"
-    /// Under the circle on the finished screen of a session that did not count (Joel, 2026-12-11), in place of the
-    /// not-detected message: calm, and says nothing was saved. Draft wording, for Joel's approval.
-    static let notCounted = "This one didn't count. We couldn't hear your breathing, so nothing was saved to your streak. Try again when you're ready, and breathe at whatever pace feels comfortable."
+    /// A session with detection on that did not count (Joel, 2026-12-11, his exact words): in a pop-up when it ends,
+    /// and under the circle on the finished screen, in place of the not-detected message.
+    static let notCounted = "This one didn't count, because we didn't hear you breathe during the activity. Finish a session with breathing and your streak will count."
 
     static let micToggleTitle = "Breathing activity detection"
     static let micToggleDetail = "Optional. Uses the microphone to show a small sign when it notices breathing. The timer is the same either way."
@@ -814,6 +814,9 @@ final class BreathingSessionModel: ObservableObject {
     /// Whether the session that just finished counts (streak, badge, "Well done", closing line, mood question).
     /// Always true with detection off. With detection on, false when the microphone gave nothing to judge.
     @Published private(set) var sessionCounted = true
+    /// The pop-up (BreathingCopy.notCounted) for a session that did not count (Joel, 2026-12-11). Set when such a
+    /// session ends; the pop-up's OK sets it back. Cleared on Start and End.
+    @Published var showNotCountedNotice = false
 
     /// Nothing judged means no breathing was heard: it does not count (it did until 2026-12-11).
     static func counts(heardPhases: Int, withBreathing breathing: Int) -> Bool {
@@ -1039,6 +1042,7 @@ final class BreathingSessionModel: ObservableObject {
         heardPhases = 0
         phasesWithBreathing = 0
         sessionCounted = true
+        showNotCountedNotice = false
         if micNotice == .unavailable { micNotice = nil }
         // A closing line still playing from the last session stops, and the coach hands the audio back before
         // the microphone can take it, so stopping the coach later can never cut the microphone off.
@@ -1085,6 +1089,7 @@ final class BreathingSessionModel: ObservableObject {
         clock = BreathingClock()
         elapsed = 0
         activityDetected = false
+        showNotCountedNotice = false
         status = .setup
     }
 
@@ -1127,6 +1132,7 @@ final class BreathingSessionModel: ObservableObject {
                 recordCompletedSession()
             } else {
                 breathNotDetected = true             // on the finished screen; never a cue, announcement or coach line
+                showNotCountedNotice = true          // the pop-up (Joel, 2026-12-11)
             }
             status = .finished
             if counted && coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }

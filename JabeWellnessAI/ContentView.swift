@@ -2647,6 +2647,12 @@ struct BreathingExerciseView: View {
                 }
             }
             .sheet(isPresented: $model.showMicExplainer) { micExplainer }
+            // Joel, 2026-12-11: a session with detection on that did not count says so in a pop-up as well.
+            .alert(BreathingCopy.sessionEnded, isPresented: $model.showNotCountedNotice) {
+                Button("OK", role: .cancel) { model.showNotCountedNotice = false }
+            } message: {
+                Text(BreathingCopy.notCounted)
+            }
             .task(id: model.status) {
                 // The fixed timer: ten ticks a second while running, nothing else moves it.
                 while model.status == .running, !Task.isCancelled {

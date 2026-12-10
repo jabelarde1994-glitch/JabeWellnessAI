@@ -3571,6 +3571,32 @@ struct BreathingCompletionTests {
         }
     }
 
+    /// Joel, 2026-12-11: a session with detection on that did not count brings a pop-up (BreathingCopy.notCounted),
+    /// as well as the "Session ended" screen. A session that counts, or one with detection off, never does. Closing
+    /// the pop-up leaves the finished screen as it is; Start again clears it.
+    @Test func aSessionThatDidNotCountShowsThePopUp() {
+        let now = FakeBreathingNow(), defaults = Self.defaults(), voice = FakeBreathingCoachVoice()
+        let model = Self.make(now, defaults, voice, mic: true)
+        #expect(!model.showNotCountedNotice)
+        Self.run(model, now, voice, samples: Self.silence(.standard))
+        #expect(!model.sessionCounted)
+        #expect(model.showNotCountedNotice)
+        model.showNotCountedNotice = false                      // OK on the pop-up
+        #expect(model.status == .finished && !model.sessionCounted)
+        #expect(model.finishTitle == BreathingCopy.sessionEnded)
+        #expect(BreathingStreak.load(from: defaults).current == 0)
+        model.start()
+        #expect(!model.showNotCountedNotice)
+
+        for (mic, samples) in [(true, Self.breathing(.standard, inPhases: Set(0..<4))), (false, Self.silence(.standard))] {
+            let n = FakeBreathingNow(), v = FakeBreathingCoachVoice()
+            let counted = Self.make(n, Self.defaults(), v, mic: mic)
+            Self.run(counted, n, v, samples: samples)
+            #expect(counted.sessionCounted, "mic \(mic)")
+            #expect(!counted.showNotCountedNotice, "mic \(mic)")
+        }
+    }
+
     /// Start again after a session that did not count: the message clears, the session runs, and the mood answered
     /// before is kept for the new one.
     @Test func startAgainAfterAnUncountedSessionStartsClean() {
@@ -3592,10 +3618,10 @@ struct BreathingCompletionTests {
         #expect(BreathingCopy.all.contains(BreathingCopy.sessionEnded))
     }
 
-    /// Joel, 2026-12-11: the finished screen of a session that did not count says so calmly, and that nothing was
-    /// saved. In BreathingCopy.all, so the wording rules check it (no "fail", "missed", "wrong").
+    /// Joel, 2026-12-11: a session that did not count says so calmly, in a pop-up and on the finished screen, in his
+    /// exact words. In BreathingCopy.all, so the wording rules check it (no "fail", "missed", "wrong").
     @Test func theNotCountedNoteIsCalmAndFollowsTheWordingRules() {
-        #expect(BreathingCopy.notCounted == "This one didn't count. We couldn't hear your breathing, so nothing was saved to your streak. Try again when you're ready, and breathe at whatever pace feels comfortable.")
+        #expect(BreathingCopy.notCounted == "This one didn't count, because we didn't hear you breathe during the activity. Finish a session with breathing and your streak will count.")
         #expect(BreathingCopy.all.contains(BreathingCopy.notCounted))
         for word in BreathingCopyTests.banned {
             #expect(!BreathingCopy.notCounted.lowercased().contains(word), "\"\(word)\"")
@@ -3732,6 +3758,7 @@ struct BreathDetectFixtureTests {
         #expect(model.phasesWithBreathing == 0)
         #expect(!model.sessionCounted)
         #expect(model.finishTitle == BreathingCopy.sessionEnded)
+        #expect(model.showNotCountedNotice, "the pop-up")
         #expect(BreathingStreak.load(from: defaults).current == 0, "nothing saved")
         #expect(model.newBadge == nil)
         #expect(lit.isEmpty, "the sign lit at \(lit)")

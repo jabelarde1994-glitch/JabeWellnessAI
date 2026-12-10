@@ -507,7 +507,7 @@ final class JabeWellnessAIUITests: XCTestCase {
 
     // Option A (Joel, 2026-12-08): with detection on and nobody breathing (the simulator's microphone hears silence), a
     // Slower session runs to the end on its timer but does not count: no "Well done", no badge, no mood question, the
-    // streak stays, and the calm note (BreathingCopy.notCounted, since 2026-12-11) shows. The streak is 6
+    // streak stays, and the pop-up and the note (BreathingCopy.notCounted, since 2026-12-11) show. The streak is 6
     // days ending yesterday through launch arguments, as in the rewards test. No chat message is sent.
     func testBreathingWithDetectionOnAndNoBreathingDoesNotCount() throws {
         var calendar = Calendar(identifier: .gregorian)
@@ -539,6 +539,14 @@ final class JabeWellnessAIUITests: XCTestCase {
         }
         app.swipeDown()
         app.buttons["breathingStart"].tap()
+        // Joel, 2026-12-11: the session that did not count says so in a pop-up first.
+        let popUp = app.alerts["Session ended"]
+        XCTAssertTrue(popUp.waitForExistence(timeout: 25), "The not-counted pop-up shows")
+        let text = "This one didn't count, because we didn't hear you breathe during the activity. Finish a session with breathing and your streak will count."
+        XCTAssertTrue(popUp.staticTexts.matching(NSPredicate(format: "label == %@", text)).firstMatch.exists,
+                      "The pop-up says Joel's words")             // over 128 characters, so a predicate, not a subscript
+        attach(app, "completion-0-not-counted-pop-up")
+        popUp.buttons["OK"].tap()
         let circle = app.otherElements["breathingCircle"]
         XCTAssertTrue(circle.waitForExistence(timeout: 5))
         XCTAssertTrue(waitForValue(circle, "Session ended", timeout: 20), "Got \(circle.value ?? "nil") instead")
