@@ -2593,6 +2593,42 @@ struct BreathingSessionModelTests {
         #expect(model.activityDetected)
     }
 
+    /// Joel's iPhone 11 run, 2026-12-10 (Standard, Alex, detection on, breathing): "not detected" after the first
+    /// Breathe out, gone by the third phase. The first Breathe in and Breathe out are announced with long lines
+    /// ("Breathe in, 3 seconds", about 1.9 s), and what the microphone hears while the coach speaks is ignored, so
+    /// most of those two 3 s phases was never listened to; the later lines are short. A breath in the ignored part
+    /// must not bring the message: a phase that was mostly not listened to is not judged.
+    @Test func aPhaseMostlyUnderTheCoachsLongFirstLineIsNotJudgedAsNoBreathing() {
+        let voice = FakeBreathingCoachVoice(), now = FakeBreathingNow()
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: voice, defaults: BreathingCoachTests.defaults(), now: { now.date })
+        model.setMicAssist(true)
+        model.start()
+        // Coach lines on the session clock: long first two, short after. Breaths: soft (3x the room), 1.5 s from
+        // each phase's start.
+        let speech: [(Double, Double)] = [(2.5, 4.4), (5.5, 7.4), (8.5, 9.3), (11.5, 12.3)]
+        let breaths: [(Double, Double)] = [(3, 4.5), (6, 7.5), (9, 10.5), (12, 13.5)]
+        var sawMessage = false
+        var step = 0
+        while model.status == .running {
+            let t = Double(step) * 0.05
+            for (start, end) in speech {
+                if abs(t - start) < 0.025 { voice.onSpeakingChange?(true) }
+                if abs(t - end) < 0.025 { voice.onSpeakingChange?(false) }
+            }
+            let soft = breaths.contains { t >= $0.0 && t < $0.1 }
+            now.advance(0.05)
+            let level: Float = soft ? 0.03 : 0.01
+            model.receive([BreathingSessionModelTests.Point(t: t + 0.05, rms: level, envelope: level)])
+            _ = model.tick()
+            if model.breathNotDetected && model.status == .running { sawMessage = true }
+            step += 1
+        }
+        #expect(!sawMessage)
+        #expect(model.sessionCounted)
+    }
+
     @Test func theNotDetectedMessageNeverShowsWithDetectionOffOrForNatural() {
         for (pace, micOn) in [(BreathingPace.standard, false), (.slower, false), (.natural, true), (.natural, false)] {
             let now = FakeBreathingNow()
@@ -4535,3 +4571,33 @@ struct BreathingGuideTests {
         #expect(try await asset.loadTracks(withMediaType: .audio).isEmpty)     // silent: it can't stop music
     }
 }
+
+#if DEBUG
+/// The `-breathDetectLog` CSV (test builds only): numbers only, one fixed column count, no stray commas.
+struct BreathingDetectLogTests {
+    private func columns(_ row: String) -> Int { row.split(separator: ",", omittingEmptySubsequences: false).count }
+
+    @Test func everyRowHasTheHeadersColumnsAndOnlyNumbersAndPhaseNames() {
+        let width = columns(BreathingDetectLog.header)
+        let value = BreathingDetectLog.valueRow(t: 4.05, rms: 0.0123, envelope: 0.03, baseline: 0.01, threshold: 0.02,
+                                                coachIgnored: false, phase: "Breathe in")
+        let ignored = BreathingDetectLog.valueRow(t: 3.0, rms: 0.2, envelope: 0.2, baseline: nil, threshold: nil,
+                                                  coachIgnored: true, phase: "Breathe in, 3")
+        let phase = BreathingDetectLog.phaseRow(kind: "phase", phase: "Breathe out", windowStart: 6, windowEnd: 9,
+                                                heard: true, detected: false, notDetectedMessage: nil,
+                                                heardPhases: 2, phasesWithBreathing: 1)
+        let end = BreathingDetectLog.endRow(counted: false, heardPhases: 4, phasesWithBreathing: 1)
+        for row in [value, ignored, phase, end] { #expect(columns(row) == width, "\(row)") }
+        #expect(value == "value,4.050,0.012300,0.030000,0.010000,0.020000,1,0,Breathe in,,,,,,,")
+        #expect(ignored.hasPrefix("value,3.000,0.200000,0.200000,,,0,1,"))
+        #expect(phase == "phase,,,,,,,,Breathe out,6.000,9.000,1,0,,2,1")
+        #expect(end == "end,,,,,,,,not counted,,,,,,4,1")
+    }
+
+    @Test func theFileNameIsStampedAndEndsInCSV() {
+        let date = Date(timeIntervalSince1970: 0)
+        let name = BreathingDetectLog.fileName(date: date)
+        #expect(name.hasPrefix("breath-detect-") && name.hasSuffix(".csv"))
+    }
+}
+#endif

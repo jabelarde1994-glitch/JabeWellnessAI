@@ -2694,6 +2694,13 @@ struct BreathingExerciseView: View {
                     if inSession {
                         if model.micAssistOn { activityLine }
                     }
+                    #if DEBUG
+                    // `-breathDetectLog` test builds only: the numbers-only detection CSV (BreathingDetectLog.swift).
+                    if BreathingDetectLog.requested, !inSession, let url = model.detectLogURL {
+                        ShareLink(item: url) { Label("Share detection log", systemImage: "square.and.arrow.up") }
+                            .accessibilityIdentifier("breathingDetectLogShare")
+                    }
+                    #endif
                     // Option A (2026-12-08): a session with detection on that did not count. On screen only.
                     if model.status == .finished && model.breathNotDetected {
                         Text(BreathingCopy.notDetected)

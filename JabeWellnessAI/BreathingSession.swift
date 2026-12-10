@@ -357,6 +357,12 @@ nonisolated struct BreathingActivityDetector: Sendable {
         return Float(quiet.reduce(0.0) { $0 + Double($1) } / Double(quiet.count))
     }
 
+    /// The level a value must pass to count (read only; the logic below uses the same expression).
+    var threshold: Float? {
+        guard let baseline, baseline.isFinite else { return nil }
+        return max(baseline, Self.quietFloor) * Self.thresholdMultiple
+    }
+
     var keptCount: Int { recent.count }
 
     /// `point.t` is on the session clock.
@@ -381,11 +387,21 @@ nonisolated struct BreathingActivityDetector: Sendable {
         return false
     }
 
-    /// True when there is something to judge in the window: the quiet level is known and at least one value from
-    /// inside the window arrived. Reads only (Option A, 2026-12-08: which phases count towards completion).
+    /// How much of a window must have been listened to for it to be judged. Joel's iPhone 11 run, 2026-12-10: the
+    /// coach's first two lines are long ("Breathe in, 3 seconds"), and what the microphone hears while the coach
+    /// speaks is dropped, so most of the first Breathe in and Breathe out was never listened to; a breath in that
+    /// part brought "not detected". Listened-to values are the only ones kept, so their count is the listening time.
+    static let heardShare = 0.5
+
+    /// True when there is something to judge in the window: the quiet level is known and at least `heardShare` of
+    /// the window was listened to. Reads only (Option A, 2026-12-08: which phases count towards completion).
     func heard(in window: BreathingWindow) -> Bool {
         guard let baseline, baseline.isFinite else { return false }
-        return recent.contains { $0.t >= window.start && $0.t < window.end }
+        let length = window.end - window.start
+        guard length.isFinite, length > 0 else { return false }
+        let listened = Double(recent.filter { $0.t >= window.start && $0.t < window.end }.count)
+            * MicBreathEnvelope.windowSeconds
+        return listened >= length * Self.heardShare
     }
 
     /// How long the sign stays on after the sound drops back (Joel, 2026-12-07: it must clear when breathing stops).
@@ -838,6 +854,11 @@ final class BreathingSessionModel: ObservableObject {
     private var coachSpeechStart: Double?
     /// Finished coach lines, start to end plus `coachEchoSeconds` (session clock). Only recent ones are kept.
     private var coachSpeechWindows: [BreathingWindow] = []
+    #if DEBUG
+    /// `-breathDetectLog` (test builds only): numbers-only CSV of the detector, see BreathingDetectLog.swift.
+    private var detectRecorder: BreathingDetectRecorder?
+    @Published private(set) var detectLogURL: URL?
+    #endif
 
     /// nil means the real microphone, permission, audio route, sound player and coach voice; tests pass fakes.
     init(microphone: BreathingMicrophoneControlling? = nil,
@@ -978,6 +999,14 @@ final class BreathingSessionModel: ObservableObject {
         coachSpeechWindows = []
         clock.start(at: now())
         status = .running
+        #if DEBUG
+        detectRecorder?.close()
+        detectRecorder = nil
+        if micAssistOn, BreathingDetectLog.requested {
+            detectRecorder = BreathingDetectRecorder()
+            detectLogURL = detectRecorder?.url
+        }
+        #endif
         if micAssistOn { startMic() }
     }
 
@@ -1001,6 +1030,10 @@ final class BreathingSessionModel: ObservableObject {
     func end() {
         silenceCoach()
         stopMic()
+        #if DEBUG
+        detectRecorder?.close()
+        detectRecorder = nil
+        #endif
         clock = BreathingClock()
         elapsed = 0
         activityDetected = false
@@ -1033,6 +1066,12 @@ final class BreathingSessionModel: ObservableObject {
             // Option A: with detection on, the session counts only if breathing was noticed in enough heard phases.
             let counted = !micAssistOn || Self.counts(heardPhases: heardPhases, withBreathing: phasesWithBreathing)
             stopMic()
+            #if DEBUG
+            detectRecorder?.write(BreathingDetectLog.endRow(counted: counted, heardPhases: heardPhases,
+                                                            phasesWithBreathing: phasesWithBreathing))
+            detectRecorder?.close()
+            detectRecorder = nil
+            #endif
             sessionCounted = counted
             if counted {
                 recordCompletedSession()
@@ -1067,8 +1106,15 @@ final class BreathingSessionModel: ObservableObject {
         micOffset = offset
         for point in points where point.t >= Self.micWarmupSeconds {
             let t = point.t + offset
-            guard !heardDuringCoachSpeech(t) else { continue }        // the coach's voice, not breathing
-            detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope))
+            let coachIgnored = heardDuringCoachSpeech(t)
+            if !coachIgnored {                                         // else the coach's voice, not breathing
+                detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope))
+            }
+            #if DEBUG
+            detectRecorder?.write(BreathingDetectLog.valueRow(
+                t: t, rms: point.rms, envelope: point.envelope, baseline: detector.baseline,
+                threshold: detector.threshold, coachIgnored: coachIgnored, phase: plan.phase(at: t).label))
+            #endif
         }
         refreshActivity()
     }
@@ -1093,10 +1139,17 @@ final class BreathingSessionModel: ObservableObject {
         guard micActive, let heardFrom = micHeardFrom else { return }
         var cursor = max(previous, BreathingPlan.leadInSeconds)
         while let window = plan.detectionWindow(at: cursor), window.end <= t {
-            if heardFrom <= window.start, detector.heard(in: window) {
+            let heardNow = heardFrom <= window.start && detector.heard(in: window)
+            if heardNow {
                 heardPhases += 1
                 if detector.activityDetected(in: window) { phasesWithBreathing += 1 }
             }
+            #if DEBUG
+            detectRecorder?.write(BreathingDetectLog.phaseRow(
+                kind: "phase", phase: plan.phase(at: window.start).label, windowStart: window.start,
+                windowEnd: window.end, heard: heardNow, detected: detector.activityDetected(in: window),
+                notDetectedMessage: nil, heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
+            #endif
             cursor = window.end
         }
     }
@@ -1105,7 +1158,23 @@ final class BreathingSessionModel: ObservableObject {
         guard micActive, plan.pace.phaseSeconds != nil,
               let window = plan.detectionWindow(at: previous), t >= window.end,
               let heardFrom = micHeardFrom, heardFrom <= window.start else { return }
+        // Only a phase that was mostly listened to is judged; one the coach's voice covered stays as it was.
+        guard detector.heard(in: window) else {
+            #if DEBUG
+            detectRecorder?.write(BreathingDetectLog.phaseRow(
+                kind: "judge", phase: plan.phase(at: window.start).label, windowStart: window.start,
+                windowEnd: window.end, heard: false, detected: detector.activityDetected(in: window),
+                notDetectedMessage: breathNotDetected, heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
+            #endif
+            return
+        }
         breathNotDetected = !detector.activityDetected(in: window)
+        #if DEBUG
+        detectRecorder?.write(BreathingDetectLog.phaseRow(
+            kind: "judge", phase: plan.phase(at: window.start).label, windowStart: window.start,
+            windowEnd: window.end, heard: true, detected: !breathNotDetected,
+            notDetectedMessage: breathNotDetected, heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
+        #endif
     }
 
     private func startMic() {
