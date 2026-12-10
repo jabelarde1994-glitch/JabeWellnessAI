@@ -507,7 +507,7 @@ final class JabeWellnessAIUITests: XCTestCase {
 
     // Option A (Joel, 2026-12-08): with detection on and nobody breathing (the simulator's microphone hears silence), a
     // Slower session runs to the end on its timer but does not count: no "Well done", no badge, no mood question, the
-    // streak stays, and "Sorry, your breathing was not detected properly, please try again." shows. The streak is 6
+    // streak stays, and the calm note (BreathingCopy.notCounted, since 2026-12-11) shows. The streak is 6
     // days ending yesterday through launch arguments, as in the rewards test. No chat message is sent.
     func testBreathingWithDetectionOnAndNoBreathingDoesNotCount() throws {
         var calendar = Calendar(identifier: .gregorian)
@@ -543,7 +543,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         XCTAssertTrue(circle.waitForExistence(timeout: 5))
         XCTAssertTrue(waitForValue(circle, "Session ended", timeout: 20), "Got \(circle.value ?? "nil") instead")
         XCTAssertNotEqual(circle.value as? String, "Well done")
-        XCTAssertTrue(app.staticTexts["breathingNotDetected"].exists, "The not-detected message shows at the end")
+        XCTAssertTrue(app.staticTexts["breathingNotCounted"].exists, "The calm not-counted note shows at the end")
         XCTAssertEqual(app.staticTexts["breathingStreak"].label, "🔥 6-day breathing streak", "Not counted")
         XCTAssertFalse(app.staticTexts["breathingMilestoneBadge"].exists, "No badge")
         XCTAssertFalse(app.staticTexts["How do you feel now?"].exists, "No after question")

@@ -2701,13 +2701,14 @@ struct BreathingExerciseView: View {
                             .accessibilityIdentifier("breathingDetectLogShare")
                     }
                     #endif
-                    // Option A (2026-12-08): a session with detection on that did not count. On screen only.
-                    if model.status == .finished && model.breathNotDetected {
-                        Text(BreathingCopy.notDetected)
-                            .font(.subheadline).foregroundColor(.orange)
+                    // Option A (2026-12-08): a session with detection on that did not count. On screen only. Since
+                    // 2026-12-11 a calm note that nothing was saved, in place of the not-detected message.
+                    if model.status == .finished && !model.sessionCounted {
+                        Text(BreathingCopy.notCounted)
+                            .font(.subheadline).foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("breathingNotDetected")
+                            .accessibilityIdentifier("breathingNotCounted")
                     }
                     // Natural breathing already shows the time left inside the circle.
                     if inSession && model.plan.pace != .natural {
