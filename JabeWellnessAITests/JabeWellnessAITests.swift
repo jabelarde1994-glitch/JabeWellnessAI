@@ -4191,6 +4191,65 @@ struct BreathHissGateTests {
         }
     }
 
+    /// Joel's nine runs of 2026-12-12 04:42-04:46 on the hiss-gate build (17b87b6), each with what the phone showed:
+    /// which phases had breathing (In 1, Out 1, In 2, Out 2) and whether the session counted. The replay must match
+    /// the phone. Breathing: 2, 3, 4, 4 and 4 of 4 (17 of 20 phases), all five counted. NOT breathing: 0, 1, 0 and 1
+    /// of 4 (2 false phases of 16: 044432 Out 1, a hissy 0.19 sound; 044546 In 2, hiss 0.059), none counted. Without the
+    /// hiss gate the two fan-on silent runs (044511, 044546) would have counted (3 and 2 of 4: the fan's sounds have a
+    /// hiss of 0.007 to 0.023).
+    static let joelsNineRuns: [(name: String, rows: [Row], detected: [Bool], counted: Bool)] = [
+        ("044210 breathing, fan off", BreathDetectFixtures.breathingFanOffTwoOfFour, [true, false, true, false], true),
+        ("044243 breathing, fan off", BreathDetectFixtures.breathingFanOffThreeOfFour, [true, false, true, true], true),
+        ("044313 breathing, fan off", BreathDetectFixtures.breathingFanOffFourOfFour, [true, true, true, true], true),
+        ("044356 NOT breathing, fan off", BreathDetectFixtures.silentNoFanStandardC, [false, false, false, false], false),
+        ("044432 NOT breathing, fan off", BreathDetectFixtures.silentNoFanStandardD, [false, true, false, false], false),
+        ("044511 NOT breathing, fan on", BreathDetectFixtures.silentFanGustsStandardB, [false, false, false, false], false),
+        ("044546 NOT breathing, fan on", BreathDetectFixtures.silentFanGustsStandardC, [false, false, true, false], false),
+        ("044621 breathing, fan on", BreathDetectFixtures.breathingFanOnA, [true, true, true, true], true),
+        ("044649 breathing, fan on", BreathDetectFixtures.breathingFanOnB, [true, true, true, true], true),
+    ]
+
+    @Test func joelsNineRunsReplayAsOnThePhone() {
+        for run in Self.joelsNineRuns {
+            #expect(run.rows.count >= 278, "\(run.name)")
+            #expect(run.rows.allSatisfy { !$0.coachIgnored && $0.hiss > 0 }, "\(run.name): no coach, hiss on every value")
+            let judged = BreathDetectFixtureTests.judge(run.rows, pace: .standard)
+            #expect(judged.map(\.heard) == [true, true, true, true], "\(run.name)")
+            #expect(judged.map(\.detected) == run.detected, "\(run.name): \(judged.map(\.detected))")
+            let defaults = BreathDetectFixtureTests.defaults()
+            let (model, lit) = BreathDetectFixtureTests.run(run.rows, pace: .standard, defaults: defaults)
+            #expect(model.status == .finished, "\(run.name)")
+            #expect(model.heardPhases == 4, "\(run.name)")
+            #expect(model.phasesWithBreathing == run.detected.filter { $0 }.count, "\(run.name)")
+            #expect(model.sessionCounted == run.counted, "\(run.name)")
+            #expect(lit.isEmpty == !run.detected.contains(true), "\(run.name): the sign lit at \(lit)")
+        }
+    }
+
+    /// Why three breaths out were missed (044210 Out 1 and Out 2, 044243 Out 1): NOT the hiss gate. Each is plain to
+    /// see in the hiss (0.30 to 0.34 over the phase, 8.6x to 9.8x the 0.035 limit), but it reached the loudness bar
+    /// (twice the "Get comfortable" quiet level) for one value at most, short of the 5 a breath needs, so no sound
+    /// ever reached the hiss gate. Lowering the breath-out hiss limit to 0.030 or 0.025 changed none of the twelve
+    /// 2026-12-12 runs (replayed 2026-12-12, revision 8 experiment; not shipped).
+    @Test func joelsMissedBreathOutsWereHissyButUnderTheLoudnessBar() {
+        let missed: [(name: String, rows: [Row], phase: BreathingWindow)] = [
+            ("044210 Out 1", BreathDetectFixtures.breathingFanOffTwoOfFour, BreathingWindow(start: 6, end: 9)),
+            ("044210 Out 2", BreathDetectFixtures.breathingFanOffTwoOfFour, BreathingWindow(start: 12, end: 15)),
+            ("044243 Out 1", BreathDetectFixtures.breathingFanOffThreeOfFour, BreathingWindow(start: 6, end: 9)),
+        ]
+        for miss in missed {
+            let points = miss.rows.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+            let quiet = BreathingActivityDetector.quietLevel(of: points, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
+            let bar = max(quiet, BreathingActivityDetector.quietFloor) * BreathingActivityDetector.thresholdMultiple
+            let inPhase = points.filter { $0.t >= miss.phase.start && $0.t < miss.phase.end }
+            let hiss = BreathingActivityDetector.hiss(of: inPhase[...]) ?? 0
+            #expect(hiss > 0.29, "\(miss.name): \(hiss)")
+            #expect(hiss > BreathingActivityDetector.minimumHiss * 8, "\(miss.name): far above the hiss limit")
+            let loud = inPhase.filter { $0.envelope > bar }.count
+            #expect(loud < BreathingActivityDetector.sustainCount, "\(miss.name): \(loud) values over the bar \(bar)")
+        }
+    }
+
     /// A quiet room (0.001, hiss 0.08) with one loud sound (0.012) from 6.5 s to 7.5 s, inside Breathe out (6-9 s).
     static func detector(soundHiss: Float, roomHiss: Float = 0.08) -> BreathingActivityDetector {
         var detector = BreathingActivityDetector(leadInSeconds: 3)
