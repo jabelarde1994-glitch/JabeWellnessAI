@@ -3778,10 +3778,11 @@ struct BreathDetectFixtureTests {
         var t = BreathingPlan.leadInSeconds
         while let window = plan.detectionWindow(at: t), window.end <= last + 0.05 {
             // As the app does: add values until the phase is settled (a sound still going may yet count for it) or
-            // the session is over.
+            // the session is over: since revision 5 (decision 12) `fallGraceSeconds` after the timer.
             while next < rows.count {
                 let row = rows[next]
-                if row.t >= window.end, detector.isSettled(window, at: row.t) || row.t >= plan.totalSeconds { break }
+                if row.t >= window.end, detector.isSettled(window, at: row.t)
+                    || row.t >= plan.totalSeconds + BreathingActivityDetector.fallGraceSeconds { break }
                 if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope)) }
                 next += 1
             }
@@ -3815,13 +3816,14 @@ struct BreathDetectFixtureTests {
     /// Joel's three 22:40-22:41 runs (build 52ceb45, Standard, breathing in EVERY phase). On the phone: 3, 3 and 2 of
     /// 4. Revision 4: a breath that runs straight into the next one now counts for both phases, so the first run is 4
     /// of 4 and the second finds its Breathe in 1. The second's last breath out fell back 0.05 s AFTER the session
-    /// ended; the phone counted it only because one more value arrived before its last 10 Hz tick, and here it is
-    /// not counted (the last phase has no 1 s allowance: log, decision 12). The third stays 2 of 4 and still counts:
+    /// ended; the phone counted it only because one more value arrived before its last 10 Hz tick. Revision 5
+    /// (decision 12): the app now waits up to 1 s after the timer for it, so the second is 4 of 4 too (was 3, changed
+    /// on purpose). The third stays 2 of 4 and still counts:
     /// its breaths out stayed under a quiet level learned while he was breathing during "Get comfortable" (decision 11).
     @Test func joelsEveryPhaseRunsAreFoundInEveryPhaseWhereTheSoundAllowsIt() {
         let expected: [([Row], [Bool], Int)] = [
             (BreathDetectFixtures.everyPhaseBreathedOutOneMissed, [true, true, true, true], 4),
-            (BreathDetectFixtures.everyPhaseBreathedInOneMissed, [true, true, true, false], 3),
+            (BreathDetectFixtures.everyPhaseBreathedInOneMissed, [true, true, true, true], 4),
             (BreathDetectFixtures.everyPhaseBreathedQuietOuts, [true, false, true, false], 2),
         ]
         for (index, (rows, detected, count)) in expected.enumerated() {
@@ -5267,6 +5269,106 @@ struct BreathingGuideTests {
         let duration = try await asset.load(.duration).seconds
         #expect(abs(duration - BreathingGuide.loopSeconds) < 0.05)
         #expect(try await asset.loadTracks(withMediaType: .audio).isEmpty)     // silent: it can't stop music
+    }
+}
+
+// MARK: - Paced Breathing fixes, revision 5 (Joel's decisions 12, 13 and 5, 2026-12-12)
+
+@MainActor
+struct BreathingRevisionFiveTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    /// Standard, detection on, the fakes: Breathe in 3-6, Breathe out 6-9, Breathe in 9-12, Breathe out 12-15.
+    static func model(_ now: FakeBreathingNow, route: FakeBreathingRoute? = nil,
+                      mic: FakeBreathingMicrophone? = nil) -> BreathingSessionModel {
+        let model = BreathingSessionModel(microphone: mic ?? FakeBreathingMicrophone(),
+                                          permission: FakeBreathingPermission(.granted),
+                                          route: route ?? FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: FakeBreathingCoachVoice(),
+                                          defaults: BreathingCompletionTests.defaults(), now: { now.date })
+        model.pace = .standard
+        model.setMicAssist(true)
+        return model
+    }
+
+    // MARK: Decision 12: the last phase gets its 1 s too
+
+    /// Joel's 22:40:47 run: the last breath out ended 0.05 s after the timer, so whether it counted depended on when
+    /// the phone's last update came. After the timer ends the app now keeps listening, up to 1 s, while a sound that
+    /// may be that breath is still going, and only then shows "Well done" or "Session ended". The circle keeps the
+    /// last phase's word while it waits, never "Well done" early.
+    @Test func theLastBreathOutThatEndsJustAfterTheTimerCounts() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(9.5, 0.01)                                     // nothing in the first two phases
+        feed(1.5, 0.05)                                     // a breath in, 9.5-11 s
+        feed(1.5, 0.01)
+        feed(2.9, 0.05)                                     // the last breath out, from 12.5 s, still going at 15 s
+        #expect(model.status == .running, "it waits for the breath")
+        #expect(model.awaitingLastBreath)
+        #expect(BreathingDisplay(plan: model.plan, elapsed: model.displayElapsed, reduceMotion: false).label
+                == BreathingPhase.breatheOut(2).label)
+        feed(0.1, 0.01)                                     // it ends at about 15.4 s
+        #expect(model.status == .finished)
+        #expect(!model.awaitingLastBreath)
+        #expect(model.phasesWithBreathing == 2)
+        #expect(model.sessionCounted)
+        #expect(model.finishTitle == BreathingPhase.finished.label)
+    }
+
+    /// The wait is at most 1 s: a sound still going then is not a breath, and the session ends there.
+    @Test func theWaitAfterTheTimerIsAtMostOneSecond() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(9.5, 0.01)
+        feed(1.5, 0.05)
+        feed(1.5, 0.01)
+        var clock = 12.5
+        while model.status == .running && clock < 20 {
+            feed(0.05, 0.05)                                // a sound that never ends
+            clock += 0.05
+        }
+        #expect(model.status == .finished)
+        #expect(clock >= BreathingPlan(pace: .standard).totalSeconds + BreathingActivityDetector.fallGraceSeconds - 0.01)
+        #expect(clock <= BreathingPlan(pace: .standard).totalSeconds + BreathingActivityDetector.fallGraceSeconds + 0.1)
+        #expect(model.phasesWithBreathing == 1)
+        #expect(!model.sessionCounted)
+    }
+
+    /// Nothing still going at the end: no wait at all, as before.
+    @Test func withNothingStillGoingTheSessionEndsOnTheTimer() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(15.1, 0.01)                                    // to just past 15 s (the steps add up to a hair under)
+        #expect(model.status == .finished)
+        // Detection off: never waits.
+        let offNow = FakeBreathingNow()
+        let off = Self.model(offNow)
+        off.setMicAssist(false)
+        off.start()
+        offNow.advance(15); _ = off.tick()
+        #expect(off.status == .finished)
+    }
+
+    /// Revision 5 (Joel, 2026-12-12): Pause, End and Done still work while it waits.
+    @Test func pauseAndEndStillWorkWhileItWaits() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(12.5, 0.01)
+        feed(2.7, 0.05)
+        #expect(model.awaitingLastBreath)
+        model.pause()
+        #expect(model.status == .paused && !model.awaitingLastBreath)
+        model.end()
+        #expect(model.status == .setup)
     }
 }
 

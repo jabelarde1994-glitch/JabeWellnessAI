@@ -2615,8 +2615,9 @@ struct BreathingExerciseView: View {
     @State private var showGuide = false      // the "How it works" guide (BreathingGuide.swift)
     @State private var guideChecked = false
 
+    /// While the session waits up to 1 s for the last breath (decision 12), the last phase's word, not "Well done".
     private var display: BreathingDisplay {
-        BreathingDisplay(plan: model.plan, elapsed: model.elapsed, reduceMotion: reduceMotion)
+        BreathingDisplay(plan: model.plan, elapsed: model.displayElapsed, reduceMotion: reduceMotion)
     }
 
     private var inSession: Bool { model.status == .running || model.status == .paused }
@@ -2836,7 +2837,7 @@ struct BreathingExerciseView: View {
             VStack(spacing: 6) {
                 Image(systemName: symbol).font(.title2).foregroundColor(.teal)
                 Text(label).font(.title2).fontWeight(.semibold).multilineTextAlignment(.center)
-                if inSession && model.status == .running {
+                if inSession && model.status == .running && !model.awaitingLastBreath {
                     Text(model.plan.pace == .natural && display.phase == .natural
                          ? BreathingDisplay.clock(seconds: display.countdown) : "\(display.countdown)")
                         .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
@@ -2850,7 +2851,7 @@ struct BreathingExerciseView: View {
         .frame(width: 290, height: 290)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Breathing")
-        .accessibilityValue(model.status == .running ? display.accessibilityValue : label)
+        .accessibilityValue(model.status == .running && !model.awaitingLastBreath ? display.accessibilityValue : label)
         .accessibilityIdentifier("breathingCircle")
     }
 

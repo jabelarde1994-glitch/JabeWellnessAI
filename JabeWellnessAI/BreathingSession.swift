@@ -930,6 +930,19 @@ final class BreathingSessionModel: ObservableObject {
 
     /// The big word in the circle on the finished screen: "Well done" only for a session that counts.
     var finishTitle: String { sessionCounted ? BreathingPhase.finished.label : BreathingCopy.sessionEnded }
+
+    /// Decision 12 (Joel, 2026-12-12; his 22:40:47 run): the last breath out often ends just after the timer (there
+    /// by 0.05 s), and phases 1 to 3 already get `BreathingActivityDetector.fallGraceSeconds` for that. So with the
+    /// microphone on, when the timer ends while a phase is still waiting for a sound that may be its breath, the
+    /// session stays open (this is true) for up to that 1 s more, and only then shows "Well done" or "Session ended".
+    /// The timer, the cues and the circle's clock do not move during it.
+    @Published private(set) var awaitingLastBreath = false
+    /// The time the circle's word and number are drawn for: while waiting for the last breath, the last phase (never
+    /// "Well done" before the session is judged).
+    var displayElapsed: Double {
+        guard awaitingLastBreath else { return elapsed }
+        return max(BreathingPlan.leadInSeconds, plan.totalSeconds - MicBreathEnvelope.windowSeconds)
+    }
     @Published private(set) var plan = BreathingPlan(pace: .standard)
     /// The breathing streak (BreathingStreak), read from the device on open and saved when a session completes.
     @Published private(set) var streak: BreathingStreak.State
@@ -1166,6 +1179,7 @@ final class BreathingSessionModel: ObservableObject {
         elapsed = 0
         activityDetected = false
         breathNotDetected = false
+        awaitingLastBreath = false
         newBadge = nil
         heardPhases = 0
         phasesWithBreathing = 0
@@ -1194,6 +1208,7 @@ final class BreathingSessionModel: ObservableObject {
         guard status == .running else { return }
         clock.pause(at: now())
         elapsed = min(clock.elapsed(at: now()), plan.totalSeconds)
+        awaitingLastBreath = false
         status = .paused
         silenceCoach()          // the coach first, so it never speaks into an audio session being closed
         stopMic()
@@ -1217,6 +1232,7 @@ final class BreathingSessionModel: ObservableObject {
         clock = BreathingClock()
         elapsed = 0
         activityDetected = false
+        awaitingLastBreath = false
         showNotCountedNotice = false
         status = .setup
     }
@@ -1225,7 +1241,8 @@ final class BreathingSessionModel: ObservableObject {
     /// Only the clock decides the time; the microphone has no say.
     func tick() -> [BreathingCue] {
         guard status == .running else { return [] }
-        let t = min(clock.elapsed(at: now()), plan.totalSeconds)
+        let clockTime = clock.elapsed(at: now())
+        let t = min(clockTime, plan.totalSeconds)
         let due = plan.cues(after: lastCueCheck, through: t)
         lastCueCheck = t
         elapsed = t
@@ -1240,8 +1257,17 @@ final class BreathingSessionModel: ObservableObject {
         if let cue = due.last, coachVoiceActive {
             coachVoice.say(BreathingCoachScript.line(for: cue, short: micAssistOn))
         }
-        judgeEndedPhases(at: t)
+        judgeEndedPhases(at: clockTime)
         if t >= plan.totalSeconds {
+            // Decision 12: a phase still waiting for a sound that may be its breath gets up to `fallGraceSeconds` after
+            // the timer, like every other phase.
+            if micActive, clockTime < plan.totalSeconds + BreathingActivityDetector.fallGraceSeconds,
+               plan.detectionWindow(at: judgedThrough) != nil {
+                awaitingLastBreath = true
+                activityDetected = false
+                return due
+            }
+            awaitingLastBreath = false
             clock.pause(at: now())
             // Option A: with detection on, the session counts only if breathing was noticed in enough heard phases.
             // A microphone that could not start counts on the timer: the screen said "uses the timer only" (2026-12-11).
@@ -1316,11 +1342,12 @@ final class BreathingSessionModel: ObservableObject {
     /// `phasesWithBreathing` when a breath belongs to it. For Standard and Slower it also shows or clears the "not
     /// detected" message. A phase not heard leaves the message as it was. Reads only; it never changes the timer.
     /// Revision 2 (2026-12-11): a phase whose breath is still going when it ends waits until the breath falls (at most
-    /// `fallGraceSeconds`), so the message no longer comes up while someone is still breathing in. At the end of the
-    /// session every phase left is judged at once.
+    /// `fallGraceSeconds`), so the message no longer comes up while someone is still breathing in. `fallGraceSeconds`
+    /// after the timer ends (decision 12, revision 5; until then at the timer's end) every phase left is judged at once.
+    /// `t` is the session clock, which runs on past the timer while the last phase waits.
     private func judgeEndedPhases(at t: Double) {
         guard micActive, let heardFrom = micHeardFrom else { return }
-        let sessionOver = t >= plan.totalSeconds
+        let sessionOver = t >= plan.totalSeconds + BreathingActivityDetector.fallGraceSeconds
         while let window = plan.detectionWindow(at: judgedThrough), window.end <= t {
             guard sessionOver || detector.isSettled(window, at: t) else { return }
             let heard = heardFrom <= window.start && detector.heard(in: window)
