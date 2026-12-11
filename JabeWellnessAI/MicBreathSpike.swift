@@ -59,7 +59,8 @@ nonisolated enum MicBreathEnvelope {
     /// sounds; wind on the microphone, a fan's hum or traffic is mostly low rumble). The size of the sample-to-sample
     /// change against the size of the sound: white noise is about 0.71, a 100 Hz hum about 0.01, a steady offset 0.
     /// Loudness does not change it. It depends on the microphone's sample rate, so a rule must come from device runs.
-    /// Recorded in the test-build CSV only; nothing decides on it yet. 0 for fewer than 2 samples or any non-number.
+    /// Recorded in the test-build CSV; since 2026-12-12 Breathing's detector also uses it (a breath must be hissy enough,
+    /// BreathingActivityDetector.minimumHiss). 0 (not measured) for fewer than 2 samples, silence, or any non-number.
     static func hiss(_ samples: [Float]) -> Float {
         guard samples.count >= 2 else { return 0 }
         let mean = vDSP.mean(samples)
@@ -92,7 +93,7 @@ nonisolated struct MicBreathEnvelopeFollower {
         let t: Double          // seconds from the first sample, at the end of the 50 ms window
         let rms: Float         // this window's loudness
         let envelope: Float    // the smoothed loudness
-        let hiss: Float        // how hissy this window was (MicBreathEnvelope.hiss); test-build CSV only
+        let hiss: Float        // how hissy this window was (MicBreathEnvelope.hiss); 0 = not measured
 
         init(t: Double, rms: Float, envelope: Float, hiss: Float = 0) {
             self.t = t

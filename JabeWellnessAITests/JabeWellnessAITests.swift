@@ -4216,6 +4216,26 @@ struct BreathHissGateTests {
         #expect(hiss.isActive(in: Self.breatheOut, at: 7.55))
     }
 
+    /// The limit (provisional until Joel records breathing with this build): 0.035 for the whole sound. Just under it
+    /// is not a breath; at it is.
+    @Test func theLimitIsTheWholeSoundsHiss() {
+        #expect(BreathingActivityDetector.minimumHiss == 0.035)
+        #expect(!Self.detector(soundHiss: 0.034).activityDetected(in: Self.breatheOut))
+        #expect(Self.detector(soundHiss: 0.036).activityDetected(in: Self.breatheOut))
+    }
+
+    /// The whole sound's hiss weighs each value by its loudness: a loud rumbling value outweighs a quiet hissy one.
+    @Test func theWholeSoundsHissWeighsTheLoudValuesMost() {
+        let points = [Point(t: 0, rms: 0.01, envelope: 0.01, hiss: 0.01),
+                      Point(t: 0.05, rms: 0.0005, envelope: 0.005, hiss: 0.3)]
+        // sqrt((0.01² × 0.01² + 0.0005² × 0.3²) / (0.01² + 0.0005²)) = 0.018
+        let hiss = BreathingActivityDetector.hiss(of: points[...]) ?? 1
+        #expect(abs(hiss - 0.018) < 0.001, "\(hiss)")
+        #expect(hiss < BreathingActivityDetector.minimumHiss)
+        #expect(BreathingActivityDetector.hiss(of: [Point(t: 0, rms: 0.01, envelope: 0.01)][...]) == nil,
+                "hiss 0 is not measured")
+    }
+
     /// Values with no hiss measured (0: the runs before the hiss column, and the synthetic tests) are judged by
     /// loudness only, as before step 2. This keeps the older fixtures' results; it does not test breaths' hiss.
     @Test func aSoundWithNoHissMeasuredIsJudgedByLoudnessOnly() {
@@ -5704,7 +5724,8 @@ struct BreathingRevisionFiveTests {
 /// Revision 5 (Joel's close-to-the-face runs, 2026-12-11: sounds that were not his breathing rose and fell like a
 /// breath, and loudness alone could not tell them apart). Each 50 ms value now also says how hissy it was: a breath is a
 /// hiss, mostly high sounds; a fan's hum, wind on the microphone or the phone being handled is mostly low. Recorded in
-/// the test-build CSV so a rule can be set from device runs; nothing decides on it yet.
+/// the test-build CSV so a rule can be set from device runs; since 2026-12-12 (BreathHissGateTests) a breath must be
+/// hissy enough.
 struct BreathHissTests {
     /// Repeatable noise, standing in for a breath's hiss: every sample independent, so changes are as big as the sound.
     static func noise(_ count: Int, level: Float = 0.01) -> [Float] {

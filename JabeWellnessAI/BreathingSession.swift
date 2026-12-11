@@ -502,7 +502,8 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// `quietFloor`) that rose from a value at or below it and fell back to it, with no gap in between: a sound whose
     /// start or end the coach's voice covered (values dropped) can't be told from the coach's own echo or from a noise
     /// that runs on, and a hum that never falls is never a breath. Since step 1 of the fan fix (2026-12-12) it must
-    /// also clear the room's background (`clearsBackground(from:to:)`).
+    /// also clear the room's background (`clearsBackground(from:to:)`), and since step 2 be hissy enough
+    /// (`soundsLikeBreath(from:to:)`, `minimumHiss`).
     func breaths() -> [BreathingWindow] { scan().breaths }
 
     /// One pass over the kept values: the whole breaths, and when the sound still above the threshold at the newest
@@ -524,7 +525,7 @@ nonisolated struct BreathingActivityDetector: Sendable {
                 guard quietHeard else { continue }                 // its start was not heard
                 if rise == nil { rise = index }
             } else {
-                if let start = rise, clearsBackground(from: start, to: index) {
+                if let start = rise, clearsBackground(from: start, to: index), soundsLikeBreath(from: start, to: index) {
                     found.append(BreathingWindow(start: recent[start].t, end: point.t))
                 }
                 rise = nil
@@ -541,6 +542,42 @@ nonisolated struct BreathingActivityDetector: Sendable {
         guard start < end, recent.indices.contains(start), end <= recent.count, backgrounds.indices.contains(start),
               let bar = threshold(over: backgrounds[start]) else { return false }
         return recent[start..<end].filter { $0.envelope.isFinite && $0.envelope > bar }.count >= Self.sustainCount
+    }
+
+    /// The fan false positive, step 2 (Joel's 04:10 run, 2026-12-12: Standard, a fan ON, NOT breathing, counted 2 of 4).
+    /// Between two bursts the room was as quiet as with the fan off, and each burst (about 2 s, up to 17x the quiet
+    /// level, 7.65 s apart, like an oscillating fan's air sweeping over the microphone) rose from that quiet and fell
+    /// back, so it passed the rise-and-fall rule, the room background (step 1) and the 1 s allowance. Its hiss gave it
+    /// away: 0.007 to 0.024 for each whole sound, where the quiet room's own hiss is about 0.06 to 0.1. A breath is a
+    /// hiss (decision 6); air on the microphone is low rumble. So a breath must now also have a whole-sound hiss
+    /// (`hiss(of:)`) of at least this. Like step 1 it only adds a condition: it can remove breaths, never find new ones.
+    /// PROVISIONAL: no breathing run with hiss values exists yet, so this is set from the fan's sounds only (1.45x above
+    /// the hissiest of them, 0.024; about half the quiet room's hiss). A breath out aimed at the microphone may itself
+    /// rumble and be dropped; Joel's next breathing run on this build must confirm or move it. The value depends on the
+    /// microphone's sample rate (set from the iPhone 11's built-in microphone).
+    static let minimumHiss: Float = 0.035
+
+    /// How hissy a whole sound is: each value's hiss weighted by its loudness (rms squared), so the loud part of the
+    /// sound decides and its quiet edges (mostly the room) barely count. nil when no value in it has a hiss measured
+    /// (`MicBreathEnvelope.hiss` gives 0 when it can't measure; runs recorded before the hiss column, and the
+    /// synthetic tests, have 0 throughout).
+    static func hiss(of points: ArraySlice<Point>) -> Float? {
+        var energy = 0.0, hissyEnergy = 0.0
+        for point in points where point.hiss.isFinite && point.hiss > 0 && point.rms.isFinite {
+            let loudness = Double(point.rms) * Double(point.rms)
+            energy += loudness
+            hissyEnergy += loudness * Double(point.hiss) * Double(point.hiss)
+        }
+        guard energy > 0 else { return nil }
+        return Float((hissyEnergy / energy).squareRoot())
+    }
+
+    /// Whether the sound from `recent[start]` up to (not including) `recent[end]` is hissy enough to be a breath
+    /// (`minimumHiss`, step 2). A sound with no hiss measured is judged by loudness only, as before step 2.
+    private func soundsLikeBreath(from start: Int, to end: Int) -> Bool {
+        guard start < end, recent.indices.contains(start), end <= recent.count else { return false }
+        guard let hiss = Self.hiss(of: recent[start..<end]) else { return true }
+        return hiss >= Self.minimumHiss
     }
 
     /// The breaths that belong to `window`. A breath belongs to the phase holding its middle, if it has at least
@@ -1430,7 +1467,8 @@ final class BreathingSessionModel: ObservableObject {
             let t = point.t + offset
             let coachIgnored = heardDuringCoachSpeech(t)
             if !coachIgnored {                                         // else the coach's voice, not breathing
-                detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope))
+                detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope,
+                                                             hiss: point.hiss))
             }
             #if DEBUG
             detectRecorder?.write(BreathingDetectLog.valueRow(
