@@ -1295,7 +1295,8 @@ final class BreathingSessionModel: ObservableObject {
             #if DEBUG
             detectRecorder?.write(BreathingDetectLog.valueRow(
                 t: t, rms: point.rms, envelope: point.envelope, baseline: detector.baseline,
-                threshold: detector.threshold, coachIgnored: coachIgnored, phase: plan.phase(at: t).label))
+                threshold: detector.threshold, coachIgnored: coachIgnored, phase: plan.phase(at: t).label,
+                hiss: point.hiss))
             #endif
         }
         refreshActivity()

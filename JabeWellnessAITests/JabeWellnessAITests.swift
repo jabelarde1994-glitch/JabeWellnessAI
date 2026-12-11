@@ -5270,6 +5270,47 @@ struct BreathingGuideTests {
     }
 }
 
+/// Revision 5 (Joel's close-to-the-face runs, 2026-12-11: sounds that were not his breathing rose and fell like a
+/// breath, and loudness alone could not tell them apart). Each 50 ms value now also says how hissy it was: a breath is a
+/// hiss, mostly high sounds; a fan's hum, wind on the microphone or the phone being handled is mostly low. Recorded in
+/// the test-build CSV so a rule can be set from device runs; nothing decides on it yet.
+struct BreathHissTests {
+    /// Repeatable noise, standing in for a breath's hiss: every sample independent, so changes are as big as the sound.
+    static func noise(_ count: Int, level: Float = 0.01) -> [Float] {
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        return (0..<count).map { _ in
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return (Float(state >> 40) / Float(1 << 24) * 2 - 1) * level * 1.732
+        }
+    }
+
+    /// A low hum: 100 Hz at 48 kHz.
+    static func hum(_ count: Int, level: Float = 0.01) -> [Float] {
+        (0..<count).map { level * 1.414 * Float(sin(2 * Double.pi * 100 * Double($0) / 48_000)) }
+    }
+
+    @Test func aHissScoresHighAndALowHumScoresLow() {
+        let hiss = MicBreathEnvelope.hiss(Self.noise(2400))
+        #expect(hiss > 0.6 && hiss < 0.8, "\(hiss)")                         // white noise: about 0.71
+        let hum = MicBreathEnvelope.hiss(Self.hum(2400))
+        #expect(hum < 0.05, "\(hum)")
+        #expect(MicBreathEnvelope.hiss([]) == 0)
+        #expect(MicBreathEnvelope.hiss([0.2]) == 0)
+        #expect(MicBreathEnvelope.hiss([Float](repeating: 0.3, count: 100)) == 0)   // a steady offset is not sound
+        #expect(MicBreathEnvelope.hiss([0, .nan, 0.1]) == 0)
+        // Loudness does not change it: a quiet hiss is as hissy as a loud one.
+        #expect(abs(MicBreathEnvelope.hiss(Self.noise(2400, level: 0.001)) - hiss) < 0.01)
+    }
+
+    @Test func eachFiftyMillisecondValueCarriesItsHiss() {
+        var follower = MicBreathEnvelopeFollower(sampleRate: 48_000)
+        let points = follower.add(Self.noise(2400) + Self.hum(2400), startingAt: 0)
+        #expect(points.count == 2)
+        #expect((points.first?.hiss ?? 0) > 0.6)
+        #expect((points.last?.hiss ?? 1) < 0.05)
+    }
+}
+
 #if DEBUG
 /// The `-breathDetectLog` CSV (test builds only): numbers only, one fixed column count, no stray commas.
 struct BreathingDetectLogTests {
@@ -5286,10 +5327,16 @@ struct BreathingDetectLogTests {
                                                 heardPhases: 2, phasesWithBreathing: 1)
         let end = BreathingDetectLog.endRow(counted: false, heardPhases: 4, phasesWithBreathing: 1)
         for row in [value, ignored, phase, end] { #expect(columns(row) == width, "\(row)") }
-        #expect(value == "value,4.050,0.012300,0.030000,0.010000,0.020000,1,0,Breathe in,,,,,,,")
+        #expect(value == "value,4.050,0.012300,0.030000,0.010000,0.020000,1,0,Breathe in,,,,,,,,")
         #expect(ignored.hasPrefix("value,3.000,0.200000,0.200000,,,0,1,"))
-        #expect(phase == "phase,,,,,,,,Breathe out,6.000,9.000,1,0,,2,1")
-        #expect(end == "end,,,,,,,,not counted,,,,,,4,1")
+        #expect(phase == "phase,,,,,,,,Breathe out,6.000,9.000,1,0,,2,1,")
+        #expect(end == "end,,,,,,,,not counted,,,,,,4,1,")
+        // Revision 5: how hissy each value was, in the last column (numbers only).
+        #expect(BreathingDetectLog.header.hasSuffix(",phases_with_breathing,hiss"))
+        let hissy = BreathingDetectLog.valueRow(t: 4.1, rms: 0.01, envelope: 0.02, baseline: 0.01, threshold: 0.02,
+                                                coachIgnored: false, phase: "Breathe in", hiss: 0.71)
+        #expect(columns(hissy) == width)
+        #expect(hissy.hasSuffix(",0.710000"))
     }
 
     /// Joel, 2026-12-11: which microphone and speaker the session used (iPhone, AirPods, wired), as names only, so a
@@ -5299,7 +5346,7 @@ struct BreathingDetectLogTests {
                                               inputs: [(name: "iPhone Microphone", type: "MicrophoneBuiltIn")],
                                               outputs: [(name: "Jabe's AirPods, Pro", type: "BluetoothA2DPOutput")])
         #expect(columns(row) == columns(BreathingDetectLog.header), "\(row)")
-        #expect(row == "route,0.500,,,,,,,in: iPhone Microphone (MicrophoneBuiltIn); out: Jabe's AirPods; Pro (BluetoothA2DPOutput),,,,,,,")
+        #expect(row == "route,0.500,,,,,,,in: iPhone Microphone (MicrophoneBuiltIn); out: Jabe's AirPods; Pro (BluetoothA2DPOutput),,,,,,,,")
         let none = BreathingDetectLog.routeRow(t: 1, inputs: [], outputs: [])
         #expect(none.contains("in: none; out: none"))
     }

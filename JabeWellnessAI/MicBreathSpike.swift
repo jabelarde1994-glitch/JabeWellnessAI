@@ -55,6 +55,23 @@ nonisolated enum MicBreathEnvelope {
         return value.isFinite ? value : 0
     }
 
+    /// How hissy one stretch of sound is, 0 to 1 (revision 5, 2026-12-12, decision 6: a breath is a hiss, mostly high
+    /// sounds; wind on the microphone, a fan's hum or traffic is mostly low rumble). The size of the sample-to-sample
+    /// change against the size of the sound: white noise is about 0.71, a 100 Hz hum about 0.01, a steady offset 0.
+    /// Loudness does not change it. It depends on the microphone's sample rate, so a rule must come from device runs.
+    /// Recorded in the test-build CSV only; nothing decides on it yet. 0 for fewer than 2 samples or any non-number.
+    static func hiss(_ samples: [Float]) -> Float {
+        guard samples.count >= 2 else { return 0 }
+        let mean = vDSP.mean(samples)
+        guard mean.isFinite else { return 0 }
+        let centered = vDSP.add(-mean, samples)
+        let level = vDSP.rootMeanSquare(centered)
+        guard level.isFinite, level > 0 else { return 0 }
+        let change = vDSP.rootMeanSquare(vDSP.subtract(Array(centered.dropFirst()), Array(centered.dropLast())))
+        guard change.isFinite else { return 0 }
+        return min(1, change / (2 * level))
+    }
+
     /// The moving average's weight for each new 50 ms value.
     static func alpha(windowSeconds: Double = windowSeconds, smoothingSeconds: Double = smoothingSeconds) -> Float {
         guard smoothingSeconds > 0 else { return 1 }
@@ -75,6 +92,14 @@ nonisolated struct MicBreathEnvelopeFollower {
         let t: Double          // seconds from the first sample, at the end of the 50 ms window
         let rms: Float         // this window's loudness
         let envelope: Float    // the smoothed loudness
+        let hiss: Float        // how hissy this window was (MicBreathEnvelope.hiss); test-build CSV only
+
+        init(t: Double, rms: Float, envelope: Float, hiss: Float = 0) {
+            self.t = t
+            self.rms = rms
+            self.envelope = envelope
+            self.hiss = hiss
+        }
     }
 
     let sampleRate: Double
@@ -121,7 +146,8 @@ nonisolated struct MicBreathEnvelopeFollower {
             let raw = MicBreathEnvelope.rms(window)
             envelope += alpha * (raw - envelope)
             let end = pendingStart + Int64(used)
-            points.append(Point(t: Double(end - first) / sampleRate, rms: raw, envelope: envelope))
+            points.append(Point(t: Double(end - first) / sampleRate, rms: raw, envelope: envelope,
+                                hiss: MicBreathEnvelope.hiss(window)))
         }
         if used > 0 {
             pending.removeFirst(used)

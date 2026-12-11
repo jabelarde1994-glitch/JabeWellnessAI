@@ -20,7 +20,7 @@ nonisolated enum BreathingDetectLog {
     static var requested: Bool { ProcessInfo.processInfo.arguments.contains(argument) }
 
     static let header = "type,t,rms,envelope,baseline,threshold,above,coach_ignored,phase,window_start,window_end,"
-        + "heard,detected,not_detected_msg,heard_phases,phases_with_breathing"
+        + "heard,detected,not_detected_msg,heard_phases,phases_with_breathing,hiss"
 
     static func fileName(date: Date, calendar: Calendar = .current) -> String {
         let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
@@ -35,12 +35,14 @@ nonisolated enum BreathingDetectLog {
     }
 
     /// One 50 ms value on the session clock. `coachIgnored` is true when the detector ignored it (the coach was
-    /// speaking, or within the echo tail).
+    /// speaking, or within the echo tail). `hiss` (revision 5, decision 6) is how hissy the value was
+    /// (MicBreathEnvelope.hiss), in the last column: recorded only, so a rule can be set from device runs.
     static func valueRow(t: Double, rms: Float, envelope: Float, baseline: Float?, threshold: Float?,
-                         coachIgnored: Bool, phase: String) -> String {
+                         coachIgnored: Bool, phase: String, hiss: Float? = nil) -> String {
         let above = threshold.map { envelope > $0 } ?? false
         return ["value", String(format: "%.3f", t), num(rms), num(envelope), num(baseline), num(threshold),
-                flag(above), flag(coachIgnored), clean(phase), "", "", "", "", "", "", ""].joined(separator: ",")
+                flag(above), flag(coachIgnored), clean(phase), "", "", "", "", "", "", "", num(hiss)]
+            .joined(separator: ",")
     }
 
     /// One phase window that has ended. `kind` is "phase" (counted towards heardPhases) or "judge" (the message).
@@ -48,7 +50,7 @@ nonisolated enum BreathingDetectLog {
                          detected: Bool, notDetectedMessage: Bool?, heardPhases: Int, phasesWithBreathing: Int) -> String {
         [kind, "", "", "", "", "", "", "", clean(phase), String(format: "%.3f", windowStart),
          String(format: "%.3f", windowEnd), flag(heard), flag(detected), notDetectedMessage.map(flag) ?? "",
-         String(heardPhases), String(phasesWithBreathing)].joined(separator: ",")
+         String(heardPhases), String(phasesWithBreathing), ""].joined(separator: ",")
     }
 
     /// Which microphone and speaker the session is using, as the system names them (Joel, 2026-12-11: to check a
@@ -60,12 +62,12 @@ nonisolated enum BreathingDetectLog {
             ports.isEmpty ? "none" : ports.map { "\($0.name) (\($0.type))" }.joined(separator: " + ")
         }
         return ["route", String(format: "%.3f", t), "", "", "", "", "", "",
-                clean("in: \(list(inputs)); out: \(list(outputs))"), "", "", "", "", "", "", ""].joined(separator: ",")
+                clean("in: \(list(inputs)); out: \(list(outputs))"), "", "", "", "", "", "", "", ""].joined(separator: ",")
     }
 
     static func endRow(counted: Bool, heardPhases: Int, phasesWithBreathing: Int) -> String {
         ["end", "", "", "", "", "", "", "", counted ? "counted" : "not counted", "", "", "", "", "",
-         String(heardPhases), String(phasesWithBreathing)].joined(separator: ",")
+         String(heardPhases), String(phasesWithBreathing), ""].joined(separator: ",")
     }
 }
 
