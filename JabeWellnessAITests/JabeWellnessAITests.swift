@@ -4222,6 +4222,8 @@ struct BreathingRevisionTwoTests {
 
 final class FakeBreathingRoute: BreathingAudioRouteProviding {
     var headphonesConnected: Bool
+    /// Which microphone is in use (revision 5, decision 5); nil when there is none.
+    var inputPortID: String?
     init(_ connected: Bool) { headphonesConnected = connected }
 }
 
@@ -5409,6 +5411,102 @@ struct BreathingRevisionFiveTests {
         #expect(slow.isActive(in: Self.breatheOut, at: 6.45))
         let straight = BreathShapeTests.detector(to: 12, loud: [(3.95, 8.05)])
         #expect(straight.isActive(in: Self.breatheOut, at: 8.1))
+    }
+
+    // MARK: Decision 5: the microphone changes mid-session
+
+    /// Wired headphones with a microphone (EarPods) plugged in or out mid-session switch the microphone, and the quiet
+    /// level learned in "Get comfortable" belongs to the old one. The session pauses, as for a phone call. AirPods
+    /// don't switch it (Breathing asks for their sound only), so connecting them changes nothing.
+    @Test func aNewMicrophoneMidSessionPausesTheSession() {
+        let now = FakeBreathingNow(), route = FakeBreathingRoute(false), mic = FakeBreathingMicrophone()
+        route.inputPortID = "built-in"
+        let model = Self.model(now, route: route, mic: mic)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(4, 0.01)
+        model.audioRouteChanged()                           // AirPods connected: same microphone
+        #expect(model.status == .running)
+        route.inputPortID = "wired-headset"                 // EarPods plugged in: their microphone takes over
+        model.audioRouteChanged()
+        #expect(model.status == .paused)
+        #expect(!mic.isOn && !model.micActive)
+        route.inputPortID = "built-in"
+        model.audioRouteChanged()                           // already paused: nothing more
+        #expect(model.status == .paused)
+        // Detection off: the microphone is not in use, so nothing pauses.
+        let offNow = FakeBreathingNow(), offRoute = FakeBreathingRoute(false)
+        offRoute.inputPortID = "built-in"
+        let off = Self.model(offNow, route: offRoute)
+        off.setMicAssist(false)
+        off.start()
+        offNow.advance(4); _ = off.tick()
+        offRoute.inputPortID = "wired-headset"
+        off.audioRouteChanged()
+        #expect(off.status == .running)
+        // No microphone known at Start (the route settles just after the microphone starts): the first one seen is
+        // the one the level is learned from, not a change.
+        let lateNow = FakeBreathingNow(), lateRoute = FakeBreathingRoute(false)
+        let late = Self.model(lateNow, route: lateRoute)
+        late.start()
+        BreathingSessionModelTests.feeder(late, lateNow)(1, 0.01)
+        lateRoute.inputPortID = "built-in"
+        late.audioRouteChanged()
+        #expect(late.status == .running)
+        lateRoute.inputPortID = "wired-headset"
+        late.audioRouteChanged()
+        #expect(late.status == .paused)
+    }
+
+    /// On Resume with a different microphone (changed mid-session, or while paused), the quiet level is learned again
+    /// from the new one over `leadInSeconds`. Here the new microphone is quieter (0.004): breaths at 0.012 are 3x its
+    /// quiet but under the old threshold (0.02), so with the old level they would never count.
+    @Test func onResumeWithADifferentMicrophoneTheQuietLevelIsLearnedAgain() {
+        for changeWhilePaused in [false, true] {
+            let now = FakeBreathingNow(), route = FakeBreathingRoute(false)
+            route.inputPortID = "built-in"
+            let model = Self.model(now, route: route)
+            model.start()
+            let feed = BreathingSessionModelTests.feeder(model, now)
+            feed(4, 0.01)
+            #expect(abs((model.quietLevel ?? 0) - 0.01) < 0.0005)
+            if changeWhilePaused {
+                model.pause()
+                route.inputPortID = "wired-headset"
+            } else {
+                route.inputPortID = "wired-headset"
+                model.audioRouteChanged()
+            }
+            #expect(model.status == .paused)
+            now.advance(5)                                  // paused time does not count
+            model.resume()
+            #expect(model.status == .running)
+            #expect(model.quietLevel == nil, "learning again")
+            feed(3.1, 0.004)                                // the new microphone's quiet, to about 7.1 s
+            #expect(abs((model.quietLevel ?? 0) - 0.004) < 0.0005, "\(String(describing: model.quietLevel))")
+            feed(2.4, 0.004)                                // to 9.5 s
+            feed(1.0, 0.012)                                // a breath in
+            feed(2.0, 0.004)
+            feed(1.0, 0.012)                                // a breath out
+            feed(1.7, 0.004)                                // past the end
+            #expect(model.status == .finished, "changeWhilePaused \(changeWhilePaused)")
+            #expect(model.phasesWithBreathing == 2, "changeWhilePaused \(changeWhilePaused)")
+            #expect(model.sessionCounted, "changeWhilePaused \(changeWhilePaused)")
+        }
+    }
+
+    /// A phone call, or any pause on the same microphone, keeps the quiet level, as before.
+    @Test func aPauseOnTheSameMicrophoneKeepsTheQuietLevel() {
+        let now = FakeBreathingNow(), route = FakeBreathingRoute(false)
+        route.inputPortID = "built-in"
+        let model = Self.model(now, route: route)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(4, 0.01)
+        model.pause()
+        now.advance(5)
+        model.resume()
+        #expect(abs((model.quietLevel ?? 0) - 0.01) < 0.0005)
     }
 }
 

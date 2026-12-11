@@ -2671,6 +2671,13 @@ struct BreathingExerciseView: View {
                 let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 if raw == AVAudioSession.InterruptionType.began.rawValue { model.pause() }
             }
+            // Decision 5 (revision 5): wired headphones plugged in or out mid-session switch the microphone; the
+            // session pauses, as for a phone call, and learns the quiet level again on Resume. Posted off the main
+            // thread, so it is moved there first.
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+                .receive(on: DispatchQueue.main)) { _ in
+                model.audioRouteChanged()
+            }
         }
         // On the NavigationView, not the Group inside it: a Group passes onAppear and onDisappear to each child, so
         // switching between the guide and the exercise would re-run them (the guide closed itself on the simulator).

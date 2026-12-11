@@ -355,6 +355,11 @@ nonisolated struct BreathingActivityDetector: Sendable {
     let leadInSeconds: Double
     private var leadIn: [Point] = []
     private var recent: [Point] = []
+    /// Where the stretch the quiet level is learned from starts: 0 ("Get comfortable"), or the Resume after the
+    /// microphone changed (`relearnQuietLevel(from:)`).
+    private var leadInStart = 0.0
+    /// While the quiet level is learned again, the end of that stretch: no level (so nothing judged or lit) before it.
+    private var learningUntil: Double?
 
     init(leadInSeconds: Double) {
         self.leadInSeconds = leadInSeconds
@@ -370,13 +375,17 @@ nonisolated struct BreathingActivityDetector: Sendable {
     static let quietReferenceShare = 0.05
     static let quietSpread: Float = 1.7
 
-    /// The room's quiet level, from the lead-in only. nil until any lead-in value arrives.
-    var baseline: Float? { Self.quietLevel(of: leadIn, leadInSeconds: leadInSeconds) }
+    /// The room's quiet level, from the lead-in only. nil until any lead-in value arrives, and while it is being
+    /// learned again after a microphone change, until that stretch is over.
+    var baseline: Float? {
+        if let learningUntil, (recent.last?.t ?? -.infinity) < learningUntil { return nil }
+        return Self.quietLevel(of: leadIn, from: leadInStart, leadInSeconds: leadInSeconds)
+    }
 
-    /// The average of the lead-in values (`0 <= t < leadInSeconds`, numbers only) that are no more than
+    /// The average of the lead-in values (`start <= t < start + leadInSeconds`, numbers only) that are no more than
     /// `quietSpread` times the value `quietReferenceShare` of the way up from the quietest. nil when there are none.
-    static func quietLevel(of points: [Point], leadInSeconds: Double) -> Float? {
-        let values = points.filter { $0.t >= 0 && $0.t < leadInSeconds && $0.envelope.isFinite }
+    static func quietLevel(of points: [Point], from start: Double = 0, leadInSeconds: Double) -> Float? {
+        let values = points.filter { $0.t >= start && $0.t < start + leadInSeconds && $0.envelope.isFinite }
             .map(\.envelope).sorted()
         guard !values.isEmpty else { return nil }
         let reference = values[Int((Double(values.count - 1) * quietReferenceShare).rounded())]
@@ -393,10 +402,21 @@ nonisolated struct BreathingActivityDetector: Sendable {
 
     var keptCount: Int { recent.count }
 
+    /// Decision 5 (Joel, 2026-12-12; revision 5): the microphone changed (wired headphones plugged in or out), so the
+    /// quiet level learned in "Get comfortable" belongs to another microphone. Everything heard so far is dropped and
+    /// the level is learned again from `t`, over `leadInSeconds`, the same way as the first time.
+    mutating func relearnQuietLevel(from t: Double) {
+        guard t.isFinite else { return }
+        leadInStart = t
+        learningUntil = t + leadInSeconds
+        leadIn = []
+        recent = []
+    }
+
     /// `point.t` is on the session clock.
     mutating func add(_ point: Point) {
         guard point.t.isFinite else { return }
-        if point.t >= 0, point.t < leadInSeconds { leadIn.append(point) }
+        if point.t >= leadInStart, point.t < leadInStart + leadInSeconds { leadIn.append(point) }
         recent.append(point)
         let cutoff = point.t - Self.keepSeconds
         if let first = recent.first, first.t < cutoff { recent.removeAll { $0.t < cutoff } }
@@ -862,6 +882,8 @@ nonisolated enum BreathingSound {
 @MainActor
 protocol BreathingAudioRouteProviding: AnyObject {
     var headphonesConnected: Bool { get }
+    /// The microphone in use, as the system's id for it (decision 5); nil when there is none. Never sound.
+    var inputPortID: String? { get }
 }
 
 @MainActor
@@ -873,6 +895,8 @@ final class SystemBreathingAudioRoute: BreathingAudioRouteProviding {
     var headphonesConnected: Bool {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { BreathingSound.headphonePorts.contains($0.portType) }
     }
+
+    var inputPortID: String? { AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid }
 }
 
 /// Placeholder sound source: plays nothing. Replace once Joel picks a licensed or generated sound, then set
@@ -1049,6 +1073,8 @@ final class BreathingSessionModel: ObservableObject {
     /// still going at its end, up to BreathingActivityDetector.fallGraceSeconds).
     private var judgedThrough = BreathingPlan.leadInSeconds
     private var micOffset: Double?
+    /// The microphone the detector's quiet level was learned from (decision 5).
+    private var learnedInputID: String?
     /// Session-clock time from which the microphone's values count (its start plus the warm-up); nil while off.
     private var micHeardFrom: Double?
     /// When the coach's current line started (session clock); nil while the coach is quiet.
@@ -1212,6 +1238,7 @@ final class BreathingSessionModel: ObservableObject {
         }
         #endif
         if micAssistOn { startMic() }
+        learnedInputID = route.inputPortID
     }
 
     func pause() {
@@ -1228,7 +1255,15 @@ final class BreathingSessionModel: ObservableObject {
         guard status == .paused else { return }
         clock.start(at: now())
         status = .running
-        if micAssistOn { startMic() }
+        guard micAssistOn else { return }
+        startMic()
+        // Decision 5: a different microphone than the quiet level came from (changed mid-session, or while paused):
+        // learn the level again, from now, over the lead-in's length.
+        // None known at Start: take this one, as audioRouteChanged() does.
+        let input = route.inputPortID
+        guard micActive, input != learnedInputID else { return }
+        if learnedInputID != nil { detector.relearnQuietLevel(from: clock.elapsed(at: now())) }
+        learnedInputID = input
     }
 
     /// Ends the session and goes back to the setup screen. Also used when the screen closes.
@@ -1316,6 +1351,25 @@ final class BreathingSessionModel: ObservableObject {
     }
 
     // MARK: Microphone
+
+    /// Decision 5 (Joel, 2026-12-12; revision 5): wired headphones with a microphone plugged in or out mid-session
+    /// switch the microphone, and the quiet level learned in "Get comfortable" belongs to the old one, so breaths could
+    /// be missed or noise counted. Like a phone call, the session pauses; on Resume the quiet level is learned again
+    /// (`resume()`). Called by the screen on every audio route change; a change that leaves the same microphone in use
+    /// (AirPods connecting: Breathing takes their sound only) does nothing. When no microphone was known at Start (the
+    /// route can settle just after the microphone starts), the first one seen is taken as the one learned from.
+    func audioRouteChanged() {
+        guard status == .running, micActive else { return }
+        let input = route.inputPortID
+        guard let learned = learnedInputID else {
+            learnedInputID = input
+            return
+        }
+        if input != learned { pause() }
+    }
+
+    /// The quiet level the detector uses now (read only); nil while it is still being learned.
+    var quietLevel: Float? { detector.baseline }
 
     /// 50 ms values from the microphone (t from the microphone's start). They feed the detector only.
     func receive(_ points: [MicBreathEnvelopeFollower.Point]) {
