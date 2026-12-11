@@ -3691,7 +3691,7 @@ struct BreathDetectFixtureTests {
         return windows.map { window in
             while next < rows.count, rows[next].t < window.end {
                 let row = rows[next]
-                if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope)) }
+                if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss)) }
                 next += 1
             }
             return (detector.heard(in: window), detector.activityDetected(in: window))
@@ -3714,7 +3714,7 @@ struct BreathDetectFixtureTests {
         for row in rows where model.status == .running {
             now.advance(row.t - clock)
             clock = row.t
-            if !row.coachIgnored { model.receive([Point(t: row.t, rms: row.rms, envelope: row.envelope)]) }
+            if !row.coachIgnored { model.receive([Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss)]) }
             _ = model.tick()
             if model.activityDetected { lit.append(row.t) }
         }
@@ -3783,7 +3783,7 @@ struct BreathDetectFixtureTests {
                 let row = rows[next]
                 if row.t >= window.end, detector.isSettled(window, at: row.t)
                     || row.t >= plan.totalSeconds + BreathingActivityDetector.fallGraceSeconds { break }
-                if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope)) }
+                if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss)) }
                 next += 1
             }
             judged.append((detector.heard(in: window), detector.activityDetected(in: window)))
@@ -4136,6 +4136,90 @@ struct BreathAdaptiveQuietLevelTests {
                 #expect(!detector.isActive(in: window, at: t), "lit at \(t)")
             }
         }
+    }
+}
+
+// MARK: - The fan false positive, step 2: a breath must sound like a breath (Joel, 2026-12-12)
+// Joel's 04:10 run (Standard, a fan ON, NOT breathing, build 27ea825) counted 2 of 4. Between two bursts the room was
+// as quiet as with the fan off; each burst rose from that quiet, stayed up about 2 s and fell back, so loudness, the
+// room background (step 1) and the 1 s allowance all let it through. What gave it away is its hiss: about 0.01 for
+// the whole sound, where the quiet room's own hiss is about 0.06 to 0.1. A breath is a hiss (decision 6); a fan's air
+// on the microphone is low rumble. The replay helpers now pass each value's hiss to the detector. Runs from before the
+// hiss column have hiss 0 ("not measured") and are judged by loudness only, exactly as before: that is NOT a check
+// of the hiss rule against real breaths. No breathing run with hiss values exists yet.
+
+@MainActor
+struct BreathHissGateTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    typealias Row = BreathDetectFixtures.Row
+
+    /// The fan-on run: it must not count, no phase has breathing, and the sign never lights. On the phone (and
+    /// before step 2) Breathe out 1 and Breathe out 2 had breathing and the session counted.
+    @Test func joelsFanGustsAreNotBreathing() {
+        let rows = BreathDetectFixtures.silentFanGustsStandard
+        #expect(rows.count == 294)
+        #expect(rows.allSatisfy { !$0.coachIgnored }, "no value was the coach")
+        #expect(rows.allSatisfy { $0.hiss > 0 }, "every value carries its hiss")
+        let judged = BreathDetectFixtureTests.judge(rows, pace: .standard)
+        #expect(judged.map(\.heard) == [true, true, true, true])
+        #expect(judged.map(\.detected) == [false, false, false, false], "\(judged.map(\.detected))")
+        let defaults = BreathDetectFixtureTests.defaults()
+        let (model, lit) = BreathDetectFixtureTests.run(rows, pace: .standard, defaults: defaults)
+        #expect(model.status == .finished)
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 0, "\(model.phasesWithBreathing)")
+        #expect(!model.sessionCounted)
+        #expect(model.showNotCountedNotice)
+        #expect(BreathingStreak.load(from: defaults).current == 0, "nothing saved")
+        #expect(lit.isEmpty, "the sign lit at \(lit)")
+    }
+
+    /// The two fan-off runs just before it: 0 of 4 and not counted, on the phone and here.
+    @Test func joelsFanOffRunsStayAtZero() {
+        for (index, rows) in [BreathDetectFixtures.silentNoFanStandardA,
+                              BreathDetectFixtures.silentNoFanStandardB].enumerated() {
+            let judged = BreathDetectFixtureTests.judge(rows, pace: .standard)
+            #expect(judged.map(\.heard) == [true, true, true, true], "run \(index)")
+            #expect(judged.map(\.detected) == [false, false, false, false], "run \(index): \(judged.map(\.detected))")
+            let defaults = BreathDetectFixtureTests.defaults()
+            let (model, lit) = BreathDetectFixtureTests.run(rows, pace: .standard, defaults: defaults)
+            #expect(model.status == .finished, "run \(index)")
+            #expect(model.heardPhases == 4, "run \(index)")
+            #expect(model.phasesWithBreathing == 0, "run \(index)")
+            #expect(!model.sessionCounted, "run \(index)")
+            #expect(lit.isEmpty, "run \(index): the sign lit at \(lit)")
+        }
+    }
+
+    /// A quiet room (0.001, hiss 0.08) with one loud sound (0.012) from 6.5 s to 7.5 s, inside Breathe out (6-9 s).
+    static func detector(soundHiss: Float, roomHiss: Float = 0.08) -> BreathingActivityDetector {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for i in 0..<200 {
+            let t = Double(i) * 0.05
+            let loud = t >= 6.5 - 1e-9 && t < 7.5 - 1e-9
+            let level: Float = loud ? 0.012 : 0.001
+            detector.add(Point(t: t, rms: level, envelope: level, hiss: loud ? soundHiss : roomHiss))
+        }
+        return detector
+    }
+
+    static let breatheOut = BreathingWindow(start: 6, end: 9)
+
+    /// The same rise and fall: a hissy sound is a breath, a low rumble (the fan's 0.01) is not, and the sign lights
+    /// only for the breath.
+    @Test func aLoudLowRumbleIsNotABreathButAHissIs() {
+        let rumble = Self.detector(soundHiss: 0.01)
+        #expect(!rumble.activityDetected(in: Self.breatheOut))
+        #expect(!rumble.isActive(in: Self.breatheOut, at: 7.55))
+        let hiss = Self.detector(soundHiss: 0.2)
+        #expect(hiss.activityDetected(in: Self.breatheOut))
+        #expect(hiss.isActive(in: Self.breatheOut, at: 7.55))
+    }
+
+    /// Values with no hiss measured (0: the runs before the hiss column, and the synthetic tests) are judged by
+    /// loudness only, as before step 2. This keeps the older fixtures' results; it does not test breaths' hiss.
+    @Test func aSoundWithNoHissMeasuredIsJudgedByLoudnessOnly() {
+        #expect(Self.detector(soundHiss: 0, roomHiss: 0).activityDetected(in: Self.breatheOut))
     }
 }
 
