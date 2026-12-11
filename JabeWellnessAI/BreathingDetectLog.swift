@@ -51,6 +51,18 @@ nonisolated enum BreathingDetectLog {
          String(heardPhases), String(phasesWithBreathing)].joined(separator: ",")
     }
 
+    /// Which microphone and speaker the session is using, as the system names them (Joel, 2026-12-11: to check a
+    /// headphone run used the microphone we think it did). Names only, never sound. Written each time the microphone
+    /// starts (Start and every Resume), in the phase column.
+    static func routeRow(t: Double, inputs: [(name: String, type: String)],
+                         outputs: [(name: String, type: String)]) -> String {
+        func list(_ ports: [(name: String, type: String)]) -> String {
+            ports.isEmpty ? "none" : ports.map { "\($0.name) (\($0.type))" }.joined(separator: " + ")
+        }
+        return ["route", String(format: "%.3f", t), "", "", "", "", "", "",
+                clean("in: \(list(inputs)); out: \(list(outputs))"), "", "", "", "", "", "", ""].joined(separator: ",")
+    }
+
     static func endRow(counted: Bool, heardPhases: Int, phasesWithBreathing: Int) -> String {
         ["end", "", "", "", "", "", "", "", counted ? "counted" : "not counted", "", "", "", "", "",
          String(heardPhases), String(phasesWithBreathing)].joined(separator: ",")

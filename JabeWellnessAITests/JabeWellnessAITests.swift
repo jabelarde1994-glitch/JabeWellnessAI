@@ -3827,6 +3827,15 @@ struct BreathDetectFixtureTests {
         #expect(BreathingActivityDetector.sustainSeconds == 0.25)
     }
 
+    /// Joel's 19:14 run, coach Alex on: the coach's first two lines cover Breathe in 1 and Breathe out 1 almost
+    /// entirely, so only 2 of 4 phases are judged, and 1 breath in them is enough to count under "half of the heard
+    /// phases" (decision 7 in the revision 2 log). This pins what the phone did, phase by phase.
+    @Test func withTheCoachOnOnlyTheSecondCycleIsJudged() {
+        let judged = Self.judge(BreathDetectFixtures.coachOnFirstTest, pace: .standard)
+        #expect(judged.map(\.heard) == [false, false, true, true])
+        #expect(judged.map(\.detected) == [false, false, false, true], "\(judged.map(\.detected))")
+    }
+
     /// Joel breathing, Natural: breathing in at least 9 of the 10 judged stretches, as on the phone.
     @Test func theNaturalBreathingRunStillFindsBreathingInNineOfTenStretches() {
         let judged = Self.judge(BreathDetectFixtures.naturalBreathing, pace: .natural).filter(\.heard)
@@ -5140,6 +5149,18 @@ struct BreathingDetectLogTests {
         #expect(ignored.hasPrefix("value,3.000,0.200000,0.200000,,,0,1,"))
         #expect(phase == "phase,,,,,,,,Breathe out,6.000,9.000,1,0,,2,1")
         #expect(end == "end,,,,,,,,not counted,,,,,,4,1")
+    }
+
+    /// Joel, 2026-12-11: which microphone and speaker the session used (iPhone, AirPods, wired), as names only, so a
+    /// headphone run can be checked. One row each time the microphone starts (Start and every Resume).
+    @Test func theRouteRowNamesTheMicrophoneAndOutputOnly() {
+        let row = BreathingDetectLog.routeRow(t: 0.5,
+                                              inputs: [(name: "iPhone Microphone", type: "MicrophoneBuiltIn")],
+                                              outputs: [(name: "Jabe's AirPods, Pro", type: "BluetoothA2DPOutput")])
+        #expect(columns(row) == columns(BreathingDetectLog.header), "\(row)")
+        #expect(row == "route,0.500,,,,,,,in: iPhone Microphone (MicrophoneBuiltIn); out: Jabe's AirPods; Pro (BluetoothA2DPOutput),,,,,,,")
+        let none = BreathingDetectLog.routeRow(t: 1, inputs: [], outputs: [])
+        #expect(none.contains("in: none; out: none"))
     }
 
     @Test func theFileNameIsStampedAndEndsInCSV() {

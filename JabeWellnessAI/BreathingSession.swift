@@ -1301,6 +1301,15 @@ final class BreathingSessionModel: ObservableObject {
             }
             micActive = true
             micHeardFrom = clock.elapsed(at: now()) + Self.micWarmupSeconds
+            #if DEBUG
+            if let detectRecorder {
+                let route = AVAudioSession.sharedInstance().currentRoute
+                detectRecorder.write(BreathingDetectLog.routeRow(
+                    t: clock.elapsed(at: now()),
+                    inputs: route.inputs.map { (name: $0.portName, type: $0.portType.rawValue) },
+                    outputs: route.outputs.map { (name: $0.portName, type: $0.portType.rawValue) }))
+            }
+            #endif
         } catch {
             micActive = false
             micNotice = .unavailable
