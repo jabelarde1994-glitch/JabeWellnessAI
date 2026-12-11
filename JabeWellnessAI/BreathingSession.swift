@@ -355,6 +355,9 @@ nonisolated struct BreathingActivityDetector: Sendable {
     let leadInSeconds: Double
     private var leadIn: [Point] = []
     private var recent: [Point] = []
+    /// For each value in `recent` (same order), the room's background level just before it
+    /// (`background(before:in:)`), worked out once when the value arrives so a breath found once is never lost later.
+    private var backgrounds: [Float?] = []
     /// Where the stretch the quiet level is learned from starts: 0 ("Get comfortable"), or the Resume after the
     /// microphone changed (`relearnQuietLevel(from:)`).
     private var leadInStart = 0.0
@@ -394,11 +397,60 @@ nonisolated struct BreathingActivityDetector: Sendable {
         return Float(quiet.reduce(0.0) { $0 + Double($1) } / Double(quiet.count))
     }
 
-    /// The level a value must pass to count (read only; the logic below uses the same expression).
-    var threshold: Float? {
-        guard let baseline, baseline.isFinite else { return nil }
-        return max(baseline, Self.quietFloor) * Self.thresholdMultiple
+    /// The fan false positive, step 1 (Joel's 005428 run, 2026-12-12: Slower, a fan on, NOT breathing, counted 2 of 2).
+    /// The quiet level from "Get comfortable" came from a few dips (0.000854) while the fan itself ran 0.0018 to
+    /// 0.0038, so the threshold (0.0017) sat at the bottom of the fan's own wobble, and each wobble rose from a dip
+    /// and fell back like a breath. A breath is still found by the same rise-and-fall rule over the "Get comfortable"
+    /// threshold, but it must now ALSO be above twice the room's background for `sustainSeconds`: the background is the
+    /// lowest `backgroundAverageSeconds` average of the `backgroundSeconds` before the sound rose (so a breath can't
+    /// raise its own bar), and it only ever raises the bar (decision 11, lowering it, is still open). Breathing comes
+    /// back to the quiet between breaths, so that lowest average stays at the quiet; a fan that never goes back down
+    /// lifts it.
+    /// Because it only adds a condition, it can only remove breaths, never find new ones: a first try that moved the
+    /// rise-and-fall rule itself onto the raised bar cut a steady noise into breath-shaped pieces and lit the sign in
+    /// two of Joel's silent device runs (silentFanStandard, silentSlower). Known limit: a fan whose own swing reaches
+    /// twice its low point still looks like a breath to loudness alone (the synthetic fan of
+    /// BreathAdaptiveQuietLevelTests, from about 0.0036 over a 0.0018 low).
+    static let backgroundSeconds = 8.0
+    /// The averaging stretch: 8 values. One dip (a single value) can't pull it down; the quiet between two breaths can,
+    /// even when the coach's line has cut part of it (at 0.5 s, soft breaths with the coach on, 3x the room, lost their
+    /// whole margin in BreathingRewardsTests; at 0.25 s a wobbling fan got through from a smaller swing).
+    static let backgroundAverageSeconds = 0.4
+    /// Less than this much sound before a value says nothing about the room: the background is left out.
+    static let backgroundMinimumSeconds = 1.0
+
+    /// The room's background level just before `t`: the lowest average of `backgroundAverageSeconds` of unbroken
+    /// values (no dropped values inside) from the last `backgroundSeconds`. nil when fewer than
+    /// `backgroundMinimumSeconds` of values were kept.
+    static func background(before t: Double, in points: [Point]) -> Float? {
+        let window = points.filter { $0.t >= t - backgroundSeconds && $0.t < t }
+        let step = MicBreathEnvelope.windowSeconds
+        guard Double(window.count) * step >= backgroundMinimumSeconds - 1e-9 else { return nil }
+        let size = Int((backgroundAverageSeconds / step).rounded())
+        guard size > 0, window.count >= size else { return nil }
+        var lowest: Float?
+        for end in (size - 1)..<window.count {
+            let stretch = window[(end - size + 1)...end]
+            guard stretch.allSatisfy({ $0.envelope.isFinite }) else { continue }
+            let unbroken = zip(stretch.dropFirst(), stretch).allSatisfy { $0.t - $1.t <= gapSeconds }
+            guard unbroken else { continue }
+            let average = stretch.reduce(Float(0)) { $0 + $1.envelope } / Float(size)
+            lowest = min(lowest ?? average, average)
+        }
+        return lowest
     }
+
+    /// The level a value with this `background` must pass: `thresholdMultiple` times the louder of the "Get
+    /// comfortable" quiet level (never below `quietFloor`) and the background. nil until the quiet level is known.
+    private func threshold(over background: Float?) -> Float? {
+        guard let baseline, baseline.isFinite else { return nil }
+        var level = max(baseline, Self.quietFloor)
+        if let background, background.isFinite { level = max(level, background) }
+        return level * Self.thresholdMultiple
+    }
+
+    /// The level the newest value had to pass (read only, for the test-build CSV).
+    var threshold: Float? { threshold(over: backgrounds.last ?? nil) }
 
     var keptCount: Int { recent.count }
 
@@ -411,15 +463,21 @@ nonisolated struct BreathingActivityDetector: Sendable {
         learningUntil = t + leadInSeconds
         leadIn = []
         recent = []
+        backgrounds = []
     }
 
     /// `point.t` is on the session clock.
     mutating func add(_ point: Point) {
         guard point.t.isFinite else { return }
         if point.t >= leadInStart, point.t < leadInStart + leadInSeconds { leadIn.append(point) }
+        backgrounds.append(Self.background(before: point.t, in: recent))
         recent.append(point)
         let cutoff = point.t - Self.keepSeconds
-        if let first = recent.first, first.t < cutoff { recent.removeAll { $0.t < cutoff } }
+        if let first = recent.first, first.t < cutoff {
+            let kept = zip(recent, backgrounds).filter { $0.0.t >= cutoff }
+            recent = kept.map(\.0)
+            backgrounds = kept.map(\.1)
+        }
     }
 
     /// A longer space between two kept values means values were dropped (the coach's voice): whatever was going on
@@ -443,35 +501,46 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// least `sustainCount` values above the threshold (`thresholdMultiple` times the quiet level, never less than
     /// `quietFloor`) that rose from a value at or below it and fell back to it, with no gap in between: a sound whose
     /// start or end the coach's voice covered (values dropped) can't be told from the coach's own echo or from a noise
-    /// that runs on, and a hum that never falls is never a breath.
-    func breaths() -> [BreathingWindow] {
-        guard let threshold else { return [] }
+    /// that runs on, and a hum that never falls is never a breath. Since step 1 of the fan fix (2026-12-12) it must
+    /// also clear the room's background (`clearsBackground(from:to:)`).
+    func breaths() -> [BreathingWindow] { scan().breaths }
+
+    /// One pass over the kept values: the whole breaths, and when the sound still above the threshold at the newest
+    /// value rose (nil when there is none). The rise and fall are judged against the "Get comfortable" threshold,
+    /// exactly as before step 1, so nothing new can become breath-shaped.
+    private func scan() -> (breaths: [BreathingWindow], openRise: Double?) {
+        guard let threshold = threshold(over: nil) else { return ([], nil) }
         var found: [BreathingWindow] = []
         var quietHeard = false          // a value at or below the threshold, so a rise from here is heard from its start
-        var rise: Double?
-        var count = 0
+        var rise: Int?                  // where in `recent` the sound going on rose
         var previous: Double?
-        for point in recent {
+        for (index, point) in recent.enumerated() {
             if let previous, point.t - previous > Self.gapSeconds {
                 quietHeard = false
                 rise = nil
-                count = 0
             }
             previous = point.t
             if point.envelope.isFinite && point.envelope > threshold {
                 guard quietHeard else { continue }                 // its start was not heard
-                if rise == nil { rise = point.t }
-                count += 1
+                if rise == nil { rise = index }
             } else {
-                if let start = rise, count >= Self.sustainCount {
-                    found.append(BreathingWindow(start: start, end: point.t))
+                if let start = rise, clearsBackground(from: start, to: index) {
+                    found.append(BreathingWindow(start: recent[start].t, end: point.t))
                 }
                 rise = nil
-                count = 0
                 quietHeard = point.envelope.isFinite
             }
         }
-        return found
+        return (found, rise.map { recent[$0].t })
+    }
+
+    /// Whether the sound from `recent[start]` up to (not including) `recent[end]` has at least `sustainCount` values
+    /// above the threshold over the background just before it rose (step 1, 2026-12-12). Before step 1 the same count
+    /// was taken over the "Get comfortable" threshold; the background can only raise that bar.
+    private func clearsBackground(from start: Int, to end: Int) -> Bool {
+        guard start < end, recent.indices.contains(start), end <= recent.count, backgrounds.indices.contains(start),
+              let bar = threshold(over: backgrounds[start]) else { return false }
+        return recent[start..<end].filter { $0.envelope.isFinite && $0.envelope > bar }.count >= Self.sustainCount
     }
 
     /// The breaths that belong to `window`. A breath belongs to the phase holding its middle, if it has at least
@@ -533,26 +602,7 @@ nonisolated struct BreathingActivityDetector: Sendable {
 
     /// When the sound still above the threshold at the newest value rose (heard from its start); nil when there is
     /// none.
-    private func openRise() -> Double? {
-        guard let threshold else { return nil }
-        var quietHeard = false
-        var rise: Double?
-        var previous: Double?
-        for point in recent {
-            if let previous, point.t - previous > Self.gapSeconds {
-                quietHeard = false
-                rise = nil
-            }
-            previous = point.t
-            if point.envelope.isFinite && point.envelope > threshold {
-                if quietHeard && rise == nil { rise = point.t }
-            } else {
-                rise = nil
-                quietHeard = point.envelope.isFinite
-            }
-        }
-        return rise
-    }
+    private func openRise() -> Double? { scan().openRise }
 
     /// How much of a window must have been listened to for it to be judged. Joel's iPhone 11 run, 2026-12-10: the
     /// coach's first two lines are long ("Breathe in, 3 seconds"), and what the microphone hears while the coach

@@ -3858,11 +3858,14 @@ struct BreathDetectFixtureTests {
 
     /// Joel's 19:14 run, coach Alex on: the coach's first two lines cover Breathe in 1 and Breathe out 1 almost
     /// entirely, so only 2 of 4 phases are judged, and 1 breath in them is enough to count under "half of the heard
-    /// phases" (decision 7 in the revision 2 log). This pins what the phone did, phase by phase.
+    /// phases" (decision 7 in the revision 2 log). This pinned what the phone did, phase by phase.
+    /// Changed on purpose by step 1 of the fan fix (2026-12-12): Breathe out 2's breath (13.6 s) is no longer found.
+    /// The room around it never went back to the quiet "Get comfortable" learned (its background was 1.76x that), and
+    /// the breath peaked at 0.76x the raised bar. The run did not count before and does not count now.
     @Test func withTheCoachOnOnlyTheSecondCycleIsJudged() {
         let judged = Self.judge(BreathDetectFixtures.coachOnFirstTest, pace: .standard)
         #expect(judged.map(\.heard) == [false, false, true, true])
-        #expect(judged.map(\.detected) == [false, false, false, true], "\(judged.map(\.detected))")
+        #expect(judged.map(\.detected) == [false, false, false, false], "\(judged.map(\.detected))")
     }
 
     /// Joel breathing, Natural: breathing in at least 9 of the 10 judged stretches, as on the phone.
@@ -4033,6 +4036,109 @@ struct BreathShapeTests {
     }
 }
 
+// MARK: - The fan false positive, step 1: a quiet level that follows the room (Joel, 2026-12-12)
+// Joel's 005428 run (Slower, a fan on, NOT breathing) counted 2 of 2. Its CSV was deleted before it could become a
+// fixture; what survives is its summary: in "Get comfortable" the fan's loudness line ran 0.0018 to 0.0038 and the
+// quiet level learned there was 0.000854 (threshold 0.001707), so the level came from a few dips, not from the fan.
+// The fan below is SYNTHETIC, built from those numbers only: it wobbles between 0.0018 and `top`, with one value in
+// twelve dipping to 0.000854. Step 1: a breath found by the old rise-and-fall rule must also be above twice the
+// room's background (the lowest 0.4 s average of the 8 s before it rose), never less than "Get comfortable"
+// asked for. It only adds a condition, so the silent device runs can't find anything new (their tests still pin 0).
+
+@MainActor
+struct BreathAdaptiveQuietLevelTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    typealias Row = BreathDetectFixtures.Row
+
+    /// The synthetic fan, one value per 50 ms from 0.5 s to 13 s (Slower ends at 11 s, plus its 1 s allowance).
+    static func fan(top: Float, period: Double = 2, dipEvery: Int = 12) -> [Row] {
+        let low: Float = 0.0018
+        return (0..<250).map { i in
+            let t = 0.5 + Double(i) * 0.05
+            let turn = t.truncatingRemainder(dividingBy: period) / period
+            var level = low + (top - low) * Float(0.5 - 0.5 * cos(2 * Double.pi * turn))
+            if i % dipEvery == 0 { level = 0.000_854 }
+            return Row(t: t, rms: level, envelope: level, coachIgnored: false)
+        }
+    }
+
+    /// The fan, wobbling between 0.0018 and 0.0034 (just under twice its own low point): before step 1 each wobble
+    /// rose from a dip above the 0.0017 threshold and fell back, so both Slower phases counted and the sign lit.
+    @Test func aFanThatStaysAboveTheQuietLevelLearnedFromItsDipsIsNotBreathing() {
+        let rows = Self.fan(top: 0.0034)
+        let judged = BreathDetectFixtureTests.judge(rows, pace: .slower)
+        #expect(judged.map(\.heard) == [true, true])
+        #expect(judged.map(\.detected) == [false, false], "\(judged.map(\.detected))")
+        let defaults = BreathDetectFixtureTests.defaults()
+        let (model, lit) = BreathDetectFixtureTests.run(rows, pace: .slower, defaults: defaults)
+        #expect(model.status == .finished)
+        #expect(model.phasesWithBreathing == 0)
+        #expect(!model.sessionCounted)
+        #expect(BreathingStreak.load(from: defaults).current == 0, "nothing saved")
+        #expect(lit.isEmpty, "the sign lit at \(lit)")
+    }
+
+    /// Quiet (0.001) until `from`, then a noise at `noise` that dips back to 0.001 for one value in `dipEvery` (nil:
+    /// steady), with `loud` stretches at 0.012.
+    static func detector(to: Double, noise: Float, from: Double = 3, dipEvery: Int? = nil,
+                         loud: [(Double, Double)] = []) -> BreathingActivityDetector {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for i in 0..<Int((to / 0.05).rounded()) {
+            let t = Double(i) * 0.05
+            var level: Float = t < from - 1e-9 ? 0.001 : noise
+            if let dipEvery, i % dipEvery == 0 { level = 0.001 }
+            if loud.contains(where: { t >= $0.0 - 1e-9 && t < $0.1 - 1e-9 }) { level = 0.012 }
+            detector.add(Point(t: t, rms: level, envelope: level))
+        }
+        return detector
+    }
+
+    /// A noise that comes on after "Get comfortable" and stays: the threshold follows it up to twice its level.
+    @Test func theThresholdFollowsANoiseThatStaysOn() {
+        let detector = Self.detector(to: 15, noise: 0.004)
+        let threshold = detector.threshold ?? 0
+        #expect(abs(threshold - 0.008) < 0.000_1, "\(threshold)")
+    }
+
+    /// The threshold never goes below what "Get comfortable" learned (decision 11 is still open): a room that gets
+    /// quieter keeps the first level.
+    @Test func theThresholdNeverGoesBelowGetComfortable() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for i in 0..<300 {
+            let t = Double(i) * 0.05
+            let level: Float = t < 3 ? 0.002 : 0.000_8
+            detector.add(Point(t: t, rms: level, envelope: level))
+        }
+        let threshold = detector.threshold ?? 0
+        #expect(abs(threshold - 0.004) < 0.000_01, "\(threshold)")
+    }
+
+    /// A room with a noise from the start (0.004) that dips to the quiet (0.001) now and then, so "Get comfortable"
+    /// learns 0.001 from the dips. Before step 1 every stretch of the noise between two dips rose and fell like a
+    /// breath, in every phase. Now the noise is the room's background and counts nowhere, and a breath (3x the noise)
+    /// over it still counts.
+    @Test func aBreathOverANoiseThatDipsCountsAndTheNoiseDoesNot() {
+        let detector = Self.detector(to: 16, noise: 0.004, from: 0, dipEvery: 12, loud: [(12.2, 13.2)])
+        #expect(detector.activityDetected(in: BreathingWindow(start: 12, end: 15)))
+        for start in [6.0, 9.0] {
+            #expect(!detector.activityDetected(in: BreathingWindow(start: start, end: start + 3)), "\(start)")
+        }
+    }
+
+    /// A hum that comes on just after "Get comfortable" and stays (Slower, 4 s phases): once the threshold has caught
+    /// up with it, the hum is under the raised bar, which must not read as the hum "falling back" like the end of a
+    /// breath: the rise and fall are still judged against the "Get comfortable" threshold.
+    @Test func aHumThatComesOnNeverCountsEvenOnceTheThresholdHasCaughtUp() {
+        let detector = Self.detector(to: 13, noise: 0.006, from: 3.2)
+        for window in [BreathingWindow(start: 3, end: 7), BreathingWindow(start: 7, end: 11)] {
+            #expect(!detector.activityDetected(in: window), "\(window)")
+            for t in stride(from: window.start, to: window.end + 1, by: 0.05) {
+                #expect(!detector.isActive(in: window, at: t), "lit at \(t)")
+            }
+        }
+    }
+}
+
 // MARK: - Paced Breathing fixes, revision 2 (Joel, 2026-12-11)
 
 @MainActor
@@ -4154,12 +4260,13 @@ struct BreathingRevisionTwoTests {
 
     /// Joel's 19:14 run (coach on): 1 breath found in 4 phases. It counted under the old rule; it does not now. The
     /// first two phases were under the coach's voice the whole time, so the app had nothing to judge there; the fix
-    /// for that is the short coach lines below, which a new device run must show.
+    /// for that is the short coach lines below, which a new device run must show. Since step 1 of the fan fix
+    /// (2026-12-12) its one breath is not found either (withTheCoachOnOnlyTheSecondCycleIsJudged): 0, changed on purpose.
     @Test func joelsCoachOnRunWithOneBreathFoundNoLongerCounts() {
         let defaults = BreathDetectFixtureTests.defaults()
         let (model, _) = BreathDetectFixtureTests.run(BreathDetectFixtures.coachOnFirstTest, defaults: defaults)
         #expect(model.status == .finished)
-        #expect(model.phasesWithBreathing == 1)
+        #expect(model.phasesWithBreathing == 0)
         #expect(!model.sessionCounted)
         #expect(model.showNotCountedNotice)
         #expect(BreathingStreak.load(from: defaults).current == 0)
