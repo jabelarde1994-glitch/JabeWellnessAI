@@ -297,6 +297,9 @@ nonisolated enum BreathingAirflowGeometry {
 struct BreathingAirflowPanel: View {
     let airflow: BreathingAirflow
     let reduceMotion: Bool
+    /// The airflow at a screen frame's date (BreathingSessionModel.airflow(at:)). When given, the line is drawn every
+    /// frame from the session clock (revision 2, 2026-12-11: it used to step at the 10 Hz tick); nil uses `airflow`.
+    var airflowAt: ((Date) -> BreathingAirflow)? = nil
     /// How full the 3D lungs are (BreathingFigureLungs.air); nil draws the figure's flat lungs instead.
     var lungsAir: Double? = nil
     var paused = false
@@ -322,7 +325,13 @@ struct BreathingAirflowPanel: View {
                             .position(x: frame.midX, y: frame.midY)
                     }
                 }
-                BreathingAirflowOverlay(airflow: airflow)
+                if let airflowAt, !reduceMotion {
+                    TimelineView(.animation(paused: paused)) { context in
+                        BreathingAirflowOverlay(airflow: airflowAt(context.date), stepped: false)
+                    }
+                } else {
+                    BreathingAirflowOverlay(airflow: airflow)
+                }
             }
             .aspectRatio(BreathingFigure.aspectRatio, contentMode: .fit)
             .frame(maxHeight: 260)
@@ -338,6 +347,9 @@ struct BreathingAirflowPanel: View {
 
 struct BreathingAirflowOverlay: View {
     let airflow: BreathingAirflow
+    /// True when `airflow` only changes at the 10 Hz tick, so each change slides over 0.1 s. False when it is drawn
+    /// every frame (no slide needed, it would only lag).
+    var stepped = true
 
     var body: some View {
         GeometryReader { geo in
@@ -383,8 +395,8 @@ struct BreathingAirflowOverlay: View {
             if direction == .outward { partedLips(size: size) }
         }
         .opacity(airflow.opacity)
-        .animation(airflow.animatesPath ? .linear(duration: 0.1) : nil, value: airflow.trimEnd)
-        .animation(airflow.animatesPath ? .linear(duration: 0.1) : nil, value: airflow.opacity)
+        .animation(airflow.animatesPath && stepped ? .linear(duration: 0.1) : nil, value: airflow.trimEnd)
+        .animation(airflow.animatesPath && stepped ? .linear(duration: 0.1) : nil, value: airflow.opacity)
     }
 
     /// Lips slightly parted for the out-breath.

@@ -201,11 +201,6 @@ nonisolated struct BreathingPlan: Equatable, Sendable {
         cues.filter { $0.t > from && $0.t <= to }
     }
 
-    /// How long before a detection window a breath that ends in it may have started (BreathingActivityDetector).
-    /// Paced: the cue's half second (people start on the cue). Natural has no cue and its 4 s stretches don't follow
-    /// the breathing, so a breath may start anywhere in the stretch before.
-    var breathRiseLeadSeconds: Double { pace.phaseSeconds == nil ? Self.naturalWindowSeconds : Self.cueLeadSeconds }
-
     /// The stretch of time in which breathing activity is looked for; nil before the first breath and after
     /// the last one.
     func detectionWindow(at t: Double) -> BreathingWindow? {
@@ -319,14 +314,21 @@ nonisolated struct BreathingDisplay: Equatable, Sendable {
 /// ends, or a sound whose start or end the coach's voice covered (it can't be told from the coach's own echo, or from
 /// a noise that runs on) is not a breath. Known cost: a breath that starts or ends under a coach line and never dips
 /// is missed; real breathing dips and rises again within a phase, which is what the device run showed.
+///
+/// Revision 2 (2026-12-11, Joel on the iPhone 11): one slow, gentle breath that follows the cue for the whole phase
+/// ends just after it, so it counted for neither phase. A breath now belongs to the phase that holds its middle, if it
+/// falls back within `fallGraceSeconds` of that phase's end, and needs 0.25 s above the threshold (was 0.3 s: his
+/// gentle breath out over a fan, BreathDetectFixtures.breathingFanCoachOff). The silent runs still find nothing.
 nonisolated struct BreathingActivityDetector: Sendable {
     typealias Point = MicBreathEnvelopeFollower.Point
 
     /// How much recent sound is kept in memory (as 50 ms numbers, never sound).
     static let keepSeconds = 10.0
-    /// How long the sound must stay above the threshold to count: 6 values of 50 ms. A breath lasts seconds;
-    /// a tap on the phone or a knock lasts one or two values.
-    static let sustainSeconds = 0.3
+    /// How long the sound must stay above the threshold to count: 5 values of 50 ms. A breath lasts seconds;
+    /// a tap on the phone or a knock lasts one or two values. Was 0.3 s until 2026-12-11 (revision 2): in Joel's 17:56
+    /// run (gentle breaths, a fan behind him, BreathDetectFixtures.breathingFanCoachOff) the breath out of Breathe out 1
+    /// was above the threshold for 0.25 s, so that phase was missed; none of the silent runs has a breath at 0.25 s.
+    static let sustainSeconds = 0.25
     static var sustainCount: Int { Int((sustainSeconds / MicBreathEnvelope.windowSeconds).rounded()) }
 
     /// Joel's iPhone 11 test, 2026-12-07: the sign lit with nobody breathing. The spike's 1.2x (+1.6 dB) is inside
@@ -341,14 +343,11 @@ nonisolated struct BreathingActivityDetector: Sendable {
     static let quietFloor: Float = 0.000_316
 
     let leadInSeconds: Double
-    /// How long before a window a breath that ends in it may have started (BreathingPlan.breathRiseLeadSeconds).
-    let riseLeadSeconds: Double
     private var leadIn: [Point] = []
     private var recent: [Point] = []
 
-    init(leadInSeconds: Double, riseLeadSeconds: Double = BreathingPlan.cueLeadSeconds) {
+    init(leadInSeconds: Double) {
         self.leadInSeconds = leadInSeconds
-        self.riseLeadSeconds = max(0, riseLeadSeconds)
     }
 
     /// Joel's iPhone 11 test of 175deb4, 2026-12-08: real breaths were missed, in some sessions all of them. People
@@ -397,45 +396,98 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// across it was not heard from its start.
     static var gapSeconds: Double { MicBreathEnvelope.windowSeconds * 1.5 }
 
-    /// The breaths that end inside `window`, as (rise, fall) times on the session clock. A breath is a run of values
-    /// above the threshold (`thresholdMultiple` times the quiet level, never less than `quietFloor`) that rose from a
-    /// value at or below it, no earlier than `riseLeadSeconds` before the window, with no gap, and fell back to it
-    /// inside the window, with at least `sustainCount` of its values inside the window (so a sound mostly in the
-    /// previous phase can't count here: a busier room's wander lit one more phase in 30 without this,
-    /// BreathingActivityDetectorTests.aBusierRoomRarelyLightsTheSign). Each breath belongs to the one window it ends in.
-    func breaths(in window: BreathingWindow) -> [BreathingWindow] {
+    /// How long after its phase ends a breath that belongs to it may still fall back (revision 2, 2026-12-11). Joel on
+    /// the iPhone 11: one slow, gentle breath that follows the cue lasts the whole phase and ends just after it; it
+    /// used to count for neither phase. One second covers a late start and the loudness line's own fall.
+    static let fallGraceSeconds = 1.0
+
+    /// Every whole breath in the kept values, as (rise, fall) times on the session clock. A breath is a run of at
+    /// least `sustainCount` values above the threshold (`thresholdMultiple` times the quiet level, never less than
+    /// `quietFloor`) that rose from a value at or below it and fell back to it, with no gap in between: a sound whose
+    /// start or end the coach's voice covered (values dropped) can't be told from the coach's own echo or from a noise
+    /// that runs on, and a hum that never falls is never a breath.
+    func breaths() -> [BreathingWindow] {
         guard let threshold else { return [] }
         var found: [BreathingWindow] = []
         var quietHeard = false          // a value at or below the threshold, so a rise from here is heard from its start
         var rise: Double?
-        var inside = 0                  // the rising run's values inside the window
+        var count = 0
         var previous: Double?
-        for point in recent where point.t >= window.start - riseLeadSeconds && point.t < window.end {
+        for point in recent {
             if let previous, point.t - previous > Self.gapSeconds {
                 quietHeard = false
                 rise = nil
-                inside = 0
+                count = 0
             }
             previous = point.t
             if point.envelope.isFinite && point.envelope > threshold {
                 guard quietHeard else { continue }                 // its start was not heard
                 if rise == nil { rise = point.t }
-                if point.t >= window.start { inside += 1 }
+                count += 1
             } else {
-                if let start = rise, inside >= Self.sustainCount, point.t >= window.start {
+                if let start = rise, count >= Self.sustainCount {
                     found.append(BreathingWindow(start: start, end: point.t))
                 }
                 rise = nil
-                inside = 0
+                count = 0
                 quietHeard = point.envelope.isFinite
             }
         }
         return found
     }
 
-    /// True when a breath (`breaths(in:)`) ended inside the window.
+    /// The breaths that belong to `window`: those whose middle is inside it, with at least `sustainCount` of their
+    /// values inside it, and that fell back no later than `fallGraceSeconds` after it. Each breath belongs to at most
+    /// one window, the one holding its middle (so a sound mostly in the previous phase can't count here; and a short
+    /// one across the turn needs its own 0.25 s inside: BreathingActivityDetectorTests.aBusierRoomRarelyLightsTheSign
+    /// lit one more stretch in 30 without it). Until 2026-12-11 (revision 2) a breath had to END inside the window, so
+    /// one slow breath that ran past the phase end counted for neither phase.
+    func breaths(in window: BreathingWindow) -> [BreathingWindow] {
+        breaths().filter { breath in
+            let middle = (breath.start + breath.end) / 2
+            guard middle >= window.start, middle < window.end,
+                  breath.end <= window.end + Self.fallGraceSeconds else { return false }
+            let inside = recent.filter { $0.t >= max(breath.start, window.start) && $0.t < min(breath.end, window.end) }
+            return inside.count >= Self.sustainCount
+        }
+    }
+
+    /// True when a breath (`breaths(in:)`) belongs to the window.
     func activityDetected(in window: BreathingWindow) -> Bool {
         !breaths(in: window).isEmpty
+    }
+
+    /// Whether `window` (already ended) can be judged at `t`: nothing still going could become a breath for it. A
+    /// sound that rose (heard from its start) before the window ended and has not fallen yet may still be one, until
+    /// `fallGraceSeconds` after the window.
+    func isSettled(_ window: BreathingWindow, at t: Double) -> Bool {
+        guard t >= window.end else { return false }
+        if t >= window.end + Self.fallGraceSeconds { return true }
+        guard let rise = openRise() else { return true }
+        return rise >= window.end
+    }
+
+    /// When the sound still above the threshold at the newest value rose (heard from its start); nil when there is
+    /// none.
+    private func openRise() -> Double? {
+        guard let threshold else { return nil }
+        var quietHeard = false
+        var rise: Double?
+        var previous: Double?
+        for point in recent {
+            if let previous, point.t - previous > Self.gapSeconds {
+                quietHeard = false
+                rise = nil
+            }
+            previous = point.t
+            if point.envelope.isFinite && point.envelope > threshold {
+                if quietHeard && rise == nil { rise = point.t }
+            } else {
+                rise = nil
+                quietHeard = point.envelope.isFinite
+            }
+        }
+        return rise
     }
 
     /// How much of a window must have been listened to for it to be judged. Joel's iPhone 11 run, 2026-12-10: the
@@ -460,11 +512,13 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// enough to be seen.
     static let holdSeconds = 1.0
 
-    /// The sign: true from the end of a breath (`breaths(in:)`) inside the window until `holdSeconds` later. A sound
-    /// still going may be noise (Joel, 2026-12-11: only breathing may light it), so the sign waits for the fall.
+    /// The sign: true from the end of a breath (`breaths()`) inside the window until `holdSeconds` later. A sound
+    /// still going may be noise (Joel, 2026-12-11: only breathing may light it), so the sign waits for the fall. Each
+    /// phase starts clear. Since revision 2 the breath may have started in the phase before (one slow breath that
+    /// runs past the cue): it ends here, so it lights here.
     func isActive(in window: BreathingWindow, at t: Double) -> Bool {
-        guard t.isFinite, let last = breaths(in: window).last(where: { $0.end <= t }) else { return false }
-        return last.end >= t - Self.holdSeconds
+        guard t.isFinite else { return false }
+        return breaths().contains { $0.end >= window.start && $0.end <= t && $0.end >= t - Self.holdSeconds }
     }
 }
 
@@ -570,6 +624,9 @@ nonisolated enum BreathingCopy {
 
     static let micToggleTitle = "Breathing activity detection"
     static let micToggleDetail = "Optional. Uses the microphone to show a small sign when it notices breathing. The timer is the same either way."
+    /// Where the phone goes for detection (Joel, 2026-12-11): near the face, never on the body. The iPhone's main
+    /// microphone is on its bottom edge. Shown under the detection switch while it is on.
+    static let micPlacement = "Keep your iPhone about 20 to 30 cm from your face, screen up, with its bottom edge toward you."
     static let explainerTitle = "Use the microphone?"
     static let explainerBody = "Jabe can listen for the sound of breathing and show a small sign when it notices breathing activity. The timer and the exercise stay the same either way.\n\nSound is processed on your iPhone only. It is never saved or sent. The microphone turns off when you pause or end."
     static let explainerContinue = "Continue"
@@ -613,7 +670,7 @@ nonisolated enum BreathingCopy {
         [title, intro, safety, ready, paused, finishedDetail, micToggleTitle, micToggleDetail, explainerTitle,
          explainerBody, explainerContinue, explainerNotNow, micOn, micTurnOff, detected, notDetected, deniedNotice,
          unavailableNotice, openSettings, soundToggleTitle, soundToggleDetail, airflowIn, airflowOut,
-         moodBeforeQuestion, moodAfterQuestion, moodHint, sessionEnded, notCounted]
+         moodBeforeQuestion, moodAfterQuestion, moodHint, sessionEnded, notCounted, micPlacement]
         + BreathingStreak.milestones.flatMap { [milestoneBadge($0), milestoneLine($0)] }
         + BreathingMoodChange.allCases.map(\.line)
     }
@@ -882,6 +939,26 @@ final class BreathingSessionModel: ObservableObject {
         BreathingAirflow(plan: plan, elapsed: elapsed, reduceMotion: reduceMotion)
     }
 
+    /// The session clock at a screen frame's `date` (revision 2, 2026-12-11). The tick moves `elapsed` ten times a
+    /// second, and each move was a 0.1 s straight-line slide, so the circle and the airflow line moved in visible
+    /// steps. The screen now draws them every frame from this, the same clock the cues come from. Paused, finished or
+    /// back at the setup screen it does not move.
+    func elapsed(at date: Date) -> Double {
+        guard status == .running else { return elapsed }
+        return min(clock.elapsed(at: date), plan.totalSeconds)
+    }
+
+    /// The circle's size at a screen frame (BreathingDisplay's ease, over each whole phase). 1 outside a session.
+    func circleScale(at date: Date, reduceMotion: Bool) -> Double {
+        guard status == .running || status == .paused else { return 1 }
+        return BreathingDisplay(plan: plan, elapsed: elapsed(at: date), reduceMotion: reduceMotion).circleScale
+    }
+
+    /// The airflow line at a screen frame.
+    func airflow(at date: Date, reduceMotion: Bool) -> BreathingAirflow {
+        BreathingAirflow(plan: plan, elapsed: elapsed(at: date), reduceMotion: reduceMotion)
+    }
+
     /// How full the 3D lungs in the figure are (BreathingLungs3D.swift). From the plan and the timer only.
     func lungsAir(reduceMotion: Bool) -> Double {
         BreathingFigureLungs.air(plan: plan, elapsed: elapsed, reduceMotion: reduceMotion)
@@ -897,6 +974,9 @@ final class BreathingSessionModel: ObservableObject {
     private var clock = BreathingClock()
     private var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
     private var lastCueCheck = -Double.infinity
+    /// The end of the last breath phase (Natural: 4 s stretch) already judged (revision 2: a phase waits for a breath
+    /// still going at its end, up to BreathingActivityDetector.fallGraceSeconds).
+    private var judgedThrough = BreathingPlan.leadInSeconds
     private var micOffset: Double?
     /// Session-clock time from which the microphone's values count (its start plus the warm-up); nil while off.
     private var micHeardFrom: Double?
@@ -1032,8 +1112,8 @@ final class BreathingSessionModel: ObservableObject {
         moodAfter = nil
         plan = BreathingPlan(pace: pace)
         clock = BreathingClock()
-        detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds,
-                                             riseLeadSeconds: plan.breathRiseLeadSeconds)
+        detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
+        judgedThrough = BreathingPlan.leadInSeconds
         lastCueCheck = -Double.infinity
         elapsed = 0
         activityDetected = false
@@ -1100,7 +1180,6 @@ final class BreathingSessionModel: ObservableObject {
         let t = min(clock.elapsed(at: now()), plan.totalSeconds)
         let due = plan.cues(after: lastCueCheck, through: t)
         lastCueCheck = t
-        let previous = elapsed
         elapsed = t
         // The sound follows the cues; it never changes them. Silent with the microphone on or no headphones.
         if !due.isEmpty, BreathingSound.shouldPlay(soundOn: soundOn, micAssistOn: micAssistOn,
@@ -1113,7 +1192,7 @@ final class BreathingSessionModel: ObservableObject {
         if let cue = due.last, coachVoiceActive {
             coachVoice.say(BreathingCoachScript.line(for: cue))
         }
-        countPhases(endedAfter: previous, through: t)
+        judgeEndedPhases(at: t)
         if t >= plan.totalSeconds {
             clock.pause(at: now())
             // Option A: with detection on, the session counts only if breathing was noticed in enough heard phases.
@@ -1137,7 +1216,6 @@ final class BreathingSessionModel: ObservableObject {
             status = .finished
             if counted && coachVoiceActive { coachVoice.say(BreathingCoachScript.closingLine) }
         } else {
-            judgePhase(endedAfter: previous, at: t)
             refreshActivity()
         }
         return due
@@ -1184,53 +1262,34 @@ final class BreathingSessionModel: ObservableObject {
         if activityDetected { breathNotDetected = false }
     }
 
-    /// When a Breathe in or Breathe out phase has just ended (it held `previous`, and `t` is past it), shows or
-    /// clears the not-detected message for it. Only phases the microphone heard from their start are judged, so a
-    /// Resume part-way through a phase never brings the message. Natural has no phases to judge. Reads only; it never
-    /// changes the timer.
-    /// Option A: every breath phase (Natural: 4 s stretch) that ended after `previous` and by `t` is counted if the
-    /// microphone heard it from its start with sound arriving, and counted again as breathing if activity was noticed
-    /// in it (the same test as the not-detected message). Reads only; it never changes the timer.
-    private func countPhases(endedAfter previous: Double, through t: Double) {
+    /// Judges every breath phase (Natural: 4 s stretch) that has ended and can be judged (Option A, 2026-12-08). A
+    /// phase the microphone heard from its start, at least half of it listened to, counts in `heardPhases`, and in
+    /// `phasesWithBreathing` when a breath belongs to it. For Standard and Slower it also shows or clears the "not
+    /// detected" message. A phase not heard leaves the message as it was. Reads only; it never changes the timer.
+    /// Revision 2 (2026-12-11): a phase whose breath is still going when it ends waits until the breath falls (at most
+    /// `fallGraceSeconds`), so the message no longer comes up while someone is still breathing in. At the end of the
+    /// session every phase left is judged at once.
+    private func judgeEndedPhases(at t: Double) {
         guard micActive, let heardFrom = micHeardFrom else { return }
-        var cursor = max(previous, BreathingPlan.leadInSeconds)
-        while let window = plan.detectionWindow(at: cursor), window.end <= t {
-            let heardNow = heardFrom <= window.start && detector.heard(in: window)
-            if heardNow {
+        let sessionOver = t >= plan.totalSeconds
+        while let window = plan.detectionWindow(at: judgedThrough), window.end <= t {
+            guard sessionOver || detector.isSettled(window, at: t) else { return }
+            let heard = heardFrom <= window.start && detector.heard(in: window)
+            let detected = detector.activityDetected(in: window)
+            if heard {
                 heardPhases += 1
-                if detector.activityDetected(in: window) { phasesWithBreathing += 1 }
+                if detected { phasesWithBreathing += 1 }
+                if plan.pace.phaseSeconds != nil { breathNotDetected = !detected }
             }
             #if DEBUG
             detectRecorder?.write(BreathingDetectLog.phaseRow(
                 kind: "phase", phase: plan.phase(at: window.start).label, windowStart: window.start,
-                windowEnd: window.end, heard: heardNow, detected: detector.activityDetected(in: window),
-                notDetectedMessage: nil, heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
+                windowEnd: window.end, heard: heard, detected: detected,
+                notDetectedMessage: plan.pace.phaseSeconds != nil ? breathNotDetected : nil,
+                heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
             #endif
-            cursor = window.end
+            judgedThrough = window.end
         }
-    }
-
-    private func judgePhase(endedAfter previous: Double, at t: Double) {
-        guard micActive, plan.pace.phaseSeconds != nil,
-              let window = plan.detectionWindow(at: previous), t >= window.end,
-              let heardFrom = micHeardFrom, heardFrom <= window.start else { return }
-        // Only a phase that was mostly listened to is judged; one the coach's voice covered stays as it was.
-        guard detector.heard(in: window) else {
-            #if DEBUG
-            detectRecorder?.write(BreathingDetectLog.phaseRow(
-                kind: "judge", phase: plan.phase(at: window.start).label, windowStart: window.start,
-                windowEnd: window.end, heard: false, detected: detector.activityDetected(in: window),
-                notDetectedMessage: breathNotDetected, heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
-            #endif
-            return
-        }
-        breathNotDetected = !detector.activityDetected(in: window)
-        #if DEBUG
-        detectRecorder?.write(BreathingDetectLog.phaseRow(
-            kind: "judge", phase: plan.phase(at: window.start).label, windowStart: window.start,
-            windowEnd: window.end, heard: true, detected: !breathNotDetected,
-            notDetectedMessage: breathNotDetected, heardPhases: heardPhases, phasesWithBreathing: phasesWithBreathing))
-        #endif
     }
 
     private func startMic() {

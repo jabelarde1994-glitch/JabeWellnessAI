@@ -1933,7 +1933,7 @@ struct BreathingActivityDetectorTests {
     }
 
     @Test func continuousBreathingIsActivityInEveryNaturalStretch() {
-        var detector = BreathingActivityDetector(leadInSeconds: 3, riseLeadSeconds: BreathingPlan(pace: .natural).breathRiseLeadSeconds)
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
         let dips = [(6.0, 6.2), (9.0, 9.2)]
         for p in Self.points(from: 0, to: 11, riseAt: 4) {
             detector.add(dips.contains { p.t >= $0.0 - 1e-9 && p.t < $0.1 - 1e-9 } ? Self.point(p.t, 0.01) : p)
@@ -1989,8 +1989,7 @@ struct BreathingActivityDetectorTests {
         var follower = MicBreathEnvelopeFollower(sampleRate: RoomNoise.sampleRate)
         // The model skips the microphone's first 0.25 s (BreathingSessionModel.micWarmupSeconds); so do we.
         let points = follower.add(samples, startingAt: 0).filter { $0.t >= 0.25 }
-        var detector = BreathingActivityDetector(leadInSeconds: 3,
-                                                 riseLeadSeconds: BreathingPlan(pace: pace).breathRiseLeadSeconds)
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
         var next = 0
         var lit = 0
         for window in windows(for: pace) {
@@ -2087,11 +2086,12 @@ struct BreathingActivityDetectorTests {
         }
     }
 
-    /// Breathing only: the spike keeps its own 1.2x rule for timing breaths (MicBreathOnset).
+    /// Breathing only: the spike keeps its own 1.2x rule for timing breaths (MicBreathOnset). The breath needs 0.25 s
+    /// above the threshold since revision 2 (2026-12-11, Joel's 17:56 run; was 0.3 s).
     @Test func breathingUsesTwiceTheQuietLevelAndTheSpikeKeepsItsOwnRule() {
         #expect(BreathingActivityDetector.thresholdMultiple == 2)
         #expect(MicBreathOnset.thresholdMultiple == 1.2)
-        #expect(BreathingActivityDetector.sustainSeconds == 0.3)
+        #expect(BreathingActivityDetector.sustainSeconds == 0.25)
         #expect(BreathingActivityDetector.quietFloor == 0.000_316)
     }
 
@@ -3700,12 +3700,13 @@ struct BreathDetectFixtureTests {
 
     /// The whole run through the session model (Standard, detection on), the clock moved to each value's time. The
     /// coach's speech is already applied: values it covered are not delivered. Returns the times the sign was lit.
-    static func run(_ rows: [Row], defaults: UserDefaults) -> (model: BreathingSessionModel, lit: [Double]) {
+    static func run(_ rows: [Row], pace: BreathingPace = .standard,
+                    defaults: UserDefaults) -> (model: BreathingSessionModel, lit: [Double]) {
         let now = FakeBreathingNow()
         let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
                                           route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
                                           coachVoice: FakeBreathingCoachVoice(), defaults: defaults, now: { now.date })
-        model.pace = .standard
+        model.pace = pace
         model.setMicAssist(true)
         model.start()
         var clock = 0.0
@@ -3762,6 +3763,75 @@ struct BreathDetectFixtureTests {
         #expect(BreathingStreak.load(from: defaults).current == 0, "nothing saved")
         #expect(model.newBadge == nil)
         #expect(lit.isEmpty, "the sign lit at \(lit)")
+    }
+
+    // MARK: The three later runs (08:23-08:24, revision 2)
+
+    /// Every phase (Natural: 4 s stretch) that ended by the last value, each judged once its sound has arrived and
+    /// the `fallGraceSeconds` after it, as the app does. Values the coach covered never reach the detector.
+    static func judge(_ rows: [Row], pace: BreathingPace) -> [(heard: Bool, detected: Bool)] {
+        let plan = BreathingPlan(pace: pace)
+        let last = rows.last?.t ?? 0
+        var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
+        var next = 0
+        var judged: [(heard: Bool, detected: Bool)] = []
+        var t = BreathingPlan.leadInSeconds
+        while let window = plan.detectionWindow(at: t), window.end <= last + 0.05 {
+            let through = window.end + BreathingActivityDetector.fallGraceSeconds
+            while next < rows.count, rows[next].t < through {
+                let row = rows[next]
+                if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope)) }
+                next += 1
+            }
+            judged.append((detector.heard(in: window), detector.activityDetected(in: window)))
+            t = window.end
+        }
+        return judged
+    }
+
+    /// Joel NOT breathing (fan on, Standard; and Slower): the slow-breath fix (revision 2) finds nothing in them, the
+    /// sessions do not count, and the sign never lights.
+    @Test func theSilentRunsStillHaveNoBreathingAfterTheSlowBreathFix() {
+        let fan = Self.judge(BreathDetectFixtures.silentFanStandard, pace: .standard)
+        #expect(fan.map(\.heard) == [false, false, true, true])
+        #expect(fan.map(\.detected) == [false, false, false, false], "\(fan.map(\.detected))")
+        let slower = Self.judge(BreathDetectFixtures.silentSlower, pace: .slower)
+        #expect(slower.map(\.heard) == [false, true])
+        #expect(slower.map(\.detected) == [false, false], "\(slower.map(\.detected))")
+        for (rows, pace) in [(BreathDetectFixtures.silentFanStandard, BreathingPace.standard),
+                             (BreathDetectFixtures.silentSlower, .slower)] {
+            let defaults = Self.defaults()
+            let (model, lit) = Self.run(rows, pace: pace, defaults: defaults)
+            #expect(model.status == .finished, "\(pace)")
+            #expect(model.phasesWithBreathing == 0, "\(pace)")
+            #expect(!model.sessionCounted, "\(pace)")
+            #expect(BreathingStreak.load(from: defaults).current == 0, "\(pace): nothing saved")
+            #expect(lit.isEmpty, "\(pace): the sign lit at \(lit)")
+        }
+    }
+
+    /// Joel's 17:56 run (revision 2): single gentle breaths with long pauses, a fan on behind him, coach off. On the
+    /// phone Breathe out 1 had no breath: its breaths were 0.25 s and 0.2 s above the threshold (peaks 3.4x and 2.6x
+    /// the quiet level). The breath now needs 0.25 s above it (was 0.3 s), so every phase has breathing; the silent
+    /// runs above stay at zero.
+    @Test func gentleBreathsOverAFanAreFoundInEveryPhase() {
+        let judged = Self.judge(BreathDetectFixtures.breathingFanCoachOff, pace: .standard)
+        #expect(judged.map(\.heard) == [true, true, true, true])
+        #expect(judged.map(\.detected) == [true, true, true, true], "\(judged.map(\.detected))")
+        let defaults = Self.defaults()
+        let (model, lit) = Self.run(BreathDetectFixtures.breathingFanCoachOff, pace: .standard, defaults: defaults)
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 4)
+        #expect(model.sessionCounted)
+        #expect(!lit.isEmpty)
+        #expect(BreathingActivityDetector.sustainSeconds == 0.25)
+    }
+
+    /// Joel breathing, Natural: breathing in at least 9 of the 10 judged stretches, as on the phone.
+    @Test func theNaturalBreathingRunStillFindsBreathingInNineOfTenStretches() {
+        let judged = Self.judge(BreathDetectFixtures.naturalBreathing, pace: .natural).filter(\.heard)
+        #expect(judged.count == 10)
+        #expect(judged.filter(\.detected).count >= 9, "\(judged.filter(\.detected).count) of \(judged.count)")
     }
 
     /// The breathing run, end to end: it counts, the streak is saved, and the sign lit.
@@ -3822,12 +3892,47 @@ struct BreathShapeTests {
         #expect(!detector.isActive(in: Self.breatheIn, at: 5 + BreathingActivityDetector.holdSeconds + 0.1))
     }
 
-    /// A sound still going when the phase ends is not a breath for it, nor for the next phase, which did not hear
-    /// it start.
-    @Test func aSoundStillGoingWhenThePhaseEndsIsNotABreath() {
-        let detector = Self.detector(to: 12, loud: [(4.5, 7.5)])
-        #expect(!detector.activityDetected(in: Self.breatheIn))
+    /// Changed 2026-12-11 (revision 2, Joel on the iPhone 11: one slow, gentle breath was never noticed). This test
+    /// used to say a sound still going when its phase ends is not a breath for either phase. But one slow breath that
+    /// follows the cue lasts the whole phase and ends just after it, so it was lost both ways. Now a breath belongs to
+    /// the phase that holds its middle, as long as it falls back within `fallGraceSeconds` (1 s) of that phase's end.
+    /// What stays out: a sound that has not fallen by then, and one that never falls (the 0230 run's noise, a hum).
+    @Test func aSoundThatHasNotFallenWithinASecondOfItsPhaseIsNotABreath() {
+        // 4.5 s to 7.5 s: its middle (6.0 s) is in Breathe out, and it falls inside Breathe out: a breath there.
+        let crossing = Self.detector(to: 12, loud: [(4.5, 7.5)])
+        #expect(!crossing.activityDetected(in: Self.breatheIn))
+        #expect(crossing.activityDetected(in: Self.breatheOut))
+        // 4.5 s to 7.2 s: its middle (5.85 s) is in Breathe in, which ended at 6 s, but it was still going at 7 s.
+        let tooLate = Self.detector(to: 12, loud: [(4.5, 7.2)])
+        #expect(!tooLate.activityDetected(in: Self.breatheIn))
+        #expect(!tooLate.activityDetected(in: Self.breatheOut))
+        // From 4.5 s on and never falling: nothing, in any phase.
+        let never = Self.detector(to: 12, loud: [(4.5, 12)])
+        #expect(!never.activityDetected(in: Self.breatheIn))
+        #expect(!never.activityDetected(in: Self.breatheOut))
+        #expect(BreathingActivityDetector.fallGraceSeconds == 1)
+    }
+
+    /// Joel, 2026-12-11 (iPhone 11): a single gentle breath in, then a long pause, was not noticed. Following the
+    /// "Breathe in" cue, it runs the whole phase and ends just after it (here 3.2 s to 6.4 s). It is a breath for
+    /// Breathe in (it holds its middle), and only for Breathe in.
+    @Test func aSingleSlowBreathThatEndsJustAfterItsPhaseCountsForThatPhase() {
+        let detector = Self.detector(to: 12, loud: [(3.2, 6.4)])
+        #expect(detector.activityDetected(in: Self.breatheIn))
         #expect(!detector.activityDetected(in: Self.breatheOut))
+        // A slow breath out on the cue (5.7 s) that ends just after Breathe out (9.3 s): Breathe out only.
+        let out = Self.detector(to: 15, loud: [(5.7, 9.3)])
+        #expect(!out.activityDetected(in: Self.breatheIn))
+        #expect(out.activityDetected(in: Self.breatheOut))
+        #expect(!out.activityDetected(in: BreathingWindow(start: 9, end: 12)))
+    }
+
+    /// The sign lights when that slow breath ends, even though the next phase has begun (it used to stay off).
+    @Test func theSignLightsWhenASlowBreathEndsInTheNextPhase() {
+        let detector = Self.detector(to: 12, loud: [(3.2, 6.4)])
+        #expect(!detector.isActive(in: Self.breatheIn, at: 5.9))                  // still going: not yet
+        #expect(detector.isActive(in: Self.breatheOut, at: 6.45))                 // it ended at 6.4 s
+        #expect(!detector.isActive(in: Self.breatheOut, at: 6.4 + BreathingActivityDetector.holdSeconds + 0.1))
     }
 
     /// The coach's voice covered the start (those values never reach the detector): what follows can't be told from
@@ -3845,6 +3950,118 @@ struct BreathShapeTests {
         let detector = Self.detector(to: 12, loud: [(5.6, 7)])
         #expect(!detector.activityDetected(in: Self.breatheIn))
         #expect(detector.activityDetected(in: Self.breatheOut))
+    }
+}
+
+// MARK: - Paced Breathing fixes, revision 2 (Joel, 2026-12-11)
+
+@MainActor
+struct BreathingRevisionTwoTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+
+    static func model(_ now: FakeBreathingNow, mic: Bool = true) -> BreathingSessionModel {
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: FakeBreathingCoachVoice(),
+                                          defaults: BreathingCompletionTests.defaults(), now: { now.date })
+        model.pace = .standard
+        model.setMicAssist(mic)
+        return model
+    }
+
+    /// Joel's device test: Standard, coach off, one gentle breath in that follows the cue for the whole phase (3.2 s
+    /// to 6.4 s), then a long pause; the same again from 9.2 s. Before: no phase had breathing, the "not detected"
+    /// message came up at 6 s while he was still breathing in, the sign never lit, and the session did not count.
+    @Test func aSingleSlowBreathWithALongPauseCountsAndIsNotCalledMissingWhileItIsStillGoing() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(3.2, 0.01)                                     // quiet lead-in, into Breathe in 1
+        feed(2.9, 0.05)                                     // breathing in, to 6.1 s: Breathe out has begun
+        #expect(model.phase == .breatheOut(1))
+        #expect(!model.breathNotDetected, "the message must not show while the breath is still going")
+        feed(0.3, 0.05)                                     // to 6.4 s
+        feed(0.1, 0.01)                                     // the breath ends
+        #expect(model.activityDetected, "the sign lights when the slow breath ends")
+        #expect(model.phasesWithBreathing == 1)
+        feed(2.7, 0.01)                                     // a long pause: Breathe out 1 has nothing
+        #expect(model.phase == .breatheIn(2))
+        #expect(model.breathNotDetected)
+        feed(3.2, 0.05)                                     // 9.2 s to 12.4 s, the second slow breath in
+        feed(2.7, 0.01)
+        while model.status == .running { feed(0.05, 0.01) }
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 2)
+        #expect(model.sessionCounted)
+        #expect(model.finishTitle == "Well done")
+    }
+
+    /// A phase waiting for a breath to end is judged once it ends, or 1 s after the phase at the latest (a sound that
+    /// never stops is not a breath), and never later than the end of the session.
+    @Test func aPhaseWaitingForABreathIsJudgedWithinASecondOrAtTheEnd() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(3.2, 0.01)
+        feed(4.0, 0.05)                                     // a sound from 3.2 s that does not stop by 7 s
+        #expect(model.heardPhases == 1)
+        #expect(model.phasesWithBreathing == 0)
+        #expect(model.breathNotDetected)
+        while model.status == .running { feed(0.05, 0.05) } // and never stops: nothing counts
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 0)
+        #expect(!model.sessionCounted)
+    }
+
+    /// The circle: the screen draws it every frame from the session clock, not from the last 10 Hz tick, so it
+    /// grows and shrinks smoothly over each whole phase. Same clock as the cues; Reduce Motion keeps it still.
+    @Test func theCircleFollowsTheClockBetweenTicks() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now, mic: false)
+        model.start()
+        now.advance(4.0); _ = model.tick()
+        let atTick = model.circleScale(at: now.date, reduceMotion: false)
+        // 1e-6: the fake clock's dates are far from zero, so a Date difference is only good to about 1e-8 s.
+        #expect(abs(atTick - BreathingDisplay(plan: model.plan, elapsed: 4.0, reduceMotion: false).circleScale) < 1e-6)
+        now.advance(0.05)                                   // a frame later, before the next tick
+        let between = model.circleScale(at: now.date, reduceMotion: false)
+        #expect(abs(between - BreathingDisplay(plan: model.plan, elapsed: 4.05, reduceMotion: false).circleScale) < 1e-6)
+        #expect(between > atTick)
+        #expect(model.circleScale(at: now.date, reduceMotion: true) == 1)
+        model.pause()                                       // paused: it stays where it is
+        let paused = model.circleScale(at: now.date, reduceMotion: false)
+        now.advance(2)
+        #expect(model.circleScale(at: now.date, reduceMotion: false) == paused)
+        model.end()
+        #expect(model.circleScale(at: now.date, reduceMotion: false) == 1)
+    }
+
+    /// The airflow line over the figure follows the same clock every frame (it used to step at 10 Hz too).
+    @Test func theAirflowFollowsTheClockBetweenTicks() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now, mic: false)
+        model.start()
+        now.advance(4.0); _ = model.tick()
+        now.advance(0.05)
+        let frame = model.airflow(at: now.date, reduceMotion: false)
+        let expected = BreathingAirflow(plan: model.plan, elapsed: 4.05, reduceMotion: false)
+        #expect(frame.phase == expected.phase)
+        #expect(abs(frame.progress - expected.progress) < 1e-6)
+        #expect(abs(frame.trimEnd - expected.trimEnd) < 1e-6)
+        #expect(frame.progress > model.airflow(reduceMotion: false).progress)
+    }
+
+    /// Joel, 2026-12-11: the phone goes 20 to 30 cm from the face, screen up, its microphone toward him; never on
+    /// the chest. The line says so, and keeps to the Breathing wording rules (BreathingCopy.all is checked there).
+    @Test func thePlacementLineSaysNearTheFaceNotOnTheBody() {
+        #expect(BreathingCopy.all.contains(BreathingCopy.micPlacement))
+        #expect(BreathingCopy.micPlacement.contains("20 to 30 cm from your face"))
+        #expect(BreathingCopy.micPlacement.contains("screen up"))
+        for word in ["chest", "body", "stomach", "belly"] {
+            #expect(!BreathingCopy.micPlacement.lowercased().contains(word))
+        }
     }
 }
 

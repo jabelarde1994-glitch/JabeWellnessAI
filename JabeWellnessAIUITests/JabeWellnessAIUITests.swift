@@ -537,6 +537,11 @@ final class JabeWellnessAIUITests: XCTestCase {
             let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
             if allow.waitForExistence(timeout: 5) { allow.tap() }
         }
+        // Joel, 2026-12-11 (revision 2): with detection on, the line says where the phone goes.
+        let placement = app.descendants(matching: .any)["breathingMicPlacement"]
+        XCTAssertTrue(placement.waitForExistence(timeout: 5), "The placement line shows while detection is on")
+        XCTAssertTrue(placement.label.contains("20 to 30 cm from your face"), "Got \(placement.label)")
+        attach(app, "placement-0-detection-on")
         app.swipeDown()
         app.buttons["breathingStart"].tap()
         // Joel, 2026-12-11: the session that did not count says so in a pop-up first.

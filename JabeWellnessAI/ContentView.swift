@@ -2761,6 +2761,7 @@ struct BreathingExerciseView: View {
                     // (BreathingLungs3D.swift) sit on top and follow the cue timer; Natural has no in and out to show.
                     if inSession {
                         BreathingAirflowPanel(airflow: model.airflow(reduceMotion: reduceMotion), reduceMotion: reduceMotion,
+                                              airflowAt: { model.airflow(at: $0, reduceMotion: reduceMotion) },
                                               lungsAir: model.lungsAir(reduceMotion: reduceMotion),
                                               paused: model.status == .paused,
                                               pace: model.plan.pace,
@@ -2815,15 +2816,23 @@ struct BreathingExerciseView: View {
                    : model.status == .setup ? "circle"
                    : uncounted ? "stop.circle" : display.symbol
         return ZStack {
-            Circle()
-                .fill(LinearGradient(colors: [.teal.opacity(0.25), .blue.opacity(0.25)],
-                                     startPoint: .top, endPoint: .bottom))
-                .frame(width: 190, height: 190)
-                .scaleEffect(showing ? display.circleScale : 1)
-            Circle()
-                .stroke(Color.teal.opacity(0.5), lineWidth: 2)
-                .frame(width: 190, height: 190)
-                .scaleEffect(showing ? display.circleScale : 1)
+            // Revision 2 (2026-12-11): drawn every frame from the session clock (model.circleScale(at:)), so each
+            // breath grows or shrinks in one smooth movement over its whole phase. It used to follow the 10 Hz tick
+            // with 0.1 s straight-line slides and moved in steps. Paused or under Reduce Motion it stays still.
+            TimelineView(.animation(paused: model.status != .running || reduceMotion)) { context in
+                let scale = showing ? model.circleScale(at: context.date, reduceMotion: reduceMotion) : 1
+                ZStack {
+                    Circle()
+                        .fill(LinearGradient(colors: [.teal.opacity(0.25), .blue.opacity(0.25)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: 190, height: 190)
+                        .scaleEffect(scale)
+                    Circle()
+                        .stroke(Color.teal.opacity(0.5), lineWidth: 2)
+                        .frame(width: 190, height: 190)
+                        .scaleEffect(scale)
+                }
+            }
             VStack(spacing: 6) {
                 Image(systemName: symbol).font(.title2).foregroundColor(.teal)
                 Text(label).font(.title2).fontWeight(.semibold).multilineTextAlignment(.center)
@@ -2839,7 +2848,6 @@ struct BreathingExerciseView: View {
             }
         }
         .frame(width: 290, height: 290)
-        .animation(reduceMotion ? nil : .linear(duration: 0.1), value: display.circleScale)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Breathing")
         .accessibilityValue(model.status == .running ? display.accessibilityValue : label)
@@ -3068,6 +3076,15 @@ struct BreathingExerciseView: View {
             }
             .tint(.teal)
             .accessibilityIdentifier("breathingMicToggle")
+
+            // Joel, 2026-12-11: where the phone goes for detection (near the face, never on the body).
+            if model.micAssistOn {
+                Label(BreathingCopy.micPlacement, systemImage: "iphone")
+                    .font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("breathingMicPlacement")
+            }
 
             if BreathingSound.optionVisible {
                 Toggle(isOn: $model.soundOn) {
