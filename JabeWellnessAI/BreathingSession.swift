@@ -325,6 +325,10 @@ nonisolated struct BreathingDisplay: Equatable, Sendable {
 /// ends just after it, so it counted for neither phase. A breath now belongs to the phase that holds its middle, if it
 /// falls back within `fallGraceSeconds` of that phase's end, and needs 0.25 s above the threshold (was 0.3 s: his
 /// gentle breath out over a fan, BreathDetectFixtures.breathingFanCoachOff). The silent runs still find nothing.
+///
+/// Revision 4 (2026-12-11, Joel's 22:40 runs, breathing in every phase): a breath in that runs straight into the
+/// breath out is one sound; it now counts for both phases when each holds enough of it (`sharedPhaseShare`). The level
+/// and the rise-and-fall shape are unchanged, so nothing new can count in a silent room.
 nonisolated struct BreathingActivityDetector: Sendable {
     typealias Point = MicBreathEnvelopeFollower.Point
 
@@ -407,6 +411,14 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// used to count for neither phase. One second covers a late start and the loudness line's own fall.
     static let fallGraceSeconds = 1.0
 
+    /// Revision 4 (Joel's 22:40 runs on the iPhone 11, build 52ceb45, breathing in every phase): a breath in that runs
+    /// straight into the breath out, with no quiet between, is one sound to the detector, so it counted only for the
+    /// phase holding its middle and the other phase was missed (3 of 4 twice). Such a sound also counts for the
+    /// neighbouring phase when at least this share of that phase lies inside it (1 s of a 3 s phase), and only for
+    /// the neighbour holding more of it: one sound counts for at most two phases. A short spill past the turn (a slow
+    /// breath ending just after its phase) stays under it and counts once.
+    static let sharedPhaseShare = 1.0 / 3.0
+
     /// Every whole breath in the kept values, as (rise, fall) times on the session clock. A breath is a run of at
     /// least `sustainCount` values above the threshold (`thresholdMultiple` times the quiet level, never less than
     /// `quietFloor`) that rose from a value at or below it and fell back to it, with no gap in between: a sound whose
@@ -442,20 +454,39 @@ nonisolated struct BreathingActivityDetector: Sendable {
         return found
     }
 
-    /// The breaths that belong to `window`: those whose middle is inside it, with at least `sustainCount` of their
-    /// values inside it, and that fell back no later than `fallGraceSeconds` after it. Each breath belongs to at most
-    /// one window, the one holding its middle (so a sound mostly in the previous phase can't count here; and a short
-    /// one across the turn needs its own 0.25 s inside: BreathingActivityDetectorTests.aBusierRoomRarelyLightsTheSign
-    /// lit one more stretch in 30 without it). Until 2026-12-11 (revision 2) a breath had to END inside the window, so
-    /// one slow breath that ran past the phase end counted for neither phase.
+    /// The breaths that belong to `window`. A breath belongs to the phase holding its middle, if it has at least
+    /// `sustainCount` of its values inside that phase and fell back no later than `fallGraceSeconds` after it (so a sound
+    /// mostly in the previous phase can't count there; and a short one across the turn needs its own 0.25 s inside:
+    /// BreathingActivityDetectorTests.aBusierRoomRarelyLightsTheSign lit one more stretch in 30 without it). Until
+    /// 2026-12-11 (revision 2) a breath had to END inside the window, so one slow breath that ran past the phase end
+    /// counted for neither phase. Since revision 4 it also belongs to ONE neighbouring phase, the one holding more of it,
+    /// if at least `sharedPhaseShare` of that phase lies inside it: a breath in straight into the breath out. Phases
+    /// are the same length, back to back, so the neighbours are `window` moved by its own length.
     func breaths(in window: BreathingWindow) -> [BreathingWindow] {
-        breaths().filter { breath in
-            let middle = (breath.start + breath.end) / 2
-            guard middle >= window.start, middle < window.end,
-                  breath.end <= window.end + Self.fallGraceSeconds else { return false }
-            let inside = recent.filter { $0.t >= max(breath.start, window.start) && $0.t < min(breath.end, window.end) }
-            return inside.count >= Self.sustainCount
+        let length = window.end - window.start
+        guard length.isFinite, length > 0 else { return [] }
+        func shifted(_ steps: Double) -> BreathingWindow {
+            BreathingWindow(start: window.start + steps * length, end: window.end + steps * length)
         }
+        return breaths().filter { breath in
+            let middle = (breath.start + breath.end) / 2
+            let steps = ((middle - window.start) / length).rounded(.down)  // 0: its middle is in this window
+            guard steps.isFinite, abs(steps) <= 1 else { return false }
+            let home = shifted(steps)
+            guard breath.end <= home.end + Self.fallGraceSeconds,
+                  valueCount(of: breath, in: home) >= Self.sustainCount else { return false }
+            if steps == 0 { return true }
+            let mine = valueCount(of: breath, in: window)
+            let rival = valueCount(of: breath, in: shifted(2 * steps))     // home's other neighbour
+            return Double(mine) * MicBreathEnvelope.windowSeconds >= length * Self.sharedPhaseShare && mine >= rival
+        }
+    }
+
+    /// How many kept values of `breath` are inside `window`.
+    private func valueCount(of breath: BreathingWindow, in window: BreathingWindow) -> Int {
+        let from = max(breath.start, window.start), to = min(breath.end, window.end)
+        guard from < to else { return 0 }
+        return recent.filter { $0.t >= from && $0.t < to }.count
     }
 
     /// True when a breath (`breaths(in:)`) belongs to the window.
@@ -465,12 +496,19 @@ nonisolated struct BreathingActivityDetector: Sendable {
 
     /// Whether `window` (already ended) can be judged at `t`: nothing still going could become a breath for it. A
     /// sound that rose (heard from its start) before the window ended and has not fallen yet may still be one, until
-    /// `fallGraceSeconds` after the window.
+    /// `fallGraceSeconds` after the window; or, if at least `sharedPhaseShare` of the window is inside it (a breath in
+    /// running straight into the breath out, revision 4), until the NEXT phase is over plus `fallGraceSeconds`. A
+    /// window that already has a breath is settled: nothing can take it away.
     func isSettled(_ window: BreathingWindow, at t: Double) -> Bool {
         guard t >= window.end else { return false }
-        if t >= window.end + Self.fallGraceSeconds { return true }
-        guard let rise = openRise() else { return true }
-        return rise >= window.end
+        let length = window.end - window.start
+        if t >= window.end + length + Self.fallGraceSeconds { return true }
+        if activityDetected(in: window) { return true }
+        guard let rise = openRise(), rise < window.end else { return true }
+        let inside = Double(valueCount(of: BreathingWindow(start: rise, end: t), in: window))
+            * MicBreathEnvelope.windowSeconds
+        if inside >= length * Self.sharedPhaseShare { return false }
+        return t >= window.end + Self.fallGraceSeconds
     }
 
     /// When the sound still above the threshold at the newest value rose (heard from its start); nil when there is

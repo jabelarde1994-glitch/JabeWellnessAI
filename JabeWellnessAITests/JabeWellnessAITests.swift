@@ -3777,9 +3777,11 @@ struct BreathDetectFixtureTests {
         var judged: [(heard: Bool, detected: Bool)] = []
         var t = BreathingPlan.leadInSeconds
         while let window = plan.detectionWindow(at: t), window.end <= last + 0.05 {
-            let through = window.end + BreathingActivityDetector.fallGraceSeconds
-            while next < rows.count, rows[next].t < through {
+            // As the app does: add values until the phase is settled (a sound still going may yet count for it) or
+            // the session is over.
+            while next < rows.count {
                 let row = rows[next]
+                if row.t >= window.end, detector.isSettled(window, at: row.t) || row.t >= plan.totalSeconds { break }
                 if !row.coachIgnored { detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope)) }
                 next += 1
             }
@@ -3807,6 +3809,31 @@ struct BreathDetectFixtureTests {
             #expect(!model.sessionCounted, "\(pace)")
             #expect(BreathingStreak.load(from: defaults).current == 0, "\(pace): nothing saved")
             #expect(lit.isEmpty, "\(pace): the sign lit at \(lit)")
+        }
+    }
+
+    /// Joel's three 22:40-22:41 runs (build 52ceb45, Standard, breathing in EVERY phase). On the phone: 3, 3 and 2 of
+    /// 4. Revision 4: a breath that runs straight into the next one now counts for both phases, so the first run is 4
+    /// of 4 and the second finds its Breathe in 1. The second's last breath out fell back 0.05 s AFTER the session
+    /// ended; the phone counted it only because one more value arrived before its last 10 Hz tick, and here it is
+    /// not counted (the last phase has no 1 s allowance: log, decision 12). The third stays 2 of 4 and still counts:
+    /// its breaths out stayed under a quiet level learned while he was breathing during "Get comfortable" (decision 11).
+    @Test func joelsEveryPhaseRunsAreFoundInEveryPhaseWhereTheSoundAllowsIt() {
+        let expected: [([Row], [Bool], Int)] = [
+            (BreathDetectFixtures.everyPhaseBreathedOutOneMissed, [true, true, true, true], 4),
+            (BreathDetectFixtures.everyPhaseBreathedInOneMissed, [true, true, true, false], 3),
+            (BreathDetectFixtures.everyPhaseBreathedQuietOuts, [true, false, true, false], 2),
+        ]
+        for (index, (rows, detected, count)) in expected.enumerated() {
+            let judged = Self.judge(rows, pace: .standard)
+            #expect(judged.map(\.heard) == [true, true, true, true], "run \(index)")
+            #expect(judged.map(\.detected) == detected, "run \(index): \(judged.map(\.detected))")
+            let defaults = Self.defaults()
+            let (model, lit) = Self.run(rows, pace: .standard, defaults: defaults)
+            #expect(model.status == .finished, "run \(index)")
+            #expect(model.phasesWithBreathing == count, "run \(index): \(model.phasesWithBreathing)")
+            #expect(model.sessionCounted, "run \(index)")
+            #expect(!lit.isEmpty, "run \(index)")
         }
     }
 
@@ -3907,9 +3934,10 @@ struct BreathShapeTests {
     /// the phase that holds its middle, as long as it falls back within `fallGraceSeconds` (1 s) of that phase's end.
     /// What stays out: a sound that has not fallen by then, and one that never falls (the 0230 run's noise, a hum).
     @Test func aSoundThatHasNotFallenWithinASecondOfItsPhaseIsNotABreath() {
-        // 4.5 s to 7.5 s: its middle (6.0 s) is in Breathe out, and it falls inside Breathe out: a breath there.
+        // 4.5 s to 7.5 s: its middle (6.0 s) is in Breathe out, and it falls inside Breathe out: a breath there. Since
+        // revision 4 it also counts for Breathe in, which holds 1.5 s of it (a breath in straight into the breath out).
         let crossing = Self.detector(to: 12, loud: [(4.5, 7.5)])
-        #expect(!crossing.activityDetected(in: Self.breatheIn))
+        #expect(crossing.activityDetected(in: Self.breatheIn))
         #expect(crossing.activityDetected(in: Self.breatheOut))
         // 4.5 s to 7.2 s: its middle (5.85 s) is in Breathe in, which ended at 6 s, but it was still going at 7 s.
         let tooLate = Self.detector(to: 12, loud: [(4.5, 7.2)])
@@ -3934,6 +3962,47 @@ struct BreathShapeTests {
         #expect(!out.activityDetected(in: Self.breatheIn))
         #expect(out.activityDetected(in: Self.breatheOut))
         #expect(!out.activityDetected(in: BreathingWindow(start: 9, end: 12)))
+    }
+
+    /// Joel's 22:40 runs (build 52ceb45, breathing in every phase): a breath in that runs straight into the breath out,
+    /// with no quiet between, is ONE sound to the detector (here 3.9 s to 8.0 s). It counted only for the phase holding
+    /// its middle, so Breathe in was missed. Revision 4: it also counts for the neighbouring phase when at least a third
+    /// of that phase (`sharedPhaseShare`, 1 s here) lies inside it. Never for a third phase. (The detector keeps 10 s,
+    /// so these stop at 12 s to keep the rise.)
+    @Test func aBreathInThatRunsStraightIntoTheBreathOutCountsForBoth() {
+        let detector = Self.detector(to: 12, loud: [(3.95, 8.05)])         // middle 6.0 s: Breathe out
+        #expect(detector.activityDetected(in: Self.breatheIn))
+        #expect(detector.activityDetected(in: Self.breatheOut))
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 9, end: 12)))
+        #expect(BreathingActivityDetector.sharedPhaseShare == 1.0 / 3.0)
+        // The other way round: a breath out straight into the next breath in (7.3 s to 11.2 s, middle in 9-12).
+        let outThenIn = Self.detector(to: 15, loud: [(7.3, 11.2)])
+        #expect(!outThenIn.activityDetected(in: Self.breatheIn))
+        #expect(outThenIn.activityDetected(in: Self.breatheOut))
+        #expect(outThenIn.activityDetected(in: BreathingWindow(start: 9, end: 12)))
+    }
+
+    /// One sound counts for at most two phases: its middle's, and the neighbour holding more of it. 3.5 s to 9.9 s:
+    /// middle 6.7 s (Breathe out); 2.5 s in Breathe in, 0.9 s in 9-12, so Breathe in and Breathe out only.
+    @Test func oneSoundCountsForAtMostTwoPhases() {
+        let detector = Self.detector(to: 12, loud: [(3.5, 9.9)])
+        #expect(detector.activityDetected(in: Self.breatheIn))
+        #expect(detector.activityDetected(in: Self.breatheOut))
+        #expect(!detector.activityDetected(in: BreathingWindow(start: 9, end: 12)))
+    }
+
+    /// The share rule never rescues a sound that is not a breath for its own middle's phase: one that has not fallen
+    /// 1 s after that phase, or never falls (a hum), still counts nowhere. A short spill (under a third) counts once.
+    @Test func theSharedPhaseRuleNeedsAWholeBreath() {
+        let tooLate = Self.detector(to: 12, loud: [(4.5, 7.2)])            // middle in Breathe in, still going at 7 s
+        #expect(!tooLate.activityDetected(in: Self.breatheIn))
+        #expect(!tooLate.activityDetected(in: Self.breatheOut))
+        let never = Self.detector(to: 12, loud: [(3.5, 12)])
+        #expect(!never.activityDetected(in: Self.breatheIn))
+        #expect(!never.activityDetected(in: Self.breatheOut))
+        let spill = Self.detector(to: 12, loud: [(3.2, 6.9)])              // 0.9 s into Breathe out: under 1 s
+        #expect(spill.activityDetected(in: Self.breatheIn))
+        #expect(!spill.activityDetected(in: Self.breatheOut))
     }
 
     /// The sign lights when that slow breath ends, even though the next phase has begun (it used to stay off).
@@ -4006,15 +4075,18 @@ struct BreathingRevisionTwoTests {
         #expect(model.finishTitle == "Well done")
     }
 
-    /// A phase waiting for a breath to end is judged once it ends, or 1 s after the phase at the latest (a sound that
-    /// never stops is not a breath), and never later than the end of the session.
-    @Test func aPhaseWaitingForABreathIsJudgedWithinASecondOrAtTheEnd() {
+    /// A phase waiting for a breath to end is judged once it ends, or at the latest when the NEXT phase is over plus
+    /// 1 s (revision 4: a breath in may run straight into the breath out and count for both; a sound that never stops
+    /// is not a breath), and never later than the end of the session. Before revision 4 the wait was 1 s.
+    @Test func aPhaseWaitingForABreathIsJudgedByTheNextPhasesEndOrAtTheEnd() {
         let now = FakeBreathingNow()
         let model = Self.model(now)
         model.start()
         let feed = BreathingSessionModelTests.feeder(model, now)
         feed(3.2, 0.01)
-        feed(4.0, 0.05)                                     // a sound from 3.2 s that does not stop by 7 s
+        feed(3.6, 0.05)                                     // a sound from 3.2 s, still going at 6.8 s
+        #expect(model.heardPhases == 0)                     // Breathe in waits: it may be a breath in straight into out
+        feed(3.3, 0.05)                                     // to 10.1 s: next phase over plus 1 s, and still going
         #expect(model.heardPhases == 1)
         #expect(model.phasesWithBreathing == 0)
         #expect(model.breathNotDetected)
@@ -4022,6 +4094,21 @@ struct BreathingRevisionTwoTests {
         #expect(model.heardPhases == 4)
         #expect(model.phasesWithBreathing == 0)
         #expect(!model.sessionCounted)
+    }
+
+    /// The longer wait only applies when it could change the answer: a phase that already has a breath, or whose
+    /// open sound holds less than a third of it, is judged as before (at its end, or 1 s after).
+    @Test func aPhaseThatAlreadyHasABreathIsJudgedOnTime() {
+        let now = FakeBreathingNow()
+        let model = Self.model(now)
+        model.start()
+        let feed = BreathingSessionModelTests.feeder(model, now)
+        feed(3.3, 0.01)
+        feed(1.0, 0.05)                                     // a breath 3.3 s to 4.3 s
+        feed(1.2, 0.01)
+        feed(1.0, 0.05)                                     // then a sound from 5.5 s, still going at 6.5 s
+        #expect(model.heardPhases == 1)
+        #expect(model.phasesWithBreathing == 1)
     }
 
     /// The circle: the screen draws it every frame from the session clock, not from the last 10 Hz tick, so it
