@@ -560,9 +560,19 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// still going may be noise (Joel, 2026-12-11: only breathing may light it), so the sign waits for the fall. Each
     /// phase starts clear. Since revision 2 the breath may have started in the phase before (one slow breath that
     /// runs past the cue): it ends here, so it lights here.
+    ///
+    /// Decision 13 (b) (Joel, 2026-12-12; revision 5): the sign lit for ANY breath-shaped sound that ended in the
+    /// phase, even one that counts for no phase, so it could be seen with nothing counted. It now lights only for a
+    /// breath that counts (`breaths(in:)`): for this phase, or for the phase just before (a slow breath that ends just
+    /// after its cue counts there). "Get comfortable" is never judged, so a sound from it never lights the sign.
     func isActive(in window: BreathingWindow, at t: Double) -> Bool {
         guard t.isFinite else { return false }
-        return breaths().contains { $0.end >= window.start && $0.end <= t && $0.end >= t - Self.holdSeconds }
+        let length = window.end - window.start
+        guard length.isFinite, length > 0 else { return false }
+        var counting = breaths(in: window)
+        let previous = BreathingWindow(start: window.start - length, end: window.start)
+        if previous.start >= leadInSeconds - 1e-9 { counting += breaths(in: previous) }
+        return counting.contains { $0.end >= window.start && $0.end <= t && $0.end >= t - Self.holdSeconds }
     }
 }
 

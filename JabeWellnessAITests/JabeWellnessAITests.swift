@@ -5370,6 +5370,46 @@ struct BreathingRevisionFiveTests {
         model.end()
         #expect(model.status == .setup)
     }
+
+    // MARK: Decision 13 (b): the sign lights only for a sound that counts
+
+    static let breatheIn = BreathShapeTests.breatheIn
+    static let breatheOut = BreathShapeTests.breatheOut
+
+    /// Joel, 2026-12-11: the sign lit near the phone with no breathing. It lit for ANY breath-shaped sound that ended in
+    /// the phase, even one that counts for no phase, so he could see it with nothing counted. Now it lights only for a
+    /// sound that counts: for this phase, or for the phase just before (a slow breath that ends just after its cue).
+    @Test func aBreathShapedSoundThatCountsForNoPhaseDoesNotLightTheSign() {
+        // 5.8 s to 6.15 s across the turn: 0.35 s long, but under 0.25 s on each side, so it counts nowhere.
+        let straddle = BreathShapeTests.detector(to: 9, loud: [(5.8, 6.15)])
+        #expect(!straddle.activityDetected(in: Self.breatheIn) && !straddle.activityDetected(in: Self.breatheOut))
+        for t in stride(from: 6.0, to: 7.5, by: 0.05) {
+            #expect(!straddle.isActive(in: Self.breatheOut, at: t), "lit at \(t)")
+        }
+        // 4.5 s to 7.2 s: its middle is in Breathe in, but it was still going 1 s after it, so it counts nowhere.
+        let tooLate = BreathShapeTests.detector(to: 12, loud: [(4.5, 7.2)])
+        #expect(!tooLate.activityDetected(in: Self.breatheIn) && !tooLate.activityDetected(in: Self.breatheOut))
+        for t in stride(from: 6.0, to: 9, by: 0.05) {
+            #expect(!tooLate.isActive(in: Self.breatheOut, at: t), "lit at \(t)")
+        }
+        // A sound in "Get comfortable" that ends just inside Breathe in 1: "Get comfortable" is never judged.
+        let leadIn = BreathShapeTests.detector(to: 6, loud: [(1.5, 3.3)])
+        #expect(!leadIn.activityDetected(in: Self.breatheIn))
+        for t in stride(from: 3.0, to: 6, by: 0.05) {
+            #expect(!leadIn.isActive(in: Self.breatheIn, at: t), "lit at \(t)")
+        }
+    }
+
+    /// What counts still lights it: a breath inside the phase, a slow breath ending just after its phase (it counts for
+    /// that phase), and a breath in straight into the breath out (it counts for both).
+    @Test func aBreathThatCountsStillLightsTheSign() {
+        let inside = BreathShapeTests.detector(to: 9, loud: [(3.5, 5)])
+        #expect(inside.isActive(in: Self.breatheIn, at: 5.05))
+        let slow = BreathShapeTests.detector(to: 12, loud: [(3.2, 6.4)])
+        #expect(slow.isActive(in: Self.breatheOut, at: 6.45))
+        let straight = BreathShapeTests.detector(to: 12, loud: [(3.95, 8.05)])
+        #expect(straight.isActive(in: Self.breatheOut, at: 8.1))
+    }
 }
 
 /// Revision 5 (Joel's close-to-the-face runs, 2026-12-11: sounds that were not his breathing rose and fell like a
