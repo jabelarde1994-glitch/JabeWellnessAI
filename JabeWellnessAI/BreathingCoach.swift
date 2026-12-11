@@ -66,6 +66,16 @@ nonisolated enum BreathingCoachScript {
 
     /// The words for one cue of the timer. The first in and out say how long (the cue's own announcement);
     /// after that only "Breathe in" / "Breathe out", so a line ends well before the next cue.
+    /// `short`: with detection on, "Breathe in" / "Breathe out" from the very first cue (Joel's 19:14 run, 2026-12-11:
+    /// the first cycle's "Breathe in, 3 seconds" took about 2.7 s, and what the microphone hears while the coach speaks
+    /// is dropped, so the first two phases could not be judged at all).
+    static func line(for cue: BreathingCue, short: Bool) -> String {
+        switch cue.phase {
+        case .breatheIn, .breatheOut: return short ? cue.phase.label : line(for: cue)
+        case .gettingReady, .natural, .finished: return line(for: cue)
+        }
+    }
+
     static func line(for cue: BreathingCue) -> String {
         switch cue.phase {
         case .breatheIn(let n) where n > 1, .breatheOut(let n) where n > 1:

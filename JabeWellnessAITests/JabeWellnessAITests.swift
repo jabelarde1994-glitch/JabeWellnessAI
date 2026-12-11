@@ -3454,20 +3454,19 @@ struct BreathingCompletionTests {
         return BreathingActivityDetectorTests.softBreathing(chosen, leadIn: [], seconds: plan.totalSeconds + 1, tail: 1)
     }
 
-    @Test func theRuleIsAtLeastHalfOfTheHeardBreathPhases() {
+    /// Changed 2026-12-11 (Joel, after his 19:14 run): half of ALL breath phases and at least 2, no longer half of
+    /// the heard ones (BreathingRevisionTwoTests.theCountRuleNeedsHalfOfAllPhasesAndAtLeastTwo has the rest).
+    @Test func theRuleIsAtLeastHalfOfAllTheBreathPhasesAndAtLeastTwo() {
         #expect(BreathingSessionModel.completionShare == 0.5)
-        // Joel, 2026-12-11: nothing judged means no breathing was heard, so it does not count (it used to).
-        #expect(!BreathingSessionModel.counts(heardPhases: 0, withBreathing: 0))
-        #expect(BreathingSessionModel.counts(heardPhases: 4, withBreathing: 4))
-        #expect(BreathingSessionModel.counts(heardPhases: 4, withBreathing: 2))        // Standard: 2 of 4
-        #expect(!BreathingSessionModel.counts(heardPhases: 4, withBreathing: 1))
-        #expect(!BreathingSessionModel.counts(heardPhases: 4, withBreathing: 0))
-        #expect(BreathingSessionModel.counts(heardPhases: 2, withBreathing: 1))        // Slower: 1 of 2
-        #expect(!BreathingSessionModel.counts(heardPhases: 2, withBreathing: 0))
-        #expect(BreathingSessionModel.counts(heardPhases: 30, withBreathing: 15))      // Natural: 15 of 30
-        #expect(!BreathingSessionModel.counts(heardPhases: 30, withBreathing: 14))
-        #expect(!BreathingSessionModel.counts(heardPhases: 3, withBreathing: 1))       // half rounds up
-        #expect(BreathingSessionModel.counts(heardPhases: 3, withBreathing: 2))
+        #expect(BreathingSessionModel.minimumPhasesWithBreathing == 2)
+        #expect(!BreathingSessionModel.counts(breathPhases: 0, withBreathing: 0))
+        #expect(BreathingSessionModel.counts(breathPhases: 4, withBreathing: 4))
+        #expect(BreathingSessionModel.counts(breathPhases: 4, withBreathing: 2))       // Standard: 2 of 4
+        #expect(!BreathingSessionModel.counts(breathPhases: 4, withBreathing: 1))
+        #expect(!BreathingSessionModel.counts(breathPhases: 2, withBreathing: 1))       // Slower: both
+        #expect(BreathingSessionModel.counts(breathPhases: 2, withBreathing: 2))
+        #expect(!BreathingSessionModel.counts(breathPhases: 3, withBreathing: 1))       // half rounds up
+        #expect(BreathingSessionModel.counts(breathPhases: 3, withBreathing: 2))
     }
 
     /// The case Joel named: detection on, nobody breathing. No "Well done", no streak, no badge, no closing line, no
@@ -3496,11 +3495,12 @@ struct BreathingCompletionTests {
         }
     }
 
-    /// Breathing noticed in half of the heard phases counts; less does not.
+    /// Breathing noticed in half of all the breath phases, and in at least 2, counts; less does not. Slower has 2
+    /// phases, so it needs both (Joel, 2026-12-11; 1 of 2 counted until then).
     @Test func breathingInAtLeastHalfThePhasesCounts() {
         let cases: [(BreathingPace, Set<Int>, Bool)] = [
             (.standard, [0, 1, 2, 3], true), (.standard, [1, 3], true), (.standard, [1], false),
-            (.slower, [0, 1], true), (.slower, [1], true),
+            (.slower, [0, 1], true), (.slower, [1], false),
             (.natural, Set(0..<30), true), (.natural, Set(0..<15), true), (.natural, Set(0..<10), false),
         ]
         for (pace, phases, counts) in cases {
@@ -4045,6 +4045,59 @@ struct BreathingRevisionTwoTests {
         #expect(model.circleScale(at: now.date, reduceMotion: false) == paused)
         model.end()
         #expect(model.circleScale(at: now.date, reduceMotion: false) == 1)
+    }
+
+    /// Joel, 2026-12-11 (after his 19:14 run counted on 1 breath): a session with detection on counts only when
+    /// breathing was found in at least half of ALL its breath phases, and in at least 2. Standard 2 of 4, Slower 2 of
+    /// 2, Natural 15 of its 30 stretches. Phases the microphone could not hear count as phases without breathing.
+    @Test func theCountRuleNeedsHalfOfAllPhasesAndAtLeastTwo() {
+        #expect(BreathingPlan(pace: .standard).breathPhaseCount == 4)
+        #expect(BreathingPlan(pace: .slower).breathPhaseCount == 2)
+        #expect(BreathingPlan(pace: .natural).breathPhaseCount == 30)
+        #expect(BreathingSessionModel.counts(breathPhases: 4, withBreathing: 2))
+        #expect(!BreathingSessionModel.counts(breathPhases: 4, withBreathing: 1))
+        #expect(!BreathingSessionModel.counts(breathPhases: 2, withBreathing: 1))
+        #expect(BreathingSessionModel.counts(breathPhases: 2, withBreathing: 2))
+        #expect(BreathingSessionModel.counts(breathPhases: 30, withBreathing: 15))
+        #expect(!BreathingSessionModel.counts(breathPhases: 30, withBreathing: 14))
+        #expect(!BreathingSessionModel.counts(breathPhases: 4, withBreathing: 0))
+    }
+
+    /// Joel's 19:14 run (coach on): 1 breath found in 4 phases. It counted under the old rule; it does not now. The
+    /// first two phases were under the coach's voice the whole time, so the app had nothing to judge there; the fix
+    /// for that is the short coach lines below, which a new device run must show.
+    @Test func joelsCoachOnRunWithOneBreathFoundNoLongerCounts() {
+        let defaults = BreathDetectFixtureTests.defaults()
+        let (model, _) = BreathDetectFixtureTests.run(BreathDetectFixtures.coachOnFirstTest, defaults: defaults)
+        #expect(model.status == .finished)
+        #expect(model.phasesWithBreathing == 1)
+        #expect(!model.sessionCounted)
+        #expect(model.showNotCountedNotice)
+        #expect(BreathingStreak.load(from: defaults).current == 0)
+    }
+
+    /// With detection on the coach says only "Breathe in" / "Breathe out" from the very first cue. The first cycle's
+    /// "Breathe in, 3 seconds" took about 2.7 s and covered whole phases (19:14 run: coach heard from 2.6 s to 8.0 s
+    /// without a break). With detection off the lines are unchanged.
+    @Test func withDetectionOnTheCoachUsesTheShortLinesFromTheFirstCue() {
+        for micOn in [true, false] {
+            let now = FakeBreathingNow()
+            let voice = FakeBreathingCoachVoice()
+            let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                              route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                              coachVoice: voice, defaults: BreathingCompletionTests.defaults(),
+                                              now: { now.date })
+            model.pickCoach(.alex)
+            model.setMicAssist(micOn)
+            model.start()
+            while model.status == .running {
+                now.advance(0.05); _ = model.tick()
+                voice.onSpeakingChange?(false)
+            }
+            let cues = Array(voice.said.prefix(2))
+            #expect(cues == (micOn ? ["Breathe in", "Breathe out"]
+                                   : ["Breathe in, 3 seconds", "Breathe out, 3 seconds"]), "mic \(micOn): \(cues)")
+        }
     }
 
     /// The airflow line over the figure follows the same clock every frame (it used to step at 10 Hz too).
@@ -4611,7 +4664,8 @@ struct BreathingCoachTests {
         #expect(due == cues)
         // The fake microphone delivers nothing, so no breathing was heard and the session does not count: no closing
         // line (Joel, 2026-12-11; it used to count on the timer).
-        #expect(voice.said == cues.map(BreathingCoachScript.line(for:)))
+        // With detection on the lines are the short ones from the first cue (Joel, 2026-12-11, 19:14 run).
+        #expect(voice.said == cues.map { BreathingCoachScript.line(for: $0, short: true) })
     }
 
     @Test func noCoachOrVoiceOffMeansSilence() {

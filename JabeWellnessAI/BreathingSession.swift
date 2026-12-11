@@ -129,6 +129,12 @@ nonisolated struct BreathingPlan: Equatable, Sendable {
         return max(1, Int((Self.pacedSeconds / cycle).rounded()))
     }
 
+    /// How many breath phases (Natural: 4 s stretches) the session has: Standard 4, Slower 2, Natural 30.
+    var breathPhaseCount: Int {
+        guard let cycles else { return Int((Self.naturalSeconds / Self.naturalWindowSeconds).rounded(.down)) }
+        return cycles * 2
+    }
+
     var totalSeconds: Double {
         guard let cycles, let cycle = cycleSeconds else { return Self.leadInSeconds + Self.naturalSeconds }
         return Self.leadInSeconds + Double(cycles) * cycle
@@ -875,9 +881,13 @@ final class BreathingSessionModel: ObservableObject {
     /// session ends; the pop-up's OK sets it back. Cleared on Start and End.
     @Published var showNotCountedNotice = false
 
-    /// Nothing judged means no breathing was heard: it does not count (it did until 2026-12-11).
-    static func counts(heardPhases: Int, withBreathing breathing: Int) -> Bool {
-        heardPhases > 0 && Double(breathing) >= (Double(heardPhases) * completionShare).rounded(.up)
+    /// Joel, 2026-12-11 (his 19:14 run counted on 1 breath, because the coach covered the first cycle and only 2 of 4
+    /// phases were heard): at least half of ALL the breath phases, and at least `minimumPhasesWithBreathing`. Phases
+    /// the microphone could not hear count as phases without breathing. Until then it was half of the HEARD phases.
+    static let minimumPhasesWithBreathing = 2
+    static func counts(breathPhases: Int, withBreathing breathing: Int) -> Bool {
+        let half = Int((Double(breathPhases) * completionShare).rounded(.up))
+        return breathPhases > 0 && breathing >= max(minimumPhasesWithBreathing, half)
     }
 
     /// The big word in the circle on the finished screen: "Well done" only for a session that counts.
@@ -1190,7 +1200,7 @@ final class BreathingSessionModel: ObservableObject {
         // Silent with no coach or the voice off. With the microphone on it speaks too (option B); the detector
         // ignores the microphone while it does.
         if let cue = due.last, coachVoiceActive {
-            coachVoice.say(BreathingCoachScript.line(for: cue))
+            coachVoice.say(BreathingCoachScript.line(for: cue, short: micAssistOn))
         }
         judgeEndedPhases(at: t)
         if t >= plan.totalSeconds {
@@ -1198,7 +1208,7 @@ final class BreathingSessionModel: ObservableObject {
             // Option A: with detection on, the session counts only if breathing was noticed in enough heard phases.
             // A microphone that could not start counts on the timer: the screen said "uses the timer only" (2026-12-11).
             let counted = !micAssistOn || micNotice == .unavailable
-                || Self.counts(heardPhases: heardPhases, withBreathing: phasesWithBreathing)
+                || Self.counts(breathPhases: plan.breathPhaseCount, withBreathing: phasesWithBreathing)
             stopMic()
             #if DEBUG
             detectRecorder?.write(BreathingDetectLog.endRow(counted: counted, heardPhases: heardPhases,
