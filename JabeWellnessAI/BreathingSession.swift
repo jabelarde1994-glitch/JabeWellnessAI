@@ -358,6 +358,11 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// For each value in `recent` (same order), the room's background level just before it
     /// (`background(before:in:)`), worked out once when the value arrives so a breath found once is never lost later.
     private var backgrounds: [Float?] = []
+    /// For each value in `recent` (same order), whether values were dropped for the coach just before it
+    /// (`skipCoachValue()`). Always false with the coach off.
+    private var followsCoach: [Bool] = []
+    /// A value was dropped for the coach since the last value kept.
+    private var coachSkipPending = false
     /// Where the stretch the quiet level is learned from starts: 0 ("Get comfortable"), or the Resume after the
     /// microphone changed (`relearnQuietLevel(from:)`).
     private var leadInStart = 0.0
@@ -464,6 +469,14 @@ nonisolated struct BreathingActivityDetector: Sendable {
         leadIn = []
         recent = []
         backgrounds = []
+        followsCoach = []
+        coachSkipPending = false
+    }
+
+    /// The session dropped a value because the coach may be speaking (coach on only; BreathingSessionModel.receive).
+    /// The next value kept is then the first one after a coach stretch (`minimumHissAfterCoach`).
+    mutating func skipCoachValue() {
+        coachSkipPending = true
     }
 
     /// `point.t` is on the session clock.
@@ -471,9 +484,12 @@ nonisolated struct BreathingActivityDetector: Sendable {
         guard point.t.isFinite else { return }
         if point.t >= leadInStart, point.t < leadInStart + leadInSeconds { leadIn.append(point) }
         backgrounds.append(Self.background(before: point.t, in: recent))
+        followsCoach.append(coachSkipPending)
+        coachSkipPending = false
         recent.append(point)
         let cutoff = point.t - Self.keepSeconds
         if let first = recent.first, first.t < cutoff {
+            followsCoach = zip(recent, followsCoach).filter { $0.0.t >= cutoff }.map(\.1)
             let kept = zip(recent, backgrounds).filter { $0.0.t >= cutoff }
             recent = kept.map(\.0)
             backgrounds = kept.map(\.1)
@@ -515,20 +531,36 @@ nonisolated struct BreathingActivityDetector: Sendable {
         var quietHeard = false          // a value at or below the threshold, so a rise from here is heard from its start
         var rise: Int?                  // where in `recent` the sound going on rose
         var previous: Double?
+        var underCoach = false          // coach on only: the sound going on was already going when a coach stretch ended
         for (index, point) in recent.enumerated() {
             if let previous, point.t - previous > Self.gapSeconds {
+                // Coach on only: a breath heard from its start, still going when the coach's line began.
+                // A sound that began under the coach's line (`underCoach`) is judged by its own hiss, as at its fall
+                // (`minimumHissAfterCoach`): the coach's next line covers its fall, so this gap is where it ends.
+                if let start = rise, followsCoach.indices.contains(index), followsCoach[index],
+                   clearsBackground(from: start, to: index), hasHissyCore(from: start, to: index),
+                   !underCoach || hissyEnoughAfterCoach(from: start, to: index) {
+                    found.append(BreathingWindow(start: recent[start].t, end: previous + MicBreathEnvelope.windowSeconds))
+                }
                 quietHeard = false
                 rise = nil
+                underCoach = false
             }
             previous = point.t
             if point.envelope.isFinite && point.envelope > threshold {
-                guard quietHeard else { continue }                 // its start was not heard
+                if followsCoach.indices.contains(index), followsCoach[index] {
+                    rise = index                                   // it began under the coach's line
+                    underCoach = true
+                }
+                guard quietHeard || underCoach else { continue }   // its start was not heard
                 if rise == nil { rise = index }
             } else {
-                if let start = rise, clearsBackground(from: start, to: index), soundsLikeBreath(from: start, to: index) {
+                if let start = rise, clearsBackground(from: start, to: index), soundsLikeBreath(from: start, to: index),
+                   !underCoach || hissyEnoughAfterCoach(from: start, to: index) {
                     found.append(BreathingWindow(start: recent[start].t, end: point.t))
                 }
                 rise = nil
+                underCoach = false
                 quietHeard = point.envelope.isFinite
             }
         }
@@ -578,6 +610,44 @@ nonisolated struct BreathingActivityDetector: Sendable {
         guard start < end, recent.indices.contains(start), end <= recent.count else { return false }
         guard let hiss = Self.hiss(of: recent[start..<end]) else { return true }
         return hiss >= Self.minimumHiss
+    }
+
+    /// Coach on only (Joel's coach-on runs, 2026-12-13: three he BREATHED in, none counted). His breath in starts on the
+    /// cue, under the coach's line, so when the coach's stretch ends the breath is already going: it was never heard
+    /// rising from the quiet, and until now could not count, however breath-like. A sound already above the threshold
+    /// at the first value after a coach stretch now counts when it falls back like any breath (`sustainCount` over the
+    /// bar, the room's background, `minimumHiss`) AND its whole-sound hiss (`hiss(of:)`) is at least this. The coach's
+    /// own voice is low (about 0.01 to 0.05 in those runs), as is a fan (0.004 to 0.03); the sounds this lets through in
+    /// Joel's runs are 0.26 to 0.58, like his breaths in with the coach off (0.45 to 0.53). Any bar from 0.1 to 0.25 gave
+    /// the same results on all of his coach-on runs; 0.2 sits between the less breath-like sounds right after the coach
+    /// (0.07 to 0.13, 00:51-01:03 runs) and the lowest sound it lets through (0.26). A sound with no hiss measured never
+    /// counts this way (as before). With the coach off it never applies.
+    static let minimumHissAfterCoach: Float = 0.2
+
+    /// Whether the sound from `recent[start]` up to (not including) `recent[end]`, which began under the coach's line, is
+    /// hissy enough to be a breath (`minimumHissAfterCoach`).
+    private func hissyEnoughAfterCoach(from start: Int, to end: Int) -> Bool {
+        guard start < end, recent.indices.contains(start), end <= recent.count,
+              let hiss = Self.hiss(of: recent[start..<end]) else { return false }
+        return hiss >= Self.minimumHissAfterCoach
+    }
+
+    /// Coach on only (Joel's 05:09:44 run, 2026-12-13, breathing, speaker, fan on: 1 of 4). His breath in rose from
+    /// the quiet at 4.3 s and was still going at 5.5 s when the next coach line began, so it never fell back where the
+    /// app could hear it and was dropped. Its loudest part (5.2-5.5 s) was low rumble (hiss 0.01, air on the
+    /// microphone), so even had it been heard falling, its whole-sound hiss (about 0.03) is under `minimumHiss`. A sound
+    /// heard from its start and still going when a coach stretch begins now counts as a breath ending there when it has
+    /// `sustainCount` values over the bar (the room's background) and at least `sustainCount` values with a hiss of at
+    /// least this: a hissy core of a quarter second. That breath has 14; a fan burst or the coach's voice has none.
+    /// Any value from 0.08 to 0.15 gave the same results on all of Joel's runs (only this phase changed). With the
+    /// coach off it never applies.
+    static let hissyCoreHiss: Float = 0.1
+
+    /// Whether the sound from `recent[start]` up to (not including) `recent[end]` has at least `sustainCount` values
+    /// with a hiss of at least `hissyCoreHiss`.
+    private func hasHissyCore(from start: Int, to end: Int) -> Bool {
+        guard start < end, recent.indices.contains(start), end <= recent.count else { return false }
+        return recent[start..<end].filter { $0.hiss.isFinite && $0.hiss >= Self.hissyCoreHiss }.count >= Self.sustainCount
     }
 
     /// The breaths that belong to `window`. A breath belongs to the phase holding its middle, if it has at least
@@ -1469,6 +1539,8 @@ final class BreathingSessionModel: ObservableObject {
             if !coachIgnored {                                         // else the coach's voice, not breathing
                 detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope,
                                                              hiss: point.hiss))
+            } else {
+                detector.skipCoachValue()                              // coach on only (minimumHissAfterCoach)
             }
             #if DEBUG
             detectRecorder?.write(BreathingDetectLog.valueRow(
