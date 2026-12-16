@@ -13,6 +13,7 @@ import AVFoundation
 import simd
 @testable import JabeWellnessAI
 
+@MainActor
 struct JabeWellnessAITests {
 
     // ChatSession.dominantMood should reflect the mood that occurs most often across
@@ -773,6 +774,7 @@ final class SequenceStubURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Suite(.serialized)
+@MainActor
 struct AIServiceErrorPathTests {
     private let okBody = #"{"choices":[{"message":{"content":"  You're doing well.  "}}]}"#
 
