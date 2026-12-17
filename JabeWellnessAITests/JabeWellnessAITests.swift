@@ -4562,6 +4562,92 @@ struct BreathHissGateTests {
     }
 }
 
+// MARK: - Six unread coach-off runs, 2026-12-12 23:51 to 2026-12-13 00:19 (analysed 2026-12-17)
+// Joel breathing, coach OFF in all six (no value marked as the coach), recorded on the hiss-gate build: three with
+// AirPods for the sound (fan on: Standard, Natural, Slower), three on the speaker (fan on: Standard, Slower; fan off:
+// Slower). The microphone was the iPhone's own in every run (route row). The replay must give back exactly what the
+// phone wrote in its `phase` and `end` rows. Analysis: docs/agent-logs/2026-12-17-six-unread-breath-runs.md.
+
+@MainActor
+struct SixUnreadBreathRunsTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    typealias Row = BreathDetectFixtures.Row
+
+    /// Each run with the phone's `phase` rows (heard, detected) and its `end` row (nil: no end row, he ended it early).
+    static let runs: [(name: String, rows: [Row], pace: BreathingPace, values: Int,
+                       heard: [Bool], detected: [Bool], counted: Bool?)] = [
+        ("235129 AirPods fan on", BreathDetectFixtures.breathingAirPodsFanOnStandard, .standard, 278,
+         [true, true, true, true], [true, true, true, true], true),
+        ("235342 AirPods fan on", BreathDetectFixtures.breathingAirPodsFanOnNatural, .natural, 420,
+         [true, true, true, true], [true, false, true, true], nil),
+        ("235431 AirPods fan on", BreathDetectFixtures.breathingAirPodsFanOnSlower, .slower, 198,
+         [true, true], [true, true], true),
+        ("000018 speaker fan on", BreathDetectFixtures.breathingSpeakerFanOnStandard, .standard, 280,
+         [true, true, true, true], [true, true, true, true], true),
+        ("000102 speaker fan on", BreathDetectFixtures.breathingSpeakerFanOnSlower, .slower, 212,
+         [true, true], [true, true], true),
+        ("001947 speaker fan off", BreathDetectFixtures.breathingSpeakerFanOffSlower, .slower, 212,
+         [true, true], [true, true], true),
+    ]
+
+    @Test func joelsSixCoachOffRunsReplayAsOnThePhone() {
+        for run in Self.runs {
+            #expect(run.rows.count == run.values, "\(run.name)")
+            #expect(run.rows.allSatisfy { !$0.coachIgnored && $0.hiss > 0 }, "\(run.name): no coach, hiss on every value")
+            let judged = BreathDetectFixtureTests.judge(run.rows, pace: run.pace)
+            #expect(judged.map(\.heard) == run.heard, "\(run.name): \(judged.map(\.heard))")
+            #expect(judged.map(\.detected) == run.detected, "\(run.name): \(judged.map(\.detected))")
+            guard let counted = run.counted else { continue }   // no end row: the replay would run on to the timer
+            let defaults = BreathDetectFixtureTests.defaults()
+            let (model, lit) = BreathDetectFixtureTests.run(run.rows, pace: run.pace, defaults: defaults)
+            #expect(model.status == .finished, "\(run.name)")
+            #expect(model.heardPhases == run.heard.filter { $0 }.count, "\(run.name): \(model.heardPhases)")
+            #expect(model.phasesWithBreathing == run.detected.filter { $0 }.count,
+                    "\(run.name): \(model.phasesWithBreathing)")
+            #expect(model.sessionCounted == counted, "\(run.name)")
+            #expect(BreathingStreak.load(from: defaults).current == (counted ? 1 : 0), "\(run.name)")
+            #expect(lit.isEmpty == !run.detected.contains(true), "\(run.name): the sign lit at \(lit)")
+        }
+    }
+
+    /// Two real breaths these runs show under the loudness bar (twice the "Get comfortable" quiet level, which the fan
+    /// raised), both plainly hissy: 235342's breath out from 6.99 s to 9.09 s (the 7-11 s stretch the phone missed),
+    /// and 000102's breath in from 4.46 s to 5.56 s (Breathe in 1 still counted, but on a louder, low-hiss sound right
+    /// after it, 5.66-5.91 s, whole-sound hiss 0.037). Neither is a hiss problem. In 235342 the one piece over the
+    /// "Get comfortable" bar long enough (7.14-7.44 s, 6 values) was blocked by the room-background bar, which the
+    /// fan had lifted to 1.31x it: its loudest value is 0.010611 against a bar of 0.010618.
+    @Test func joelsSoftBreathsWithTheFanOnAreHissyButUnderTheLoudnessBar() {
+        let cases: [(name: String, rows: [Row], from: Double, to: Double, overBar: Int)] = [
+            ("235342 stretch 2", BreathDetectFixtures.breathingAirPodsFanOnNatural, 6.98, 9.09, 8),
+            ("000102 Breathe in 1", BreathDetectFixtures.breathingSpeakerFanOnSlower, 4.46, 5.57, 2),
+        ]
+        for c in cases {
+            let points = c.rows.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+            let quiet = BreathingActivityDetector.quietLevel(of: points, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
+            let bar = max(quiet, BreathingActivityDetector.quietFloor) * BreathingActivityDetector.thresholdMultiple
+            let breath = points.filter { $0.t >= c.from && $0.t <= c.to }
+            let hiss = BreathingActivityDetector.hiss(of: breath[...]) ?? 0
+            #expect(hiss > 0.2, "\(c.name): \(hiss)")
+            #expect(hiss > BreathingActivityDetector.minimumHiss * 5, "\(c.name): far above the hiss bar")
+            #expect(breath.filter { $0.envelope > bar }.count == c.overBar, "\(c.name): over the bar \(bar)")
+        }
+        // 235342: the 7.14-7.44 s piece clears the "Get comfortable" bar for 6 values, the background bar for none.
+        let points = BreathDetectFixtures.breathingAirPodsFanOnNatural
+            .map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+        let quiet = BreathingActivityDetector.quietLevel(of: points, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
+        let rise = 7.138                                         // the piece's first value
+        let background = BreathingActivityDetector.background(before: rise, in: points.filter { $0.t < rise }) ?? 0
+        let gcBar = max(quiet, BreathingActivityDetector.quietFloor) * BreathingActivityDetector.thresholdMultiple
+        let raisedBar = max(quiet, BreathingActivityDetector.quietFloor, background)
+            * BreathingActivityDetector.thresholdMultiple
+        let piece = points.filter { $0.t >= rise && $0.t < 7.43 }
+        #expect(piece.count == 6)
+        #expect(piece.filter { $0.envelope > gcBar }.count == 6, "\(gcBar)")
+        #expect(piece.filter { $0.envelope > raisedBar }.isEmpty, "\(raisedBar)")
+        #expect(raisedBar / gcBar > 1.3 && raisedBar / gcBar < 1.32, "\(raisedBar / gcBar)")
+    }
+}
+
 // MARK: - Paced Breathing fixes, revision 2 (Joel, 2026-12-11)
 
 @MainActor
