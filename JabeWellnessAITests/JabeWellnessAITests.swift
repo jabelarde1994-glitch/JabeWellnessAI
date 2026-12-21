@@ -4648,6 +4648,100 @@ struct SixUnreadBreathRunsTests {
     }
 }
 
+// MARK: - Joel's 2026-12-21 15:27 run (coach on, speaker, breathing)
+
+// Joel's iPhone 11 run of 2026-12-21 15:27:08 (presumably the build of 3f8e367; the CSV has no build stamp): Standard, coach ON, out: Speaker (no AirPods),
+// in: the iPhone's own microphone, breathing in every phase. On the phone: 3 of 4, counted; Breathe out 1 showed "not
+// detected". His 12-17 retest (075622: the same, but AirPods for the sound) found 4 of 4. The replay must give back
+// exactly what the phone wrote. Analysis: docs/agent-logs/2026-12-21-paced-breathing-152708-sim-run.md.
+
+@MainActor
+struct CoachOnSpeakerRunDecember21Tests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    typealias Row = BreathDetectFixtures.Row
+    static let rows = BreathDetectFixtures.coachOnBreathingSpeakerDecember21
+
+    @Test func joelsDecember21RunReplaysAsOnThePhone() {
+        #expect(Self.rows.count == 280)
+        #expect(Self.rows.filter(\.coachIgnored).count == 113)
+        let judged = BreathDetectFixtureTests.judge(Self.rows, pace: .standard)
+        #expect(judged.map(\.heard) == [true, true, true, true], "\(judged.map(\.heard))")
+        #expect(judged.map(\.detected) == [true, false, true, true], "\(judged.map(\.detected))")
+        let defaults = BreathDetectFixtureTests.defaults()
+        let (model, lit) = BreathDetectFixtureTests.run(Self.rows, pace: .standard, defaults: defaults)
+        #expect(model.status == .finished)
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 3)
+        #expect(model.sessionCounted)
+        #expect(BreathingStreak.load(from: defaults).current == 1)
+        #expect(!lit.isEmpty)
+    }
+
+    /// Why Breathe out 1 was missed. The breath out rose under the coach's "Breathe out" line (over the bar at 6.405 s,
+    /// inside the coach's stretch), so the first value the detector kept (6.955 s) was already over the bar; it was still
+    /// over it at 8.555 s, when the coach's next line ("Breathe in") began. Such a sound is judged by the after-coach bar
+    /// (`minimumHissAfterCoach`, 0.2) instead of the normal one (`minimumHiss`, 0.035). Its whole-sound hiss is about
+    /// 0.12: its first part is breath-like (about 0.2), but its louder last part (from 7.8 s) is low rumble (under 0.08),
+    /// like air hitting the microphone. Breathe out 2 is even less hissy than the 0.2 bar (about 0.17) and counted,
+    /// because it rose from a quiet value the detector heard, so only the 0.035 bar applied.
+    @Test func breathOutOneBeganUnderTheCoachSoTheStricterHissBarDroppedIt() {
+        let points = Self.rows.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+        let quiet = BreathingActivityDetector.quietLevel(of: points, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
+        let bar = max(quiet, BreathingActivityDetector.quietFloor) * BreathingActivityDetector.thresholdMultiple
+        // The coach's stretch just before: its last value is already over the bar.
+        let coachTail = Self.rows.filter { $0.t > 6.88 && $0.t < 6.93 }
+        #expect(coachTail.count == 1 && coachTail.allSatisfy { $0.coachIgnored && $0.envelope > bar })
+        // What the detector kept of Breathe out 1: 6.955 s to 8.555 s, all over the bar, the coach on either side.
+        let kept = Self.rows.filter { $0.t > 6.93 && $0.t < 8.58 }
+        #expect(kept.count == 33)
+        #expect(kept.allSatisfy { !$0.coachIgnored && $0.envelope > bar }, "\(bar)")
+        #expect(Self.rows.first { $0.t > 8.58 }?.coachIgnored == true, "the coach's next line covers its fall")
+        let keptPoints = points.filter { $0.t > 6.93 && $0.t < 8.58 }
+        let whole = BreathingActivityDetector.hiss(of: keptPoints[...]) ?? 0
+        #expect(whole > 0.11 && whole < 0.14, "\(whole)")
+        #expect(whole < BreathingActivityDetector.minimumHissAfterCoach)
+        #expect(whole > BreathingActivityDetector.minimumHiss * 3, "it would pass the normal bar easily")
+        let first = BreathingActivityDetector.hiss(of: keptPoints.filter { $0.t < 7.78 }[...]) ?? 0
+        let last = BreathingActivityDetector.hiss(of: keptPoints.filter { $0.t >= 7.78 }[...]) ?? 0
+        #expect(first > 0.19 && first < 0.22, "\(first)")
+        #expect(last < 0.08, "\(last)")
+        let loudestFirst = keptPoints.filter { $0.t < 7.78 }.map(\.rms).max() ?? 0
+        let loudestLast = keptPoints.filter { $0.t >= 7.78 }.map(\.rms).max() ?? 0
+        #expect(loudestLast > loudestFirst * 1.5, "the rumble is the louder part: \(loudestLast) vs \(loudestFirst)")
+        // Breathe out 2: from the quiet (13.505 s) to its fall (15.105 s); whole-sound hiss about 0.17, and it counted.
+        let outTwo = points.filter { $0.t > 13.48 && $0.t < 15.08 }
+        let outTwoHiss = BreathingActivityDetector.hiss(of: outTwo[...]) ?? 0
+        #expect(outTwoHiss > 0.15 && outTwoHiss < BreathingActivityDetector.minimumHissAfterCoach, "\(outTwoHiss)")
+        #expect(BreathDetectFixtureTests.judge(Self.rows, pace: .standard)[3].detected)
+    }
+
+    /// A second way the coach costs a breath, seen in the simulator runs of 2026-12-21 and then found in Joel's 23:57 run
+    /// (2026-12-13, coach on, speaker, fan on, breathing). The room-background bar (step 1 of the fan fix) is twice the
+    /// quietest 0.4 s of the 8 s before a sound rose, from the values the detector kept. With the coach on, the quiet
+    /// moments between breaths fall under the coach's lines (the coach speaks at the turns), so what is left is mostly
+    /// breath and the bar climbs. 23:57's Breathe out 2 (12.904 s to 13.654 s, under the coach's line at its start) is
+    /// over the "Get comfortable" bar for 15 values and very hissy (about 0.48), but the background had climbed to 1.83x
+    /// that bar, and it clears the raised bar for under 5 values, so it is missed. ROADMAP item 21 had it as "too quiet".
+    @Test func withTheCoachOnTheRoomBackgroundBarCanClimbOverABreath() {
+        let rows = BreathDetectFixtures.coachOnBreathingSpeakerFanOnF
+        let kept = rows.filter { !$0.coachIgnored }.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+        let quiet = BreathingActivityDetector.quietLevel(of: kept, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
+        let gcBar = max(quiet, BreathingActivityDetector.quietFloor) * BreathingActivityDetector.thresholdMultiple
+        let rise = 12.904
+        #expect(rows.first { $0.t > 12.85 && $0.t < 12.9 }?.coachIgnored == true, "it began under the coach's line")
+        let background = BreathingActivityDetector.background(before: rise, in: kept.filter { $0.t < rise }) ?? 0
+        let raisedBar = max(quiet, BreathingActivityDetector.quietFloor, background)
+            * BreathingActivityDetector.thresholdMultiple
+        let piece = kept.filter { $0.t >= rise && $0.t < 13.66 }
+        #expect(piece.count == 16)
+        #expect(piece.filter { $0.envelope > gcBar }.count == 15, "\(gcBar)")
+        #expect(piece.filter { $0.envelope > raisedBar }.count < BreathingActivityDetector.sustainCount, "\(raisedBar)")
+        #expect(raisedBar / gcBar > 1.8 && raisedBar / gcBar < 1.86, "\(raisedBar / gcBar)")
+        #expect((BreathingActivityDetector.hiss(of: piece[...]) ?? 0) > 0.45)
+        #expect(!BreathDetectFixtureTests.judge(rows, pace: .standard)[3].detected)
+    }
+}
+
 // MARK: - Paced Breathing fixes, revision 2 (Joel, 2026-12-11)
 
 @MainActor

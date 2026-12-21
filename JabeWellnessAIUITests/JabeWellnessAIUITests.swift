@@ -565,6 +565,55 @@ final class JabeWellnessAIUITests: XCTestCase {
         attach(app, "completion-2-not-counted-scrolled")
     }
 
+    // Joel, 2026-12-21: run the real Paced Breathing exercise in the simulator with breath sounds reaching the microphone.
+    // A harness, not a check: it runs only when the runner has JABE_SIM_BREATH set (xcodebuild passes
+    // TEST_RUNNER_JABE_SIM_BREATH=coachOff or coachOn), and is skipped in every normal run. It opens Breathing with
+    // `-breathDetectLog`, picks Standard (and Alex when coachOn), turns detection on and starts. A script on the Mac
+    // watches the app's Documents for the new breath-detect CSV and plays breath sounds through the Mac's speakers into
+    // its microphone on the pacer's timing (docs/agent-logs/2026-12-21-paced-breathing-152708-sim-run/). This test only
+    // waits for the session to finish; what counted is read from the CSV. No chat message is sent.
+    func testBreathingSimulatorBreathRun() throws {
+        let mode = ProcessInfo.processInfo.environment["JABE_SIM_BREATH"] ?? ""
+        try XCTSkipUnless(mode == "coachOff" || mode == "coachOn", "Harness only: set TEST_RUNNER_JABE_SIM_BREATH")
+        let app = XCUIApplication()
+        app.launchArguments += ["-breathDetectLog"]
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 30), "Tab bar should appear after the splash")
+        app.tabBars.buttons["Exercises"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Paced Breathing'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        dismissBreathingGuideIfPresent(app)
+        XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
+        app.segmentedControls["breathingPace"].buttons["Standard"].tap()
+        if mode == "coachOn" { app.buttons["breathingPickAlex"].tap() }
+        app.switches["breathingMicToggle"].firstMatch.tap()
+        let proceed = app.buttons["breathingMicContinue"]
+        if proceed.waitForExistence(timeout: 3) {
+            proceed.tap()
+            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+            if allow.waitForExistence(timeout: 5) { allow.tap() }
+        }
+        app.swipeDown()
+        attach(app, "sim-breath-0-setup-\(mode)")
+        app.buttons["breathingStart"].tap()
+        let circle = app.otherElements["breathingCircle"]
+        XCTAssertTrue(circle.waitForExistence(timeout: 5))
+        // Standard: 3 s "Get comfortable", 12 s of phases, up to 1 s more for the last breath.
+        let done = NSPredicate(format: "value == 'Well done' OR value == 'Session ended'")
+        let popUp = app.alerts["Session ended"]
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline, !done.evaluate(with: circle), !popUp.exists { usleep(200_000) }
+        attach(app, "sim-breath-1-finished-\(mode)")
+        if popUp.exists { popUp.buttons["OK"].tap() }
+        XCTAssertTrue(waitForValue(circle, "Well done", timeout: 3) || waitForValue(circle, "Session ended", timeout: 3),
+                      "The session finished on its timer: \(circle.value ?? "nil")")
+        app.swipeUp()
+        attach(app, "sim-breath-2-result-\(mode)")
+    }
+
     /// The guide shows on the first open of Breathing; tests that are about the exercise close it.
     private func dismissBreathingGuideIfPresent(_ app: XCUIApplication) {
         let skip = app.buttons["breathingGuideSkip"]
