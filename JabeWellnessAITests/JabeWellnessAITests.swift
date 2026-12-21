@@ -5121,6 +5121,69 @@ struct BreathEveningRunsDecember21Tests {
     }
 }
 
+/// Joel's release retest on the iPhone 11, 2026-12-22 03:33-03:34 (Debug build of f3335ec, speaker, coach on, a fan on,
+/// breathing): 033350 and 033420, both 4 of 4 and counted. Paced Breathing detection was accepted for release on these two
+/// (docs/agent-logs/2026-12-22-paced-breathing-release-ready.md). They pin what the phone did, so a later change that
+/// loses a phase of either shows up here.
+@MainActor
+struct BreathReleaseRetestDecember22Tests {
+    typealias Row = BreathDetectFixtures.Row
+
+    static let runs: [(name: String, rows: [Row])] = [
+        ("033350 fan", BreathDetectFixtures.coachOnSpeakerFanDecember22A),
+        ("033420 fan", BreathDetectFixtures.coachOnSpeakerFanDecember22B),
+    ]
+
+    /// Through the session model, as on the phone: all 4 phases heard and with breathing, and the session counted.
+    /// The per-phase judge agrees on every phase it can see: 033420's last value is at 14.93 s, before the end of its last
+    /// phase (15 s), so the judge stops at 3; the model finishes the phase as the app does and finds its breath.
+    @Test func joelsTwoReleaseRunsReplayAsOnThePhone() {
+        for run in Self.runs {
+            #expect(run.rows.count == 278 && run.rows.contains { $0.coachIgnored } && run.rows.contains { $0.hiss > 0 },
+                    "\(run.name)")
+            let (model, _) = BreathDetectFixtureTests.run(run.rows, pace: .standard,
+                                                         defaults: BreathDetectFixtureTests.defaults())
+            #expect(model.heardPhases == 4 && model.phasesWithBreathing == 4 && model.sessionCounted, "\(run.name)")
+            let judged = BreathDetectFixtureTests.judge(run.rows, pace: .standard)
+            #expect(judged.count >= 3 && judged.allSatisfy { $0.heard && $0.detected }, "\(run.name): \(judged)")
+        }
+        #expect(BreathDetectFixtureTests.judge(BreathDetectFixtures.coachOnSpeakerFanDecember22A, pace: .standard).count == 4)
+    }
+
+    /// The fan was louder at the microphone in 033350 (quiet level 0.0025, about 2.3 times 231402's) than in 033420
+    /// (0.0011). Every breath still cleared the bar: the closest was 033350's Breathe in 2, at about 1.46 times it.
+    @Test func everyBreathClearedTheBarWithTheFanOn() {
+        let windows = [(3.0, 6.0), (6.0, 9.0), (9.0, 12.0), (12.0, 15.0)]
+        let a = BreathDetectFixtures.coachOnSpeakerFanDecember22A
+        let b = BreathDetectFixtures.coachOnSpeakerFanDecember22B
+        #expect(abs((BreathEveningRunsDecember21Tests.quietLevel(a) ?? 0) - 0.00248) < 0.00002)
+        #expect(abs((BreathEveningRunsDecember21Tests.quietLevel(b) ?? 0) - 0.00115) < 0.00002)
+        for (name, rows, floor) in [("033350", a, Float(1.4)), ("033420", b, Float(2.3))] {
+            for (from, to) in windows {
+                let peak = BreathEveningRunsDecember21Tests.peakOverBar(rows, from: from, to: to)
+                #expect(peak > floor, "\(name) \(from)-\(to): \(peak)")
+            }
+        }
+    }
+
+    /// The sign (fixed in f3335ec) lit once for each of the four breaths, never before the first breath was noticed:
+    /// four separate lit stretches in each run, the first after Breathe in began (3 s).
+    @Test func theSignLitOnceForEachOfTheFourBreaths() {
+        for run in Self.runs {
+            let (_, lit) = BreathDetectFixtureTests.run(run.rows, pace: .standard,
+                                                       defaults: BreathDetectFixtureTests.defaults())
+            var stretches = 0
+            var previous = -1.0
+            for t in lit {
+                if t - previous > 0.075 { stretches += 1 }
+                previous = t
+            }
+            #expect(stretches == 4, "\(run.name): \(lit)")
+            #expect((lit.first ?? 0) > BreathingPlan.leadInSeconds, "\(run.name): \(lit)")
+        }
+    }
+}
+
 // MARK: - The real audio path, offline (Joel, 2026-12-21: "find more ways")
 
 /// Sound, not numbers: 48 kHz samples made here (a quiet room, a voice-like coach line, breaths), turned into 50 ms values
