@@ -2467,7 +2467,7 @@ struct BreathingSessionModelTests {
         #expect(step >= 150)                                                 // 15 s: 3 s lead-in, 12 s of breaths
     }
 
-    @Test func breathingActivityIsShownOnlyWhileTheMicrophoneIsOnAndResetsEachPhase() {
+    @Test func breathingActivityIsShownOnlyWhileTheMicrophoneIsOnAndForASecondAfterEachBreath() {
         let now = FakeBreathingNow()
         let model = Self.make(FakeBreathingPermission(.granted), FakeBreathingMicrophone(), now)
         model.setMicAssist(true)
@@ -2494,8 +2494,11 @@ struct BreathingSessionModelTests {
         #expect(model.activityDetected)
         feed(seconds: 0.9, envelope: 0.01)                                   // into "Breathe out"
         #expect(model.phase == .breatheOut(1))
-        #expect(!model.activityDetected)                                     // each phase starts clear
-        feed(seconds: 1, envelope: 0.05)                                     // a breath out
+        // 2026-12-21 (Joel's 231402): the sign stays on for its second across the turn (it was cut off here before)...
+        #expect(model.activityDetected)
+        feed(seconds: 0.2, envelope: 0.01)
+        #expect(!model.activityDetected)                                     // ...and then goes off
+        feed(seconds: 0.8, envelope: 0.05)                                   // a breath out
         feed(seconds: 0.1, envelope: 0.01)
         #expect(model.phase == .breatheOut(1))
         #expect(model.activityDetected)
@@ -4977,6 +4980,144 @@ struct BreathCoachOnFixDecember21Tests {
         #expect(judged.map(\.detected) == [true, true, true, true], "\(judged.map(\.detected))")
         let (model, _) = BreathDetectFixtureTests.run(rumble, pace: .standard, defaults: BreathDetectFixtureTests.defaults())
         #expect(model.heardPhases == 3 && model.phasesWithBreathing == 3 && model.sessionCounted)
+    }
+}
+
+// MARK: - Joel's four evening runs, 2026-12-21 (fan on; "sometimes it detects, sometimes not")
+
+/// Joel's iPhone 11 runs of the evening of 2026-12-21 (Debug build of 34cca91, speaker, coach on, breathing): 220115
+/// (late breaths), 220143 (mouth breaths out), 220219 (Slower) and 231402 (a fan on behind him). He reported the
+/// exercise as inconsistent with the fan on. The detector was not: 231402 found a breath in every phase, every one 4 to 32
+/// times the bar, and the fan never raised it. What he saw was the sign: it lit for 0, 0.55, 1.05 and 0.1 s in the four
+/// phases, because a breath noticed only when the coach's line ended (more than 1 s after it ended) never lit it, and the
+/// phase turn cut off one that ended near it. Analysis: docs/agent-logs/2026-12-21-paced-breathing-fan-noise.md.
+@MainActor
+struct BreathEveningRunsDecember21Tests {
+    typealias Row = BreathDetectFixtures.Row
+
+    static let runs: [(name: String, rows: [Row], pace: BreathingPace, heard: [Bool], detected: [Bool], withBreathing: Int)] = [
+        ("220115 late", BreathDetectFixtures.coachOnSpeakerLateDecember21, .standard,
+         [false, true, true, true], [true, false, true, true], 2),
+        ("220143 mouth", BreathDetectFixtures.coachOnSpeakerMouthDecember21, .standard,
+         [true, true, true, true], [true, true, true, true], 4),
+        ("220219 Slower", BreathDetectFixtures.coachOnSpeakerSlowerDecember21, .slower, [true, true], [true, true], 2),
+        ("231402 fan", BreathDetectFixtures.coachOnSpeakerFanDecember21, .standard,
+         [true, true, true, true], [true, true, true, true], 4),
+    ]
+
+    /// The replay gives exactly what the phone logged: every phase's "heard" and "detected", and the session result.
+    @Test func joelsFourEveningRunsReplayAsOnThePhone() {
+        for run in Self.runs {
+            #expect(run.rows.contains { $0.coachIgnored } && run.rows.contains { $0.hiss > 0 }, "\(run.name)")
+            let judged = BreathDetectFixtureTests.judge(run.rows, pace: run.pace)
+            #expect(judged.map(\.heard) == run.heard, "\(run.name): \(judged.map(\.heard))")
+            #expect(judged.map(\.detected) == run.detected, "\(run.name): \(judged.map(\.detected))")
+            let (model, _) = BreathDetectFixtureTests.run(run.rows, pace: run.pace,
+                                                         defaults: BreathDetectFixtureTests.defaults())
+            #expect(model.heardPhases == run.heard.filter { $0 }.count, "\(run.name)")
+            #expect(model.phasesWithBreathing == run.withBreathing && model.sessionCounted, "\(run.name)")
+        }
+    }
+
+    static func quietLevel(_ rows: [Row]) -> Float? {
+        var detector = BreathingActivityDetector(leadInSeconds: BreathingPlan.leadInSeconds)
+        for row in rows where row.t < BreathingPlan.leadInSeconds && !row.coachIgnored {
+            detector.add(MicBreathEnvelopeFollower.Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss))
+        }
+        return detector.baseline
+    }
+
+    /// The loudest value the detector kept in `from..<to`, over the "Get comfortable" bar (twice the quiet level).
+    static func peakOverBar(_ rows: [Row], from: Double, to: Double) -> Float {
+        let bar = (quietLevel(rows) ?? 1) * BreathingActivityDetector.thresholdMultiple
+        let peak = rows.filter { $0.t >= from && $0.t < to && !$0.coachIgnored }.map(\.envelope).max() ?? 0
+        return peak / bar
+    }
+
+    /// 231402: the fan barely reached the iPhone's microphone (quiet level 0.00106, a quarter of 220115's 0.0047) and
+    /// every breath was at least 4 times the bar, so with this fan the loudness bar was not what made it look uneven.
+    @Test func withTheFanOfRun231402EveryBreathWasFarOverTheBar() {
+        let fan = BreathDetectFixtures.coachOnSpeakerFanDecember21
+        let quiet = Self.quietLevel(fan) ?? 0
+        #expect(abs(quiet - 0.001064) < 0.00002, "\(quiet)")
+        #expect((Self.quietLevel(BreathDetectFixtures.coachOnSpeakerLateDecember21) ?? 0) > 4 * quiet)
+        for (from, to) in [(3.0, 6.0), (6.0, 9.0), (9.0, 12.0), (12.0, 15.0)] {
+            #expect(Self.peakOverBar(fan, from: from, to: to) > 4, "\(from)-\(to): \(Self.peakOverBar(fan, from: from, to: to))")
+        }
+    }
+
+    /// The known limit, on the phone: 220115's Breathe out 1 was a real, hissy breath out (7.6-8.6 s) that stayed under
+    /// the bar: 83% of it in its hissy part, 93% with a short low-hiss bump at 8.46 s (the room was louder that time:
+    /// quiet level 0.0047). Nothing in this task changes it (see the log, decision 1).
+    @Test func theSoftBreathOutOf220115StaysUnderTheBar() {
+        let late = BreathDetectFixtures.coachOnSpeakerLateDecember21
+        let hissyPart = Self.peakOverBar(late, from: 7.6, to: 8.45)
+        #expect(hissyPart > 0.8 && hissyPart < 0.86, "\(hissyPart)")
+        let peak = Self.peakOverBar(late, from: 7.6, to: 8.65)
+        #expect(peak > 0.9 && peak < 1, "\(peak)")
+        #expect(BreathDetectFixtureTests.judge(late, pace: .standard)[1].detected == false)
+    }
+
+    /// 220143's mouth breath out 1 began under the coach and, as a whole, is low hiss (about 0.067): it counts only on
+    /// the 12-21 hissy core.
+    @Test func theMouthBreathOutOf220143CountsThoughItIsLowHissAsAWhole() {
+        let mouth = BreathDetectFixtures.coachOnSpeakerMouthDecember21
+        let points = mouth.filter { $0.t >= 6.89 && $0.t < 7.74 && !$0.coachIgnored }
+            .map { MicBreathEnvelopeFollower.Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+        let hiss = BreathingActivityDetector.hiss(of: points[...]) ?? 1
+        #expect(hiss < BreathingActivityDetector.minimumHissAfterCoach, "\(hiss)")
+        #expect(BreathDetectFixtureTests.judge(mouth, pace: .standard)[1].detected)
+    }
+
+    /// How many of the values in `from..<to` had the sign lit.
+    static func litValues(_ lit: [Double], from: Double, to: Double) -> Int {
+        lit.filter { $0 >= from && $0 < to }.count
+    }
+
+    /// The fix (2026-12-21): every breath that counts lights the sign for `holdSeconds` from the moment the app notices
+    /// it, across the turn into the next phase. 231402: the breath in noticed at 6.90 s when the coach's line ended (it
+    /// ended at 5.60 s, under the line) used to light nothing; the breath out that ended at 8.45 s was cut off at the turn
+    /// (9.0 s). 152708 (12-21 afternoon, same build) had the same two. The last breath out of a session still lights only
+    /// until the session ends: "Well done" takes over.
+    @Test func everyBreathThatCountsLightsTheSignForASecond() {
+        let fan = BreathDetectFixtures.coachOnSpeakerFanDecember21
+        let (fanModel, fanLit) = BreathDetectFixtureTests.run(fan, pace: .standard,
+                                                             defaults: BreathDetectFixtureTests.defaults())
+        #expect(fanModel.phasesWithBreathing == 4)
+        for (from, to) in [(6.9, 7.9), (8.45, 9.45), (10.65, 11.65)] {
+            #expect(Self.litValues(fanLit, from: from, to: to) >= 18, "231402 \(from)-\(to): \(fanLit)")
+        }
+        #expect(fanLit.allSatisfy { $0 >= 6.9 }, "nothing before the first breath was noticed: \(fanLit)")
+        let afternoon = BreathDetectFixtures.coachOnBreathingSpeakerDecember21
+        let (model, lit) = BreathDetectFixtureTests.run(afternoon, pace: .standard,
+                                                       defaults: BreathDetectFixtureTests.defaults())
+        #expect(model.phasesWithBreathing == 4)
+        // Breathe in 1 (4.41-5.55 s) noticed at 6.96 s; Breathe out 1 (6.96-8.61 s) noticed at 10.01 s; Breathe in 2.
+        for (from, to) in [(6.96, 7.96), (10.01, 11.0), (11.3, 12.3)] {
+            #expect(Self.litValues(lit, from: from, to: to) >= 18, "152708 \(from)-\(to): \(lit)")
+        }
+    }
+
+    /// The sign still means "this counted" (decision 13 (b)) and never lights with nobody breathing: Joel's not-breathing
+    /// device runs that have a coach or a fan, and the simulator's coach-on silence and fan runs.
+    @Test func theSignStillNeverLightsWithNobodyBreathing() {
+        let silent: [(String, [Row], BreathingPace)] = [
+            ("noBreathing", BreathDetectFixtures.noBreathing, .standard),
+            ("silentFanStandard", BreathDetectFixtures.silentFanStandard, .standard),
+            ("silentSlower", BreathDetectFixtures.silentSlower, .slower),
+            ("silentFanGustsStandard", BreathDetectFixtures.silentFanGustsStandard, .standard),
+            ("silentFanGustsStandardB", BreathDetectFixtures.silentFanGustsStandardB, .standard),
+            ("silentNoFanStandardA", BreathDetectFixtures.silentNoFanStandardA, .standard),
+            ("silentFanCoachOffStandard", BreathDetectFixtures.silentFanCoachOffStandard, .standard),
+            ("silentFanCoachOffSlower", BreathDetectFixtures.silentFanCoachOffSlower, .slower),
+            ("simCoachOnSilence", BreathDetectFixtures.simCoachOnSilence, .standard),
+            ("simCoachOnFanSilence", BreathDetectFixtures.simCoachOnFanSilence, .standard),
+        ]
+        for (name, rows, pace) in silent {
+            let (model, lit) = BreathDetectFixtureTests.run(rows, pace: pace, defaults: BreathDetectFixtureTests.defaults())
+            #expect(model.phasesWithBreathing == 0, "\(name)")
+            #expect(lit.isEmpty, "\(name): lit at \(lit)")
+        }
     }
 }
 

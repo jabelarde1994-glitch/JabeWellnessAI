@@ -787,13 +787,21 @@ nonisolated struct BreathingActivityDetector: Sendable {
     /// breath that counts (`breaths(in:)`): for this phase, or for the phase just before (a slow breath that ends just
     /// after its cue counts there). "Get comfortable" is never judged, so a sound from it never lights the sign.
     func isActive(in window: BreathingWindow, at t: Double) -> Bool {
-        guard t.isFinite else { return false }
+        countingBreaths(in: window, at: t).contains { $0.end >= window.start && $0.end >= t - Self.holdSeconds }
+    }
+
+    /// The breaths found by `t` that count for `window` or for the phase just before it (`breaths(in:)`): the ones that
+    /// may light the sign while `window` is the current phase. "Get comfortable" is never judged, so a sound from it is
+    /// never one. Since 2026-12-21 (Joel's 231402, a fan on: "sometimes it detects, sometimes not") the session lights
+    /// the sign for each of them from the moment it is first found (`BreathingSessionModel.refreshActivity()`).
+    func countingBreaths(in window: BreathingWindow, at t: Double) -> [BreathingWindow] {
+        guard t.isFinite else { return [] }
         let length = window.end - window.start
-        guard length.isFinite, length > 0 else { return false }
+        guard length.isFinite, length > 0 else { return [] }
         var counting = breaths(in: window)
         let previous = BreathingWindow(start: window.start - length, end: window.start)
         if previous.start >= leadInSeconds - 1e-9 { counting += breaths(in: previous) }
-        return counting.contains { $0.end >= window.start && $0.end <= t && $0.end >= t - Self.holdSeconds }
+        return counting.filter { $0.end <= t }
     }
 }
 
@@ -1415,6 +1423,8 @@ final class BreathingSessionModel: ObservableObject {
         lastCueCheck = -Double.infinity
         elapsed = 0
         activityDetected = false
+        signShownBreaths = []
+        signOffAt = -Double.infinity
         breathNotDetected = false
         awaitingLastBreath = false
         newBadge = nil
@@ -1599,12 +1609,27 @@ final class BreathingSessionModel: ObservableObject {
         refreshActivity()
     }
 
+    /// The sign (Joel, 2026-12-21, run 231402: "sometimes it detects, sometimes not"). Each breath that counts
+    /// (`countingBreaths(in:at:)`) lights it for `holdSeconds` from the moment it is first found, not from its end, and
+    /// the turn into the next phase does not put it out. Until then it lit only while the breath's END was less than
+    /// `holdSeconds` ago and in the current phase, so in 231402 every phase counted but the sign lit for 0, 0.55, 1.05
+    /// and 0.1 s: a breath that ran into the coach's next line is found only when that line ends, more than a second
+    /// after it ended (never lit), and one that ended near the turn was cut off there. It still lights only after a
+    /// breath has ended (2026-12-11) and only for a breath that counts (decision 13 (b)); nothing about the count
+    /// changes. Each breath lights it once (`signShownBreaths`, by its start time on the session clock).
+    private var signShownBreaths: Set<Double> = []
+    private var signOffAt = -Double.infinity
+
     private func refreshActivity() {
         guard micActive, let window = plan.detectionWindow(at: elapsed) else {
             activityDetected = false
             return
         }
-        activityDetected = detector.isActive(in: window, at: elapsed)
+        for breath in detector.countingBreaths(in: window, at: elapsed) where !signShownBreaths.contains(breath.start) {
+            signShownBreaths.insert(breath.start)
+            signOffAt = max(signOffAt, elapsed + BreathingActivityDetector.holdSeconds)
+        }
+        activityDetected = elapsed < signOffAt
         if activityDetected { breathNotDetected = false }
     }
 
@@ -1665,6 +1690,7 @@ final class BreathingSessionModel: ObservableObject {
 
     private func stopMic() {
         activityDetected = false
+        signOffAt = -Double.infinity            // a breath already shown stays shown (`signShownBreaths`)
         breathNotDetected = false
         micHeardFrom = nil
         guard micActive else { return }
