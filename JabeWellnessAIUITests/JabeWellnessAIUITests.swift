@@ -572,11 +572,19 @@ final class JabeWellnessAIUITests: XCTestCase {
     // watches the app's Documents for the new breath-detect CSV and plays breath sounds through the Mac's speakers into
     // its microphone on the pacer's timing (docs/agent-logs/2026-12-21-paced-breathing-152708-sim-run/). This test only
     // waits for the session to finish; what counted is read from the CSV. No chat message is sent.
+    // Since 2026-12-21 (the coach-on fix) also: JABE_SIM_PACE (Standard, Slower or Natural; default Standard),
+    // JABE_SIM_COACH (Alex or Jabe; default Alex) and JABE_SIM_COACH_VOLUME (0 to 1, the DEBUG-only -breathCoachVolume).
     func testBreathingSimulatorBreathRun() throws {
-        let mode = ProcessInfo.processInfo.environment["JABE_SIM_BREATH"] ?? ""
+        let environment = ProcessInfo.processInfo.environment
+        let mode = environment["JABE_SIM_BREATH"] ?? ""
         try XCTSkipUnless(mode == "coachOff" || mode == "coachOn", "Harness only: set TEST_RUNNER_JABE_SIM_BREATH")
+        let pace = environment["JABE_SIM_PACE"] ?? "Standard"
+        let coach = environment["JABE_SIM_COACH"] ?? "Alex"
         let app = XCUIApplication()
         app.launchArguments += ["-breathDetectLog"]
+        if let volume = environment["JABE_SIM_COACH_VOLUME"], Float(volume) != nil {
+            app.launchArguments += ["-breathCoachVolume", volume]
+        }
         app.launch()
         dismissOnboardingIfPresent(app)
 
@@ -587,8 +595,8 @@ final class JabeWellnessAIUITests: XCTestCase {
         row.tap()
         dismissBreathingGuideIfPresent(app)
         XCTAssertTrue(app.buttons["breathingStart"].waitForExistence(timeout: 10))
-        app.segmentedControls["breathingPace"].buttons["Standard"].tap()
-        if mode == "coachOn" { app.buttons["breathingPickAlex"].tap() }
+        app.segmentedControls["breathingPace"].buttons[pace].tap()
+        if mode == "coachOn" { app.buttons["breathingPick\(coach)"].tap() }
         app.switches["breathingMicToggle"].firstMatch.tap()
         let proceed = app.buttons["breathingMicContinue"]
         if proceed.waitForExistence(timeout: 3) {
@@ -601,10 +609,10 @@ final class JabeWellnessAIUITests: XCTestCase {
         app.buttons["breathingStart"].tap()
         let circle = app.otherElements["breathingCircle"]
         XCTAssertTrue(circle.waitForExistence(timeout: 5))
-        // Standard: 3 s "Get comfortable", 12 s of phases, up to 1 s more for the last breath.
+        // Standard: 3 s "Get comfortable", 12 s of phases, up to 1 s more for the last breath; Natural: 2 minutes.
         let done = NSPredicate(format: "value == 'Well done' OR value == 'Session ended'")
         let popUp = app.alerts["Session ended"]
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = Date().addingTimeInterval(pace == "Natural" ? 150 : 30)
         while Date() < deadline, !done.evaluate(with: circle), !popUp.exists { usleep(200_000) }
         attach(app, "sim-breath-1-finished-\(mode)")
         if popUp.exists { popUp.buttons["OK"].tap() }

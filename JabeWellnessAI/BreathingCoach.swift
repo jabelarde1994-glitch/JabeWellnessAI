@@ -249,6 +249,9 @@ final class SystemBreathingCoachVoice: NSObject, BreathingCoachSpeaking, AVSpeec
         utterance.voice = voice
         utterance.rate = BreathingCoachScript.voiceRate
         utterance.preUtteranceDelay = BreathingCoachScript.preLineDelay
+        #if DEBUG
+        if let volume = BreathingDetectLog.coachVolume { utterance.volume = volume }   // simulator runs only
+        #endif
         current = ObjectIdentifier(utterance)
         onSpeakingChange?(true)
         // The engine reports to whoever spoke last (the delegate is weak, so a closed screen's voice just drops out).

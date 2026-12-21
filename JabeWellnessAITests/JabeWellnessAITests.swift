@@ -3693,10 +3693,11 @@ struct BreathDetectFixtureTests {
         return windows.map { window in
             while next < rows.count, rows[next].t < window.end {
                 let row = rows[next]
+                let point = Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss)
                 if !row.coachIgnored {
-                    detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss))
+                    detector.add(point)
                 } else {
-                    detector.skipCoachValue()                  // as the app does (minimumHissAfterCoach)
+                    detector.skipCoachValue(heard: point)      // as the app does (minimumHissAfterCoach, background)
                 }
                 next += 1
             }
@@ -3811,10 +3812,11 @@ struct BreathDetectFixtureTests {
                 let row = rows[next]
                 if row.t >= window.end, detector.isSettled(window, at: row.t)
                     || row.t >= plan.totalSeconds + BreathingActivityDetector.fallGraceSeconds { break }
+                let point = Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss)
                 if !row.coachIgnored {
-                    detector.add(Point(t: row.t, rms: row.rms, envelope: row.envelope, hiss: row.hiss))
+                    detector.add(point)
                 } else {
-                    detector.skipCoachValue()                  // as the app does (minimumHissAfterCoach)
+                    detector.skipCoachValue(heard: point)      // as the app does (minimumHissAfterCoach, background)
                 }
                 next += 1
             }
@@ -3928,8 +3930,9 @@ struct BreathDetectFixtureTests {
     static let coachOnRuns: [(name: String, rows: [Row], phone: [Bool], now: [Bool])] = [
         ("005137 AirPods fan on", BreathDetectFixtures.coachOnAirPodsFanOnA,
          [true, true, true, true], [true, true, true, true]),
+        // 005843: Breathe in 1 added by the 2026-12-21 fix (its breath began under the coach; hissy core).
         ("005843 AirPods fan on", BreathDetectFixtures.coachOnAirPodsFanOnB,
-         [false, false, true, false], [false, false, true, false]),
+         [false, false, true, false], [true, false, true, false]),
         ("005915 AirPods fan on", BreathDetectFixtures.coachOnAirPodsFanOnC,
          [false, false, false, false], [false, false, false, false]),
         ("010033 AirPods fan off", BreathDetectFixtures.coachOnAirPodsFanOff,
@@ -3948,11 +3951,14 @@ struct BreathDetectFixtureTests {
         // 17:28 regression guard (coach on, fan on, breathing): all four phases counted on the phone and must stay so.
         ("172812 speaker fan on", BreathDetectFixtures.coachOnBreathingSpeakerFanOnD,
          [true, true, true, true], [true, true, true, true]),
-        // 23:57 run: Breathe out 1 is asserted in its own test; Breathe out 2 is still missed (quiet, held).
+        // 23:57 run: both breaths out added by the 2026-12-21 fix. Breathe out 1 (began under the coach, whole-sound
+        // hiss 0.08) on its hissy core; Breathe out 2 (hiss 0.48) because the room's background now reads the quiet
+        // heard under the coach's lines too, so it no longer climbs to 1.83x.
         ("235740 speaker fan on", BreathDetectFixtures.coachOnBreathingSpeakerFanOnF,
-         [true, false, true, false], [true, false, true, false]),
+         [true, false, true, false], [true, true, true, true]),
+        // 17:19 run: Breathe out 2 (began under the coach, whole-sound hiss 0.126) added by the 2026-12-21 fix.
         ("171906 speaker fan on", BreathDetectFixtures.coachOnBreathingSpeakerFanOnC,
-         [true, false, true, false], [true, true, true, false]),
+         [true, false, true, false], [true, true, true, true]),
     ]
 
     /// Before the change the numbers gave back exactly what the phone did (32 of 32 phases). Since it, the only
@@ -3975,9 +3981,9 @@ struct BreathDetectFixtureTests {
             #expect(model.phasesWithBreathing == found, "\(run.name): \(model.phasesWithBreathing)")
             #expect(model.sessionCounted == (found >= 2), "\(run.name)")
         }
-        #expect(added == ["010033 phase 1", "010033 phase 2", "010033 phase 4", "010115 phase 1", "010115 phase 2",
-                          "010115 phase 3", "010115 phase 4", "010153 phase 1", "010153 phase 2", "010153 phase 3",
-                          "171906 phase 2"],
+        #expect(added == ["005843 phase 1", "010033 phase 1", "010033 phase 2", "010033 phase 4", "010115 phase 1",
+                          "010115 phase 2", "010115 phase 3", "010115 phase 4", "010153 phase 1", "010153 phase 2",
+                          "010153 phase 3", "235740 phase 2", "235740 phase 4", "171906 phase 2", "171906 phase 4"],
                 "\(added)")
     }
 
@@ -4037,8 +4043,11 @@ struct BreathDetectFixtureTests {
     /// sounds over the threshold are short (at most 4 values over the bar) or fan-like (hiss 0.013), so nothing in them
     /// can be told from the fan.
     static let coachOnBreathingRuns: [(name: String, rows: [Row], heard: [Bool], phone: [Bool], now: [Bool])] = [
+        // 040059: Breathe in 2 (began under the coach, hissy core of 20 values, whole-sound hiss 0.11) added by the
+        // 2026-12-21 fix; so is a breath in Breathe in 1, which was not heard (the coach covered most of it), so it
+        // does not count.
         ("040059 speaker fan on", BreathDetectFixtures.coachOnBreathingSpeakerFanOn,
-         [false, true, true, true], [false, false, false, true], [false, true, false, true]),
+         [false, true, true, true], [false, false, false, true], [true, true, true, true]),
         ("040136 AirPods fan on", BreathDetectFixtures.coachOnBreathingAirPodsFanOnA,
          [true, true, true, true], [false, false, false, false], [false, false, false, false]),
         ("040209 AirPods fan on", BreathDetectFixtures.coachOnBreathingAirPodsFanOnB,
@@ -4065,14 +4074,12 @@ struct BreathDetectFixtureTests {
     /// Joel's 2026-12-13 23:57 run (coach on, speaker, fan on, breathing): Breathe out 1 (phase 2) rises under the coach's
     /// line, and the coach's next line covers its fall. Its middle is hissy (0.1 to 0.45); its whole-sound hiss, weighted
     /// by loudness, is 0.08, because its loudest values are low-hiss. Breathe out 2 is not asserted (quiet, held).
+    /// Was a known issue until the 2026-12-21 fix (Joel labelled every 00:51-01:03 and later coach-on run as breathing on
+    /// 2026-12-16). It now counts on its hissy core: 19 values with a hiss of at least `hissyCoreHiss` (0.1).
     @Test func aBreathOutUnderTheCoachWhoseFallTheCoachCoversStillCounts() {
-        // Known issue, not fixed: a fix that counts this breath lowers the hiss bar, and that moved other coach-on runs
-        // whose labels (breathing or not) Joel has not given yet. Remove the wrapper when those are known.
-        withKnownIssue("Breathe out 1 of 23:57 (fall covered by the coach, loudness-weighted hiss 0.08)") {
-            let judged = Self.judge(BreathDetectFixtures.coachOnBreathingSpeakerFanOnF, pace: .standard)
-            #expect(judged.map(\.heard) == [true, true, true, true])
-            #expect(judged[1].detected, "Breathe out 1 should count: \(judged.map(\.detected))")
-        }
+        let judged = Self.judge(BreathDetectFixtures.coachOnBreathingSpeakerFanOnF, pace: .standard)
+        #expect(judged.map(\.heard) == [true, true, true, true])
+        #expect(judged[1].detected, "Breathe out 1 should count: \(judged.map(\.detected))")
     }
 
     @Test func joelsCoachOnBreathsThatBeganUnderTheCoachNowCount() {
@@ -4081,7 +4088,7 @@ struct BreathDetectFixtureTests {
             #expect(judged.map(\.heard) == run.heard, "\(run.name): \(judged.map(\.heard))")
             #expect(judged.map(\.detected) == run.now, "\(run.name): \(judged.map(\.detected)), phone \(run.phone)")
             let (model, _) = Self.run(run.rows, pace: .standard, defaults: Self.defaults())
-            let found = run.now.filter { $0 }.count
+            let found = zip(run.heard, run.now).filter { $0 && $1 }.count   // only heard phases count
             #expect(model.status == .finished, "\(run.name)")
             #expect(model.phasesWithBreathing == found, "\(run.name): \(model.phasesWithBreathing)")
             #expect(model.sessionCounted == (found >= 2), "\(run.name)")
@@ -4661,17 +4668,19 @@ struct CoachOnSpeakerRunDecember21Tests {
     typealias Row = BreathDetectFixtures.Row
     static let rows = BreathDetectFixtures.coachOnBreathingSpeakerDecember21
 
-    @Test func joelsDecember21RunReplaysAsOnThePhone() {
+    /// On the phone (build of 3f8e367): 3 of 4, Breathe out 1 missed. Since the 2026-12-21 fix: 4 of 4 (Breathe out 1
+    /// counts on its hissy core, below).
+    @Test func joelsDecember21RunNowFindsAllFourPhases() {
         #expect(Self.rows.count == 280)
         #expect(Self.rows.filter(\.coachIgnored).count == 113)
         let judged = BreathDetectFixtureTests.judge(Self.rows, pace: .standard)
         #expect(judged.map(\.heard) == [true, true, true, true], "\(judged.map(\.heard))")
-        #expect(judged.map(\.detected) == [true, false, true, true], "\(judged.map(\.detected))")
+        #expect(judged.map(\.detected) == [true, true, true, true], "\(judged.map(\.detected))")
         let defaults = BreathDetectFixtureTests.defaults()
         let (model, lit) = BreathDetectFixtureTests.run(Self.rows, pace: .standard, defaults: defaults)
         #expect(model.status == .finished)
         #expect(model.heardPhases == 4)
-        #expect(model.phasesWithBreathing == 3)
+        #expect(model.phasesWithBreathing == 4)
         #expect(model.sessionCounted)
         #expect(BreathingStreak.load(from: defaults).current == 1)
         #expect(!lit.isEmpty)
@@ -4684,7 +4693,9 @@ struct CoachOnSpeakerRunDecember21Tests {
     /// 0.12: its first part is breath-like (about 0.2), but its louder last part (from 7.8 s) is low rumble (under 0.08),
     /// like air hitting the microphone. Breathe out 2 is even less hissy than the 0.2 bar (about 0.17) and counted,
     /// because it rose from a quiet value the detector heard, so only the 0.035 bar applied.
-    @Test func breathOutOneBeganUnderTheCoachSoTheStricterHissBarDroppedIt() {
+    /// Since the 2026-12-21 fix such a sound also counts when it has a hissy core (`hissyCoreHiss`, `sustainCount` values),
+    /// the same test the coach-gap rule already used: this one has 18 hissy values, so Breathe out 1 now counts.
+    @Test func breathOutOneBeganUnderTheCoachAndNowCountsOnItsHissyCore() {
         let points = Self.rows.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
         let quiet = BreathingActivityDetector.quietLevel(of: points, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
         let bar = max(quiet, BreathingActivityDetector.quietFloor) * BreathingActivityDetector.thresholdMultiple
@@ -4708,6 +4719,10 @@ struct CoachOnSpeakerRunDecember21Tests {
         let loudestFirst = keptPoints.filter { $0.t < 7.78 }.map(\.rms).max() ?? 0
         let loudestLast = keptPoints.filter { $0.t >= 7.78 }.map(\.rms).max() ?? 0
         #expect(loudestLast > loudestFirst * 1.5, "the rumble is the louder part: \(loudestLast) vs \(loudestFirst)")
+        let core = keptPoints.filter { $0.hiss >= BreathingActivityDetector.hissyCoreHiss }.count
+        #expect(core == 18, "\(core)")
+        #expect(core >= BreathingActivityDetector.sustainCount)
+        #expect(BreathDetectFixtureTests.judge(Self.rows, pace: .standard)[1].detected, "the fix: it counts")
         // Breathe out 2: from the quiet (13.505 s) to its fall (15.105 s); whole-sound hiss about 0.17, and it counted.
         let outTwo = points.filter { $0.t > 13.48 && $0.t < 15.08 }
         let outTwoHiss = BreathingActivityDetector.hiss(of: outTwo[...]) ?? 0
@@ -4722,7 +4737,10 @@ struct CoachOnSpeakerRunDecember21Tests {
     /// breath and the bar climbs. 23:57's Breathe out 2 (12.904 s to 13.654 s, under the coach's line at its start) is
     /// over the "Get comfortable" bar for 15 values and very hissy (about 0.48), but the background had climbed to 1.83x
     /// that bar, and it clears the raised bar for under 5 values, so it is missed. ROADMAP item 21 had it as "too quiet".
-    @Test func withTheCoachOnTheRoomBackgroundBarCanClimbOverABreath() {
+    /// The 2026-12-21 fix: the coach's voice can only add sound, so the quietest stretch heard UNDER a coach line still says
+    /// how quiet the room is. The background now reads every value heard (kept or under the coach), so here it is the
+    /// room's own quiet (about 1x) and Breathe out 2 counts.
+    @Test func withTheCoachOnTheRoomBackgroundBarNoLongerClimbsOverABreath() {
         let rows = BreathDetectFixtures.coachOnBreathingSpeakerFanOnF
         let kept = rows.filter { !$0.coachIgnored }.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
         let quiet = BreathingActivityDetector.quietLevel(of: kept, leadInSeconds: BreathingPlan.leadInSeconds) ?? 1
@@ -4738,7 +4756,409 @@ struct CoachOnSpeakerRunDecember21Tests {
         #expect(piece.filter { $0.envelope > raisedBar }.count < BreathingActivityDetector.sustainCount, "\(raisedBar)")
         #expect(raisedBar / gcBar > 1.8 && raisedBar / gcBar < 1.86, "\(raisedBar / gcBar)")
         #expect((BreathingActivityDetector.hiss(of: piece[...]) ?? 0) > 0.45)
-        #expect(!BreathDetectFixtureTests.judge(rows, pace: .standard)[3].detected)
+        // Every value heard, the coach's stretches included (11.6 s to 12.85 s is the room at about 1.05x the quiet).
+        let heard = rows.map { Point(t: $0.t, rms: $0.rms, envelope: $0.envelope, hiss: $0.hiss) }
+        let roomBackground = BreathingActivityDetector.background(before: rise, in: heard.filter { $0.t < rise }) ?? 0
+        let roomBar = max(quiet, BreathingActivityDetector.quietFloor, roomBackground)
+            * BreathingActivityDetector.thresholdMultiple
+        #expect(roomBar / gcBar < 1.15, "\(roomBar / gcBar)")
+        #expect(piece.filter { $0.envelope > roomBar }.count >= BreathingActivityDetector.sustainCount, "\(roomBar)")
+        #expect(BreathDetectFixtureTests.judge(rows, pace: .standard)[3].detected, "the fix: it counts")
+    }
+}
+
+// MARK: - Coach-on fix (Joel, 2026-12-21: detect his breaths in and out with the coach on and off)
+
+/// Two changes, both only for sounds heard around the coach's lines, and both can only ADD breaths (with the coach off
+/// nothing changes): (1) a sound that began under the coach's line also counts when it has a hissy core of its own
+/// (`sustainCount` values with a hiss of at least `hissyCoreHiss`, each louder than the room's quiet level itself), not
+/// only with a whole-sound hiss of `minimumHissAfterCoach`; (2) the
+/// room's background reads the values heard under the coach's lines too (`skipCoachValue(heard:)`), so it no longer
+/// climbs when the quiet moments fall under them. Analysis: docs/agent-logs/2026-12-21-paced-breathing-coach-on-off-fix.md.
+@MainActor
+struct BreathCoachOnFixDecember21Tests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    typealias Row = BreathDetectFixtures.Row
+
+    /// A quiet room (0.01, hiss 0.1) with a 3 s lead-in; the coach's line covers 2.5 s to 3.8 s; a sound already going
+    /// when it ends: `head` values at 0.03 with hiss `headHiss`, then 16 values at 0.08 with hiss 0.03 (a loud low
+    /// rumble, like breath air on the microphone), then the quiet again.
+    static func underTheCoach(headHiss: Float, head: Int = 8) -> [BreathingWindow] {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for step in 0..<160 {
+            let t = Double(step) * 0.05
+            let quiet = Point(t: t, rms: 0.01, envelope: 0.01, hiss: 0.1)
+            if t >= 2.5 - 1e-9 && t < 3.8 - 1e-9 {
+                detector.skipCoachValue(heard: quiet)
+                continue
+            }
+            let into = Int(((t - 3.8) / 0.05).rounded())
+            if into >= 0 && into < head {
+                detector.add(Point(t: t, rms: 0.03, envelope: 0.03, hiss: headHiss))
+            } else if into >= head && into < head + 16 {
+                detector.add(Point(t: t, rms: 0.08, envelope: 0.08, hiss: 0.03))
+            } else {
+                detector.add(quiet)
+            }
+        }
+        return detector.breaths()
+    }
+
+    /// Like Joel's 152708 and 23:57 Breathe out 1: breath-like at its start, a louder rumble at its end. Its whole-sound
+    /// hiss (weighted by loudness) is about 0.08, under the after-coach bar, but it has a hissy core of 8 values.
+    @Test func aBreathUnderTheCoachWithARumblingEndCountsOnItsHissyCore() {
+        #expect(Self.underTheCoach(headHiss: 0.3).count == 1)
+    }
+
+    /// The coach's own voice and air on the microphone are low hiss throughout (0.01 to 0.06 on the iPhone 11): no
+    /// hissy core, so such a sound going on after the coach's line still never counts.
+    @Test func aLowHissSoundUnderTheCoachStillDoesNot() {
+        #expect(Self.underTheCoach(headHiss: 0.08).isEmpty)
+        #expect(Self.underTheCoach(headHiss: 0.3, head: 4).isEmpty, "4 hissy values are not a core")
+    }
+
+    /// A loud coach line ends and the app starts listening while the smoothed loudness is still falling from it: each
+    /// 50 ms value's own sound is just the room (0.01, the room's own hiss 0.12, at the hissy-core bar), but the smoothed
+    /// line stays over the bar for 8 values. Found by BreathAudioPathTests (coach bleed at 30x and 100x the room, the
+    /// coach's end reported 0.2 to 0.35 s early). Not a breath: the values of a hissy core must be louder than the room
+    /// themselves, not only through the smoothing's memory of the coach.
+    @Test func theSmoothingsFallAfterALoudCoachLineIsNotAHissyCore() {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        var envelope: Float = 0.01
+        for step in 0..<160 {
+            let t = Double(step) * 0.05
+            if t >= 2.5 - 1e-9 && t < 3.8 - 1e-9 {
+                envelope = 0.3                                                // the coach's line, loud
+                detector.skipCoachValue(heard: Point(t: t, rms: 0.3, envelope: 0.3, hiss: 0.03))
+                continue
+            }
+            envelope += MicBreathEnvelope.alpha() * (0.01 - envelope)        // falls back to the room
+            detector.add(Point(t: t, rms: 0.01, envelope: envelope, hiss: 0.12))
+        }
+        #expect(detector.breaths().isEmpty, "\(detector.breaths())")
+    }
+
+    /// Breaths of 0.05 kept, the quiet between them always under the coach's lines (heard at `coachLevel`), then a quiet
+    /// moment of 0.3 s heard and a softer breath (0.03, hiss 0.4) at 13.3 s to 14.5 s. Whether that breath counts.
+    static func softBreathAfterCoachCoveredQuiet(coachLevel: Float, tellsTheDetector: Bool = true) -> Bool {
+        var detector = BreathingActivityDetector(leadInSeconds: 3)
+        for step in 0..<320 {
+            let t = Double(step) * 0.05 + 1e-6
+            let quiet = Point(t: t, rms: 0.01, envelope: 0.01, hiss: 0.1)
+            if t < 3 {
+                detector.add(quiet)
+                continue
+            }
+            if t < 13 {
+                let inCycle = (t - 3).truncatingRemainder(dividingBy: 2.5)
+                if inCycle < 1.5 {
+                    detector.add(Point(t: t, rms: 0.05, envelope: 0.05, hiss: 0.4))
+                } else if tellsTheDetector {
+                    detector.skipCoachValue(heard: Point(t: t, rms: coachLevel, envelope: coachLevel, hiss: 0.03))
+                } else {
+                    detector.skipCoachValue()
+                }
+                continue
+            }
+            let soft = t >= 13.3 && t < 14.5
+            detector.add(soft ? Point(t: t, rms: 0.03, envelope: 0.03, hiss: 0.4) : quiet)
+        }
+        return detector.breaths().contains { $0.start > 13.2 && $0.start < 13.4 }
+    }
+
+    /// The room's background now reads the quiet heard under the coach's lines, so it stays at the room (0.01) and the
+    /// soft breath (3x the room) counts. Told only "a value was dropped" (as before the fix), the background is the
+    /// breaths' own 0.05, its bar 0.1, and the breath is missed: the 23:57 Breathe out 2 case.
+    @Test func quietHeardUnderTheCoachKeepsTheRoomBackgroundDown() {
+        #expect(Self.softBreathAfterCoachCoveredQuiet(coachLevel: 0.01))
+        #expect(!Self.softBreathAfterCoachCoveredQuiet(coachLevel: 0.01, tellsTheDetector: false))
+    }
+
+    /// The coach's voice can only add sound. A loud voice under the coach's lines (0.2) never lowers the background
+    /// below what the kept values already gave, so it changes nothing.
+    @Test func aLoudCoachVoiceChangesNothing() {
+        #expect(!Self.softBreathAfterCoachCoveredQuiet(coachLevel: 0.2))
+    }
+
+    /// Every device run, before (a7698d6) and after the fix: phases with breathing (Y) per Breathe in / Breathe out
+    /// (Natural: per 4 s stretch). Only additions, all in coach-on runs Joel breathed in; no run where he was NOT breathing
+    /// changes (the two false phases there, 044432 and 044546, were there before and their sessions did not count).
+    static let allRuns: [(name: String, rows: [Row], pace: BreathingPace, before: String, after: String)] = [
+        ("breathing", BreathDetectFixtures.breathing, .standard, "--YY", "--YY"),
+        ("noBreathing", BreathDetectFixtures.noBreathing, .standard, "----", "----"),
+        ("silentFanStandard", BreathDetectFixtures.silentFanStandard, .standard, "----", "----"),
+        ("silentSlower", BreathDetectFixtures.silentSlower, .slower, "--", "--"),
+        ("naturalBreathing", BreathDetectFixtures.naturalBreathing, .natural, "-YYYYYYYYYY", "-YYYYYYYYYY"),
+        ("breathingFanCoachOff", BreathDetectFixtures.breathingFanCoachOff, .standard, "YYYY", "YYYY"),
+        ("coachOnFirstTest", BreathDetectFixtures.coachOnFirstTest, .standard, "----", "----"),
+        ("everyPhaseBreathedOutOneMissed", BreathDetectFixtures.everyPhaseBreathedOutOneMissed, .standard, "YYYY", "YYYY"),
+        ("everyPhaseBreathedInOneMissed", BreathDetectFixtures.everyPhaseBreathedInOneMissed, .standard, "YYYY", "YYYY"),
+        ("everyPhaseBreathedQuietOuts", BreathDetectFixtures.everyPhaseBreathedQuietOuts, .standard, "Y-Y-", "Y-Y-"),
+        ("silentNoFanStandardA", BreathDetectFixtures.silentNoFanStandardA, .standard, "----", "----"),
+        ("silentNoFanStandardB", BreathDetectFixtures.silentNoFanStandardB, .standard, "----", "----"),
+        ("silentFanGustsStandard", BreathDetectFixtures.silentFanGustsStandard, .standard, "----", "----"),
+        ("breathingFanOffTwoOfFour", BreathDetectFixtures.breathingFanOffTwoOfFour, .standard, "Y-Y-", "Y-Y-"),
+        ("breathingFanOffThreeOfFour", BreathDetectFixtures.breathingFanOffThreeOfFour, .standard, "Y-YY", "Y-YY"),
+        ("breathingFanOffFourOfFour", BreathDetectFixtures.breathingFanOffFourOfFour, .standard, "YYYY", "YYYY"),
+        ("silentNoFanStandardC", BreathDetectFixtures.silentNoFanStandardC, .standard, "----", "----"),
+        ("silentNoFanStandardD", BreathDetectFixtures.silentNoFanStandardD, .standard, "-Y--", "-Y--"),
+        ("silentFanGustsStandardB", BreathDetectFixtures.silentFanGustsStandardB, .standard, "----", "----"),
+        ("silentFanGustsStandardC", BreathDetectFixtures.silentFanGustsStandardC, .standard, "--Y-", "--Y-"),
+        ("breathingFanOnA", BreathDetectFixtures.breathingFanOnA, .standard, "YYYY", "YYYY"),
+        ("breathingFanOnB", BreathDetectFixtures.breathingFanOnB, .standard, "YYYY", "YYYY"),
+        ("coachOnAirPodsFanOnA", BreathDetectFixtures.coachOnAirPodsFanOnA, .standard, "YYYY", "YYYY"),
+        ("coachOnAirPodsFanOnB", BreathDetectFixtures.coachOnAirPodsFanOnB, .standard, "--Y-", "Y-Y-"),
+        ("coachOnAirPodsFanOnC", BreathDetectFixtures.coachOnAirPodsFanOnC, .standard, "----", "----"),
+        ("coachOnAirPodsFanOff", BreathDetectFixtures.coachOnAirPodsFanOff, .standard, "YYYY", "YYYY"),
+        ("coachOnSpeakerFanOffA", BreathDetectFixtures.coachOnSpeakerFanOffA, .standard, "YYYY", "YYYY"),
+        ("coachOnSpeakerFanOffB", BreathDetectFixtures.coachOnSpeakerFanOffB, .standard, "YYYY", "YYYY"),
+        ("coachOnSpeakerFanOnA", BreathDetectFixtures.coachOnSpeakerFanOnA, .standard, "YYYY", "YYYY"),
+        ("coachOnSpeakerFanOnB", BreathDetectFixtures.coachOnSpeakerFanOnB, .standard, "-Y--", "-Y--"),
+        ("coachOnBreathingSpeakerFanOn", BreathDetectFixtures.coachOnBreathingSpeakerFanOn, .standard, "-Y-Y", "YYYY"),
+        ("coachOnBreathingAirPodsFanOnA", BreathDetectFixtures.coachOnBreathingAirPodsFanOnA, .standard, "----", "----"),
+        ("coachOnBreathingAirPodsFanOnB", BreathDetectFixtures.coachOnBreathingAirPodsFanOnB, .standard, "----", "----"),
+        ("silentFanCoachOffStandard", BreathDetectFixtures.silentFanCoachOffStandard, .standard, "----", "----"),
+        ("silentFanCoachOffSlower", BreathDetectFixtures.silentFanCoachOffSlower, .slower, "--", "--"),
+        ("silentFanCoachOffNatural", BreathDetectFixtures.silentFanCoachOffNatural, .natural, "------", "------"),
+        ("coachOnBreathingSpeakerFanOnB", BreathDetectFixtures.coachOnBreathingSpeakerFanOnB, .standard, "Y-Y-", "Y-Y-"),
+        ("coachOnBreathingSpeakerFanOnC", BreathDetectFixtures.coachOnBreathingSpeakerFanOnC, .standard, "YYY-", "YYYY"),
+        ("coachOnBreathingSpeakerFanOnD", BreathDetectFixtures.coachOnBreathingSpeakerFanOnD, .standard, "YYYY", "YYYY"),
+        ("coachOnBreathingSpeakerFanOnE", BreathDetectFixtures.coachOnBreathingSpeakerFanOnE, .standard, "YYY-", "YYYY"),
+        ("coachOnBreathingSpeakerFanOnF", BreathDetectFixtures.coachOnBreathingSpeakerFanOnF, .standard, "Y-Y-", "YYYY"),
+        ("breathingAirPodsFanOnStandard", BreathDetectFixtures.breathingAirPodsFanOnStandard, .standard, "YYYY", "YYYY"),
+        ("breathingAirPodsFanOnNatural", BreathDetectFixtures.breathingAirPodsFanOnNatural, .natural, "Y-YY", "Y-YY"),
+        ("breathingAirPodsFanOnSlower", BreathDetectFixtures.breathingAirPodsFanOnSlower, .slower, "YY", "YY"),
+        ("breathingSpeakerFanOnStandard", BreathDetectFixtures.breathingSpeakerFanOnStandard, .standard, "YYYY", "YYYY"),
+        ("breathingSpeakerFanOnSlower", BreathDetectFixtures.breathingSpeakerFanOnSlower, .slower, "YY", "YY"),
+        ("breathingSpeakerFanOffSlower", BreathDetectFixtures.breathingSpeakerFanOffSlower, .slower, "YY", "YY"),
+        ("coachOnBreathingSpeakerDecember21", BreathDetectFixtures.coachOnBreathingSpeakerDecember21, .standard, "Y-YY", "YYYY"),
+    ]
+
+    @Test func everyDeviceRunOnlyGainsPhasesAndNoSilentRunChanges() {
+        #expect(Self.allRuns.count == 48)
+        var gained: [String] = []
+        var silentFalse = 0
+        for run in Self.allRuns {
+            let judged = BreathDetectFixtureTests.judge(run.rows, pace: run.pace)
+            let now = String(judged.map { $0.detected ? "Y" : "-" })
+            #expect(now == run.after, "\(run.name): \(now)")
+            for (index, (b, a)) in zip(run.before, run.after).enumerated() where b != a {
+                #expect(b == "-" && a == "Y", "\(run.name) phase \(index + 1): only additions")
+                gained.append("\(run.name) \(index + 1)")
+            }
+            if run.name.hasPrefix("silent") || run.name == "noBreathing" {
+                #expect(run.before == run.after, "\(run.name): a no-breathing run must not change")
+                silentFalse += run.after.filter { $0 == "Y" }.count
+            }
+        }
+        #expect(gained.count == 8, "\(gained)")
+        #expect(silentFalse == 2, "the two known false phases (044432, 044546); neither session counted")
+    }
+
+    /// Three simulator runs of the fixed build (synthetic sound through the Mac's speakers into its microphone, so NOT a
+    /// person and NOT an iPhone). The only coach-on runs with nobody breathing that have the hiss column: the coach's
+    /// voice comes back into the microphone, alone and over a fan, and nothing counts. And the 152708 case made again
+    /// (a breath out with a rumbling end, still going when the next line starts): every heard phase counts.
+    @Test func theSimulatorRunsOfTheFixedBuildReplayAsTheyRan() {
+        let silent: [(String, [Row])] = [("s01 coach on, silence", BreathDetectFixtures.simCoachOnSilence),
+                                         ("s06 coach on, fan", BreathDetectFixtures.simCoachOnFanSilence)]
+        for (name, rows) in silent {
+            #expect(rows.contains { $0.coachIgnored } && rows.contains { $0.hiss > 0 }, "\(name)")
+            let judged = BreathDetectFixtureTests.judge(rows, pace: .standard)
+            #expect(judged.map(\.heard) == [false, true, true, true], "\(name): \(judged.map(\.heard))")
+            #expect(judged.allSatisfy { !$0.detected }, "\(name): \(judged.map(\.detected))")
+            let (model, lit) = BreathDetectFixtureTests.run(rows, pace: .standard, defaults: BreathDetectFixtureTests.defaults())
+            #expect(model.phasesWithBreathing == 0 && !model.sessionCounted, "\(name)")
+            #expect(lit.isEmpty, "\(name): lit at \(lit)")
+        }
+        let rumble = BreathDetectFixtures.simCoachOnRumbleBreathing
+        let judged = BreathDetectFixtureTests.judge(rumble, pace: .standard)
+        #expect(judged.map(\.heard) == [false, true, true, true])
+        #expect(judged.map(\.detected) == [true, true, true, true], "\(judged.map(\.detected))")
+        let (model, _) = BreathDetectFixtureTests.run(rumble, pace: .standard, defaults: BreathDetectFixtureTests.defaults())
+        #expect(model.heardPhases == 3 && model.phasesWithBreathing == 3 && model.sessionCounted)
+    }
+}
+
+// MARK: - The real audio path, offline (Joel, 2026-12-21: "find more ways")
+
+/// Sound, not numbers: 48 kHz samples made here (a quiet room, a voice-like coach line, breaths), turned into 50 ms values
+/// by the app's own MicBreathEnvelopeFollower (loudness, smoothing, hiss) and fed to the real session model, with the
+/// coach's lines spoken at the model's own cues and ignored exactly as the app does. Good evidence that the pieces fit
+/// together and that a coach voice coming back into the microphone (coach bleed) is not taken for breathing at any
+/// level; weak evidence for the bars themselves (made-up sounds, no real microphone or room: those need the iPhone).
+/// Nothing here is recorded or saved. Python twin with the Mac's own voices: docs/agent-logs/2026-12-21-paced-breathing-
+/// coach-on-off-fix/offline/.
+@MainActor
+struct BreathAudioPathTests {
+    typealias Point = MicBreathEnvelopeFollower.Point
+    static let rate = 48_000.0
+    static let seconds = 16.5
+    static let room: Float = 0.0008          // the iPhone 11's quiet room (BreathDetectFixtures: 0.0005 to 0.002)
+
+    /// Seeded noise, so every run is the same.
+    struct Noise {
+        var state: UInt64
+        mutating func uniform() -> Double {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return (Double(state >> 11) + 0.5) / Double(1 << 53)
+        }
+        mutating func gauss() -> Float {
+            Float((-2 * log(uniform())).squareRoot() * cos(2 * Double.pi * uniform()))
+        }
+    }
+
+    /// Noise through a one-pole low-pass (`smooth`), scaled to rms `level`: 0.98 gives a room's hiss (about 0.1), 0.55
+    /// a breath's (about 0.47, like Joel's breaths in: 0.45 to 0.53).
+    static func noise(count: Int, smooth: Float, level: Float, seed: UInt64) -> [Float] {
+        var rng = Noise(state: seed)
+        var y: Float = 0
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            y = smooth * y + (1 - smooth) * rng.gauss()
+            out[i] = y
+        }
+        let rms = MicBreathEnvelope.rms(out)
+        return rms > 0 ? out.map { $0 * level / rms } : out
+    }
+
+    /// A voice-like line (0.7 s): a 160 Hz buzz with 20 harmonics in three syllable swells, with a short hissy "th" at
+    /// its start and a hissy "t" at its end (as in "Breathe out"), scaled to rms `level`.
+    static func coachLine(level: Float, seed: UInt64) -> [Float] {
+        let count = Int(0.7 * rate)
+        var rng = Noise(state: seed)
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let t = Double(i) / rate
+            var v = 0.0
+            for n in 1...20 { v += sin(2 * Double.pi * 160 * Double(n) * t * (1 + 0.01 * sin(2 * Double.pi * 5 * t))) / Double(n) }
+            let swell = pow(abs(sin(Double.pi * t / 0.7 * 3)), 0.6)
+            out[i] = Float(v * swell)
+            if t < 0.06 || t > 0.66 { out[i] += rng.gauss() * 0.5 }      // "th", "t": noise bursts
+        }
+        let rms = MicBreathEnvelope.rms(out)
+        return out.map { $0 * level / rms }
+    }
+
+    /// Breaths as in the simulator's tracks: in 3.3-5.6 and 9.3-11.6 s, out 6.3-8.7 and 12.3-14.7 s, each a smooth rise
+    /// and fall peaking at `peak` (rms).
+    static func breaths(count: Int, peak: Float) -> [Float] {
+        let hiss = noise(count: count, smooth: 0.55, level: 1, seed: 11)
+        let spans = [(3.3, 5.6), (6.3, 8.7), (9.3, 11.6), (12.3, 14.7)]
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let t = Double(i) / rate
+            for (a, b) in spans where t >= a && t < b {
+                out[i] = hiss[i] * peak * Float(pow(sin(Double.pi * (t - a) / (b - a)), 0.8))
+            }
+        }
+        return out
+    }
+
+    /// One Standard session, detection on, through the real envelope follower and session model. With `coachLevel`
+    /// the coach (Alex) speaks each cue: the line's sound starts 0.1 s after the cue, and the model is told it stopped
+    /// `reportedEarly` seconds before its sound really ends (so the end of the voice reaches the detector).
+    static func session(coachLevel: Float?, breathPeak: Float?, reportedEarly: Double = 0)
+        -> (model: BreathingSessionModel, lit: [Double]) {
+        let count = Int(seconds * rate)
+        var samples = noise(count: count, smooth: 0.98, level: room, seed: 3)
+        if let breathPeak {
+            for (i, v) in breaths(count: count, peak: breathPeak).enumerated() { samples[i] += v }
+        }
+        let now = FakeBreathingNow()
+        let voice = FakeBreathingCoachVoice()
+        let model = BreathingSessionModel(microphone: FakeBreathingMicrophone(), permission: FakeBreathingPermission(.granted),
+                                          route: FakeBreathingRoute(false), soundPlayer: FakeBreathingSoundPlayer(),
+                                          coachVoice: voice, defaults: BreathDetectFixtureTests.defaults(), now: { now.date })
+        model.pace = .standard
+        if coachLevel != nil { model.pickCoach(.alex) }
+        model.setMicAssist(true)
+        model.start()
+        // Where the model's own cues fall: each line said at a cue, its sound from cue + 0.1 s for 0.7 s.
+        var lineEnds: [Double] = []
+        var follower = MicBreathEnvelopeFollower(sampleRate: rate)
+        var points: [Point] = []
+        var clock = 0.0
+        var spoken = 0
+        let buffer = 1_024
+        var start = 0
+        var lit: [Double] = []
+        while start < count, model.status == .running {
+            // Coach lines said so far (the model calls say() on its tick): put their sound into what is still to come.
+            while spoken < voice.said.count, let coachLevel {
+                let cue = clock
+                let line = coachLine(level: coachLevel * room, seed: UInt64(100 + spoken))
+                let from = Int((cue + 0.1) * rate)
+                for (i, v) in line.enumerated() where from + i < count { samples[from + i] += v }
+                lineEnds.append(cue + 0.1 + 0.7 - reportedEarly)
+                spoken += 1
+            }
+            let end = min(count, start + buffer)
+            points = follower.add(Array(samples[start..<end]), startingAt: Int64(start))
+            start = end
+            for point in points {
+                if let stop = lineEnds.first, stop <= point.t {
+                    now.advance(stop - clock)
+                    clock = stop
+                    voice.onSpeakingChange?(false)
+                    lineEnds.removeFirst()
+                }
+                now.advance(point.t - clock)
+                clock = point.t
+                model.receive([point])
+                _ = model.tick()
+                if model.activityDetected { lit.append(point.t) }
+            }
+        }
+        while model.status == .running {
+            now.advance(0.05)
+            _ = model.tick()
+        }
+        return (model, lit)
+    }
+
+    /// Coach on, nobody breathing, the coach's voice coming back into the microphone from as loud as the room's own
+    /// sound (3x) to far louder than any of Joel's runs (100x; his loudest coach stretch was 30x), with the coach's
+    /// end reported on time, 0.2 s early or 0.35 s early (the voice and its echo then reach the detector): no phase has
+    /// breathing, no session counts, the sign never lights.
+    @Test(arguments: [3, 10, 30, 100] as [Float])
+    func coachBleedAloneIsNeverBreathing(level: Float) {
+        for early in [0.0, 0.2, 0.35] {
+            let (model, lit) = Self.session(coachLevel: level, breathPeak: nil, reportedEarly: early)
+            #expect(model.status == .finished, "\(level)x, \(early) s early")
+            #expect(model.heardPhases >= 3, "\(level)x, \(early) s early: \(model.heardPhases)")
+            #expect(model.phasesWithBreathing == 0, "\(level)x, \(early) s early: \(model.phasesWithBreathing)")
+            #expect(!model.sessionCounted, "\(level)x, \(early) s early")
+            #expect(lit.isEmpty, "\(level)x, \(early) s early: lit at \(lit)")
+        }
+    }
+
+    /// Coach off, nobody breathing: nothing.
+    @Test func aQuietRoomAloneIsNeverBreathing() {
+        let (model, lit) = Self.session(coachLevel: nil, breathPeak: nil)
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 0)
+        #expect(!model.sessionCounted)
+        #expect(lit.isEmpty)
+    }
+
+    /// Coach off, breathing (8x the room at the peak): every phase.
+    @Test func breathsWithTheCoachOffAreFoundInEveryPhase() {
+        let (model, lit) = Self.session(coachLevel: nil, breathPeak: 8 * Self.room)
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 4)
+        #expect(model.sessionCounted)
+        #expect(!lit.isEmpty)
+    }
+
+    /// Coach on (10x the room, like Joel's speaker runs), breathing: each breath in and out begins under the coach's
+    /// line, so this is the path the fix changed. Every phase.
+    @Test func breathsWithTheCoachOnAreFoundInEveryPhase() {
+        let (model, lit) = Self.session(coachLevel: 10, breathPeak: 8 * Self.room)
+        #expect(model.heardPhases == 4)
+        #expect(model.phasesWithBreathing == 4, "\(model.phasesWithBreathing)")
+        #expect(model.sessionCounted)
+        #expect(!lit.isEmpty)
     }
 }
 

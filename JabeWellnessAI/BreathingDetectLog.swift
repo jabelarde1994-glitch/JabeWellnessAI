@@ -19,6 +19,16 @@ nonisolated enum BreathingDetectLog {
     static let argument = "-breathDetectLog"
     static var requested: Bool { ProcessInfo.processInfo.arguments.contains(argument) }
 
+    /// `-breathCoachVolume <0...1>` (test builds only, 2026-12-21): the coach's speech volume (AVSpeechUtterance.volume),
+    /// so the simulator runs can try louder and softer coach bleed without changing any Mac or iPhone setting. nil (the
+    /// normal volume) when absent or not a number from 0 to 1.
+    static var coachVolume: Float? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-breathCoachVolume"), index + 1 < arguments.count,
+              let value = Float(arguments[index + 1]), value >= 0, value <= 1 else { return nil }
+        return value
+    }
+
     static let header = "type,t,rms,envelope,baseline,threshold,above,coach_ignored,phase,window_start,window_end,"
         + "heard,detected,not_detected_msg,heard_phases,phases_with_breathing,hiss"
 
