@@ -356,13 +356,17 @@ nonisolated struct BreathingActivityDetector: Sendable {
     private var leadIn: [Point] = []
     private var recent: [Point] = []
     /// For each value in `recent` (same order), the room's background level just before it
-    /// (`background(before:in:)`), worked out once when the value arrives so a breath found once is never lost later.
+    /// (`background(before:in:)`, over `heardValues`: since 2026-12-21 the values heard under the coach's lines too),
+    /// worked out once when the value arrives so a breath found once is never lost later.
     private var backgrounds: [Float?] = []
     /// For each value in `recent` (same order), whether values were dropped for the coach just before it
     /// (`skipCoachValue()`). Always false with the coach off.
     private var followsCoach: [Bool] = []
     /// A value was dropped for the coach since the last value kept.
     private var coachSkipPending = false
+    /// Every value heard in the last `keepSeconds`, the ones under the coach's lines too (`skipCoachValue(heard:)`). Used
+    /// for the room's background only (`background(before:in:)`): never for a breath, the quiet level or `heard(in:)`.
+    private var heardValues: [Point] = []
     /// Where the stretch the quiet level is learned from starts: 0 ("Get comfortable"), or the Resume after the
     /// microphone changed (`relearnQuietLevel(from:)`).
     private var leadInStart = 0.0
@@ -471,19 +475,37 @@ nonisolated struct BreathingActivityDetector: Sendable {
         backgrounds = []
         followsCoach = []
         coachSkipPending = false
+        heardValues = []
     }
 
     /// The session dropped a value because the coach may be speaking (coach on only; BreathingSessionModel.receive).
     /// The next value kept is then the first one after a coach stretch (`minimumHissAfterCoach`).
-    mutating func skipCoachValue() {
+    ///
+    /// Coach-on fix (Joel, 2026-12-21): `point` is what the microphone heard while the coach spoke. It never counts as a
+    /// breath, but the room's background reads it (`heardValues`). The coach's voice can only add sound, so the quietest
+    /// stretch heard under a coach line still says how quiet the room is. Before, the background read the kept values
+    /// only, and with the coach on the quiet moments between breaths fall under the coach's lines (the coach speaks at
+    /// the turns), so the background climbed to the breaths' own level: Joel's 23:57 Breathe out 2 (2026-12-13, hiss
+    /// 0.48) cleared the "Get comfortable" bar for 15 values but not a background of 1.83x it. Reading more values can
+    /// only lower the lowest average, so this can only lower the bar back towards the quiet level, never raise it.
+    mutating func skipCoachValue(heard point: Point? = nil) {
         coachSkipPending = true
+        if let point, point.t.isFinite { remember(point) }
+    }
+
+    /// Adds `point` to `heardValues` and forgets what is older than `keepSeconds`.
+    private mutating func remember(_ point: Point) {
+        heardValues.append(point)
+        let cutoff = point.t - Self.keepSeconds
+        if let first = heardValues.first, first.t < cutoff { heardValues.removeAll { $0.t < cutoff } }
     }
 
     /// `point.t` is on the session clock.
     mutating func add(_ point: Point) {
         guard point.t.isFinite else { return }
         if point.t >= leadInStart, point.t < leadInStart + leadInSeconds { leadIn.append(point) }
-        backgrounds.append(Self.background(before: point.t, in: recent))
+        backgrounds.append(Self.background(before: point.t, in: heardValues))
+        remember(point)
         followsCoach.append(coachSkipPending)
         coachSkipPending = false
         recent.append(point)
@@ -625,11 +647,18 @@ nonisolated struct BreathingActivityDetector: Sendable {
     static let minimumHissAfterCoach: Float = 0.2
 
     /// Whether the sound from `recent[start]` up to (not including) `recent[end]`, which began under the coach's line, is
-    /// hissy enough to be a breath (`minimumHissAfterCoach`).
+    /// hissy enough to be a breath: a whole-sound hiss of `minimumHissAfterCoach`, or (coach-on fix, Joel, 2026-12-21) a
+    /// hissy core (`hasHissyCore(from:to:)`, the test the coach-gap rule already used).
+    ///
+    /// Joel's 12-21 run 152708 (speaker, coach on, breathing): Breathe out 1 began under the coach's "Breathe out". Its
+    /// first part was breath-like (0.21), its louder last part a low rumble (0.08, breath air on the microphone), so its
+    /// whole-sound hiss, weighted by loudness, was 0.12 and it was missed; his 23:57 Breathe out 1 (0.08) the same. Both
+    /// have a hissy core (18 and 19 values of at least `hissyCoreHiss`). The coach's own voice and a fan's air are low
+    /// hiss throughout (0.01 to 0.06 on the iPhone 11), so they have none. Only adds breaths, and only with the coach on.
     private func hissyEnoughAfterCoach(from start: Int, to end: Int) -> Bool {
         guard start < end, recent.indices.contains(start), end <= recent.count,
               let hiss = Self.hiss(of: recent[start..<end]) else { return false }
-        return hiss >= Self.minimumHissAfterCoach
+        return hiss >= Self.minimumHissAfterCoach || hasHissyCore(from: start, to: end)
     }
 
     /// Coach on only (Joel's 05:09:44 run, 2026-12-13, breathing, speaker, fan on: 1 of 4). His breath in rose from
@@ -1540,7 +1569,10 @@ final class BreathingSessionModel: ObservableObject {
                 detector.add(MicBreathEnvelopeFollower.Point(t: t, rms: point.rms, envelope: point.envelope,
                                                              hiss: point.hiss))
             } else {
-                detector.skipCoachValue()                              // coach on only (minimumHissAfterCoach)
+                // Coach on only: never a breath; the room's background still reads it (minimumHissAfterCoach,
+                // skipCoachValue(heard:)).
+                detector.skipCoachValue(heard: MicBreathEnvelopeFollower.Point(t: t, rms: point.rms,
+                                                                               envelope: point.envelope, hiss: point.hiss))
             }
             #if DEBUG
             detectRecorder?.write(BreathingDetectLog.valueRow(
