@@ -648,17 +648,32 @@ nonisolated struct BreathingActivityDetector: Sendable {
 
     /// Whether the sound from `recent[start]` up to (not including) `recent[end]`, which began under the coach's line, is
     /// hissy enough to be a breath: a whole-sound hiss of `minimumHissAfterCoach`, or (coach-on fix, Joel, 2026-12-21) a
-    /// hissy core (`hasHissyCore(from:to:)`, the test the coach-gap rule already used).
+    /// hissy core of its own (`hasOwnHissyCore(from:to:)`).
     ///
     /// Joel's 12-21 run 152708 (speaker, coach on, breathing): Breathe out 1 began under the coach's "Breathe out". Its
     /// first part was breath-like (0.21), its louder last part a low rumble (0.08, breath air on the microphone), so its
     /// whole-sound hiss, weighted by loudness, was 0.12 and it was missed; his 23:57 Breathe out 1 (0.08) the same. Both
     /// have a hissy core (18 and 19 values of at least `hissyCoreHiss`). The coach's own voice and a fan's air are low
-    /// hiss throughout (0.01 to 0.06 on the iPhone 11), so they have none. Only adds breaths, and only with the coach on.
+    /// hiss (the loud values of the coach's lines on Joel's iPhone 11: hiss 0.01 to 0.08, none of 112 at 0.1), so they
+    /// have none. Only adds breaths, and only with the coach on.
     private func hissyEnoughAfterCoach(from start: Int, to end: Int) -> Bool {
         guard start < end, recent.indices.contains(start), end <= recent.count,
               let hiss = Self.hiss(of: recent[start..<end]) else { return false }
-        return hiss >= Self.minimumHissAfterCoach || hasHissyCore(from: start, to: end)
+        return hiss >= Self.minimumHissAfterCoach || hasOwnHissyCore(from: start, to: end)
+    }
+
+    /// Whether the sound from `recent[start]` up to (not including) `recent[end]` has at least `sustainCount` values with
+    /// a hiss of at least `hissyCoreHiss` that are louder than the quiet level themselves (`rms`, not the smoothed
+    /// `envelope`). Just after a loud coach line the smoothed loudness is still falling for a few values while each
+    /// value's own sound is only the room, whose own hiss (0.06 to 0.1 on the iPhone 11) can reach `hissyCoreHiss`: that
+    /// is the smoothing's memory of the coach, not a breath (BreathCoachOnFixDecember21Tests, BreathAudioPathTests).
+    private func hasOwnHissyCore(from start: Int, to end: Int) -> Bool {
+        guard start < end, recent.indices.contains(start), end <= recent.count,
+              let baseline, baseline.isFinite else { return false }
+        let room = max(baseline, Self.quietFloor)
+        return recent[start..<end].filter {
+            $0.hiss.isFinite && $0.hiss >= Self.hissyCoreHiss && $0.rms.isFinite && $0.rms > room
+        }.count >= Self.sustainCount
     }
 
     /// Coach on only (Joel's 05:09:44 run, 2026-12-13, breathing, speaker, fan on: 1 of 4). His breath in rose from
