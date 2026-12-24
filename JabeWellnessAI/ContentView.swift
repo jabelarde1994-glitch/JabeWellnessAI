@@ -1028,6 +1028,16 @@ final class AIService {
     static let offlineMessage =
         "It looks like you're offline. Please check your connection and we'll pick this up. 🌿"
 
+    static let rateLimitedMessage =
+        "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
+
+    /// Every sentence the app appends in place of an AI reply. ChatBubble tags these with an
+    /// accessibility identifier so the UI test can tell a failure from a real answer without
+    /// guessing at wording. Add any new failure sentence here.
+    static let failureMessages: Set<String> = [
+        serviceUnavailableMessage, verificationFailedMessage, offlineMessage, rateLimitedMessage
+    ]
+
     /// Maps a thrown transport or decoding failure onto the sentence the user actually sees.
     ///
     /// `URLSession` throws when the device is offline or the request times out, and `JSONDecoder`
@@ -1058,7 +1068,7 @@ final class AIService {
     static func userFacingError(for statusCode: Int) -> String {
         switch statusCode {
         case 401, 403: return verificationFailedMessage
-        case 429: return "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
+        case 429: return rateLimitedMessage
         default:  return serviceUnavailableMessage
         }
     }
@@ -1427,6 +1437,7 @@ struct ChatBubble: View {
                         Text("Jabe").font(.caption2).fontWeight(.semibold).foregroundColor(.purple)
                     }
                     Text(message.content)
+                        .accessibilityIdentifier(AIService.failureMessages.contains(message.content) ? "chatReplyFailed" : "chatReply")
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                         .foregroundColor(.primary)

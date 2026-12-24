@@ -176,6 +176,28 @@ struct JabeWellnessAITests {
         "API key", "api key", "Groq", "groq", "Secrets", "secrets", "token", "SecretsStore"
     ]
 
+    // The chat UI test tells a failure from a real reply by the "chatReplyFailed" identifier,
+    // which ChatBubble gives to any text in AIService.failureMessages. If a failure sentence is
+    // added or reworded without joining that set, the UI test would pass on a broken chat again.
+    @Test func everyFailureSentenceIsTaggedAsAFailure() async throws {
+        for status in [0, 400, 401, 403, 404, 429, 500, 502, 503] {
+            #expect(AIService.failureMessages.contains(AIService.userFacingError(for: status)),
+                    "HTTP \(status) message is not in AIService.failureMessages")
+        }
+        for code in [URLError.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
+                     .timedOut, .cannotFindHost, .badServerResponse] {
+            let message = AIService.userFacingError(for: URLError(code))
+            #expect(AIService.failureMessages.contains(message), "URLError \(code) message is not tagged")
+        }
+        #expect(AIService.failureMessages.contains(AIService.userFacingError(for: DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "x")))))
+    }
+
+    @Test func aGenuineReplyIsNotTaggedAsAFailure() async throws {
+        let genuine = "That sounds stressful. Interviews can feel big. What part is worrying you most? 🌿"
+        #expect(!AIService.failureMessages.contains(genuine))
+        #expect(!AIService.failureMessages.contains("I'm here for you."))
+    }
+
     @Test func authFailuresDoNotTellUsersToCheckAnAPIKey() async throws {
         for status in [401, 403] {
             let message = AIService.userFacingError(for: status)
