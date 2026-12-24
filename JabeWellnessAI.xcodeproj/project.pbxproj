@@ -304,7 +304,7 @@
 				INFOPLIST_FILE = JabeWellnessAI/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.medical";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Jabe uses the microphone for voice input and, only if you turn it on, to notice breathing activity during Breathing. Breathing sound stays on your iPhone and is never saved or sent.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Jabe Wellness AI uses speech recognition to let you speak your thoughts.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Jabe Wellness uses speech recognition to let you speak your thoughts.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -340,7 +340,7 @@
 				INFOPLIST_FILE = JabeWellnessAI/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.medical";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Jabe uses the microphone for voice input and, only if you turn it on, to notice breathing activity during Breathing. Breathing sound stays on your iPhone and is never saved or sent.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Jabe Wellness AI uses speech recognition to let you speak your thoughts.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Jabe Wellness uses speech recognition to let you speak your thoughts.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";

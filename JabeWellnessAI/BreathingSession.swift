@@ -897,6 +897,9 @@ nonisolated enum BreathingCopy {
     static let safety = "You can stop at any time. If you feel dizzy or light-headed, stop and breathe normally."
     static let ready = "Ready"
     static let paused = "Paused"
+    /// Decision 14: under the circle while paused because the microphone changed. The 3 seconds is the lead-in
+    /// (`BreathingPlan.leadInSeconds`) the quiet level is learned over on Resume.
+    static let micChanged = "Your microphone changed. When you resume, Jabe will listen to the room for 3 seconds first."
     static let finishedDetail = "You took a moment for yourself."
     /// The circle's title when a session with detection on ran to the end but did not count (Option A, 2026-12-08),
     /// in place of "Well done". `notCounted` shows under the circle (since 2026-12-11; was the not-detected message).
@@ -1133,6 +1136,11 @@ final class BreathingSessionModel: ObservableObject {
     @Published private(set) var micAssistOn = false
     @Published private(set) var micNotice: MicNotice?
     @Published private(set) var status: Status = .setup
+    /// Decision 14: the session is paused because the input microphone changed (not a call or a manual Pause), and
+    /// the microphone is still not the one the quiet level came from, so Resume will learn the level again.
+    @Published private(set) var micChangedWhilePaused = false
+    /// This pause began with a microphone change (stays set until Resume or end; the line above follows the route).
+    private var pausedByMicChange = false
     @Published private(set) var elapsed: Double = 0
     @Published private(set) var micActive = false
     @Published private(set) var activityDetected = false
@@ -1466,6 +1474,8 @@ final class BreathingSessionModel: ObservableObject {
         guard status == .paused else { return }
         clock.start(at: now())
         status = .running
+        pausedByMicChange = false
+        micChangedWhilePaused = false
         guard micAssistOn else { return }
         startMic()
         // Decision 5: a different microphone than the quiet level came from (changed mid-session, or while paused):
@@ -1490,6 +1500,8 @@ final class BreathingSessionModel: ObservableObject {
         activityDetected = false
         awaitingLastBreath = false
         showNotCountedNotice = false
+        pausedByMicChange = false
+        micChangedWhilePaused = false
         status = .setup
     }
 
@@ -1570,13 +1582,23 @@ final class BreathingSessionModel: ObservableObject {
     /// (AirPods connecting: Breathing takes their sound only) does nothing. When no microphone was known at Start (the
     /// route can settle just after the microphone starts), the first one seen is taken as the one learned from.
     func audioRouteChanged() {
+        // Paused for a microphone change: the line follows whether the microphone still differs (the old one may be
+        // back by Resume, when nothing is learned again). Pausing and resuming are unchanged.
+        if status == .paused, pausedByMicChange {
+            micChangedWhilePaused = route.inputPortID != learnedInputID
+            return
+        }
         guard status == .running, micActive else { return }
         let input = route.inputPortID
         guard let learned = learnedInputID else {
             learnedInputID = input
             return
         }
-        if input != learned { pause() }
+        if input != learned {
+            pause()
+            pausedByMicChange = true
+            micChangedWhilePaused = true
+        }
     }
 
     /// The quiet level the detector uses now (read only); nil while it is still being learned.

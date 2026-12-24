@@ -46,46 +46,31 @@ final class JabeWellnessAIUITests: XCTestCase {
         textView.typeText("I'm feeling really anxious about my job interview tomorrow")
 
         // SF Symbol "arrow.up" / "plus.bubble" get default accessibility labels "Up" / "Comment"
+        // History: this test passed while chat was returning HTTP 401, twice. First it waited on
+        // staticTexts["Jabe"] (the nav header, always on screen). Then it accepted any text of 60+
+        // characters that lacked three old failure phrases, and the current failure messages
+        // (about 71 characters, reworded) matched that. Now the app tags every assistant bubble
+        // "chatReply", or "chatReplyFailed" when the text is one of AIService.failureMessages,
+        // so nothing here depends on wording. A unit test pins those identifiers to the messages.
+        let replies = app.staticTexts.matching(identifier: "chatReply")
+        let failures = app.staticTexts.matching(identifier: "chatReplyFailed")
+
+        // Count after sending, so an older saved chat's bubbles are not mistaken for the answer.
+        let before = replies.count + failures.count
         app.buttons["Up"].tap()
 
-        // This used to wait on staticTexts["Jabe"], which is ALSO the navigation header —
-        // already on screen before anything is sent, and identical whether the reply is a
-        // real answer or an API error. The test passed while chat was returning HTTP 401.
-        // Assert on the content of the reply instead, and name the failure texts explicitly,
-        // because this test is the documented way to confirm the Groq key works without
-        // anyone reading it.
-        let failureTexts = [
-            "issue with the API key",
-            "Something went wrong",
-            "need a moment to breathe"
-        ]
+        let arrived = NSPredicate { _, _ in replies.count + failures.count > before }
+        let wait = XCTWaiter.wait(
+            for: [XCTNSPredicateExpectation(predicate: arrived, object: nil)], timeout: 40)
+        XCTAssertEqual(wait, .completed,
+            "No assistant reply appeared within 40 seconds.\n\(app.debugDescription)")
 
-        let notAFailure = failureTexts
-            .map { "NOT (label CONTAINS[c] '\($0)')" }
-            .joined(separator: " AND ")
-
-        // XCUITest predicates do NOT support label.length — it throws
-        // XCTElementQueryInvalidPredicate at evaluation time. MATCHES with an ICU regex is
-        // the supported way to express "a substantial reply"; (?s) so newlines count too.
-        let reply = app.staticTexts.matching(
-            NSPredicate(format: "label MATCHES %@ AND NOT (label CONTAINS[c] %@) AND \(notAFailure)",
-                        "(?s).{60,}", "job interview tomorrow")
-        ).firstMatch
-
-        XCTAssertTrue(
-            reply.waitForExistence(timeout: 25),
-            "A genuine AI reply should arrive. If this fails with the error bubble on screen, "
-            + "the Groq API key is being rejected — check GROQ STATUS in the console.\n\(app.debugDescription)"
-        )
-
-        for failureText in failureTexts {
-            XCTAssertFalse(
-                app.staticTexts.matching(
-                    NSPredicate(format: "label CONTAINS[c] %@", failureText)
-                ).firstMatch.exists,
-                "Chat returned an error instead of a reply: \(failureText)"
-            )
-        }
+        XCTAssertEqual(failures.count, 0,
+            "Chat returned an error message instead of a reply: "
+            + "\"\(failures.firstMatch.exists ? failures.firstMatch.label : "?")\". "
+            + "On a simulator this usually means the Worker refused the dev bypass secret (HTTP 401) — "
+            + "check SecretsStore.swift matches the Worker's DEV_BYPASS_SECRET.")
+        XCTAssertGreaterThan(replies.count, 0, "A genuine AI reply should be on screen")
 
         app.buttons["Comment"].tap()
 

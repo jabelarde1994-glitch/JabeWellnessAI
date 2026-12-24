@@ -544,6 +544,21 @@ enum ReviewPromptGate {
     }
 }
 
+/// The short wait before the rating request. The caller keeps the returned task and cancels it when the screen is
+/// left or a new session starts, so the dialog can never appear over something else.
+@MainActor
+enum ReviewPromptDelay {
+    static func start(afterNanoseconds delay: UInt64,
+                      stillWanted: @escaping @MainActor () -> Bool,
+                      ask: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            guard (try? await Task.sleep(nanoseconds: delay)) != nil, !Task.isCancelled else { return }
+            guard stillWanted() else { return }
+            ask()
+        }
+    }
+}
+
 enum ReviewPrompt {
 
     private static let lastAskedKey   = "mm_reviewLastAsked"
@@ -1013,6 +1028,16 @@ final class AIService {
     static let offlineMessage =
         "It looks like you're offline. Please check your connection and we'll pick this up. 🌿"
 
+    static let rateLimitedMessage =
+        "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
+
+    /// Every sentence the app appends in place of an AI reply. ChatBubble tags these with an
+    /// accessibility identifier so the UI test can tell a failure from a real answer without
+    /// guessing at wording. Add any new failure sentence here.
+    static let failureMessages: Set<String> = [
+        serviceUnavailableMessage, verificationFailedMessage, offlineMessage, rateLimitedMessage
+    ]
+
     /// Maps a thrown transport or decoding failure onto the sentence the user actually sees.
     ///
     /// `URLSession` throws when the device is offline or the request times out, and `JSONDecoder`
@@ -1043,7 +1068,7 @@ final class AIService {
     static func userFacingError(for statusCode: Int) -> String {
         switch statusCode {
         case 401, 403: return verificationFailedMessage
-        case 429: return "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
+        case 429: return rateLimitedMessage
         default:  return serviceUnavailableMessage
         }
     }
@@ -1412,6 +1437,7 @@ struct ChatBubble: View {
                         Text("Jabe").font(.caption2).fontWeight(.semibold).foregroundColor(.purple)
                     }
                     Text(message.content)
+                        .accessibilityIdentifier(AIService.failureMessages.contains(message.content) ? "chatReplyFailed" : "chatReply")
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                         .foregroundColor(.primary)
@@ -2614,6 +2640,7 @@ struct BreathingExerciseView: View {
     @StateObject private var model = BreathingSessionModel()
     @State private var showGuide = false      // the "How it works" guide (BreathingGuide.swift)
     @State private var guideChecked = false
+    @State private var reviewTask: Task<Void, Never>?   // the 1.5 s wait before the rating request
 
     /// While the session waits up to 1 s for the last breath (decision 12), the last phase's word, not "Well done".
     private var display: BreathingDisplay {
@@ -2662,7 +2689,7 @@ struct BreathingExerciseView: View {
                 }
             }
             .onChange(of: model.status) { _, status in
-                if status == .finished { finished() }
+                if status == .finished { finished() } else { reviewTask?.cancel() }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background { model.pause() }
@@ -2687,7 +2714,10 @@ struct BreathingExerciseView: View {
             guideChecked = true
             showGuide = BreathingGuide.showsOnOpen()
         }
-        .onDisappear { model.end() }
+        .onDisappear {
+            reviewTask?.cancel()
+            model.end()
+        }
     }
 
     /// Skip or Got it on the guide: it is not shown on open again.
@@ -2707,6 +2737,14 @@ struct BreathingExerciseView: View {
 
                     if inSession {
                         if model.micAssistOn { activityLine }
+                    }
+                    // Decision 14: why it paused, only for a microphone change. Clears on Resume.
+                    if model.status == .paused && model.micChangedWhilePaused {
+                        Text(BreathingCopy.micChanged)
+                            .font(.subheadline).foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("breathingMicChanged")
                     }
                     #if DEBUG
                     // `-breathDetectLog` test builds only: the numbers-only detection CSV (BreathingDetectLog.swift).
@@ -3164,10 +3202,10 @@ struct BreathingExerciseView: View {
             return
         }
         if !model.coachVoiceActive { announce(text: BreathingCoachScript.closingLine) }
-        // A calm, finished moment: let it land, then maybe ask. Skipped if closed or restarted.
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard model.status == .finished else { return }
+        // A calm, finished moment: let it land, then maybe ask. Cancelled if closed or restarted (reviewTask).
+        reviewTask?.cancel()
+        reviewTask = ReviewPromptDelay.start(afterNanoseconds: 1_500_000_000,
+                                             stillWanted: { model.status == .finished }) {
             ReviewPrompt.askIfEligible { requestReview() }
         }
     }
