@@ -544,6 +544,21 @@ enum ReviewPromptGate {
     }
 }
 
+/// The short wait before the rating request. The caller keeps the returned task and cancels it when the screen is
+/// left or a new session starts, so the dialog can never appear over something else.
+@MainActor
+enum ReviewPromptDelay {
+    static func start(afterNanoseconds delay: UInt64,
+                      stillWanted: @escaping @MainActor () -> Bool,
+                      ask: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            guard (try? await Task.sleep(nanoseconds: delay)) != nil, !Task.isCancelled else { return }
+            guard stillWanted() else { return }
+            ask()
+        }
+    }
+}
+
 enum ReviewPrompt {
 
     private static let lastAskedKey   = "mm_reviewLastAsked"
@@ -2614,6 +2629,7 @@ struct BreathingExerciseView: View {
     @StateObject private var model = BreathingSessionModel()
     @State private var showGuide = false      // the "How it works" guide (BreathingGuide.swift)
     @State private var guideChecked = false
+    @State private var reviewTask: Task<Void, Never>?   // the 1.5 s wait before the rating request
 
     /// While the session waits up to 1 s for the last breath (decision 12), the last phase's word, not "Well done".
     private var display: BreathingDisplay {
@@ -2662,7 +2678,7 @@ struct BreathingExerciseView: View {
                 }
             }
             .onChange(of: model.status) { _, status in
-                if status == .finished { finished() }
+                if status == .finished { finished() } else { reviewTask?.cancel() }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background { model.pause() }
@@ -2687,7 +2703,10 @@ struct BreathingExerciseView: View {
             guideChecked = true
             showGuide = BreathingGuide.showsOnOpen()
         }
-        .onDisappear { model.end() }
+        .onDisappear {
+            reviewTask?.cancel()
+            model.end()
+        }
     }
 
     /// Skip or Got it on the guide: it is not shown on open again.
@@ -3164,10 +3183,10 @@ struct BreathingExerciseView: View {
             return
         }
         if !model.coachVoiceActive { announce(text: BreathingCoachScript.closingLine) }
-        // A calm, finished moment: let it land, then maybe ask. Skipped if closed or restarted.
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard model.status == .finished else { return }
+        // A calm, finished moment: let it land, then maybe ask. Cancelled if closed or restarted (reviewTask).
+        reviewTask?.cancel()
+        reviewTask = ReviewPromptDelay.start(afterNanoseconds: 1_500_000_000,
+                                             stillWanted: { model.status == .finished }) {
             ReviewPrompt.askIfEligible { requestReview() }
         }
     }

@@ -6933,3 +6933,32 @@ struct BreathingDetectLogTests {
     }
 }
 #endif
+
+// MARK: - Rating prompt delay
+
+@MainActor
+struct ReviewPromptDelayTests {
+
+    /// Leaving Breathing or starting again cancels the wait, so the rating dialog never appears over something else.
+    @Test func aCancelledWaitNeverAsks() async {
+        var asked = 0
+        let task = ReviewPromptDelay.start(afterNanoseconds: 50_000_000, stillWanted: { true }) { asked += 1 }
+        task.cancel()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(asked == 0)
+    }
+
+    @Test func aWaitThatIsStillWantedAsksOnce() async {
+        var asked = 0
+        _ = ReviewPromptDelay.start(afterNanoseconds: 20_000_000, stillWanted: { true }) { asked += 1 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(asked == 1)
+    }
+
+    @Test func aWaitThatIsNoLongerWantedDoesNotAsk() async {
+        var asked = 0
+        _ = ReviewPromptDelay.start(afterNanoseconds: 20_000_000, stillWanted: { false }) { asked += 1 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(asked == 0)
+    }
+}
