@@ -6707,6 +6707,55 @@ struct BreathingRevisionFiveTests {
         #expect(model.status == .setup)
     }
 
+    // MARK: Decision 14: say why the session paused when the microphone changed
+
+    /// The line shows only for a pause caused by a microphone change: not for a phone call or a manual Pause, and it
+    /// clears on Resume. Untested on a real headphone run (see the task log).
+    @Test func theMicrophoneChangedLineShowsOnlyForThatPause() {
+        let now = FakeBreathingNow(), route = FakeBreathingRoute(false), mic = FakeBreathingMicrophone()
+        route.inputPortID = "built-in"
+        let model = Self.model(now, route: route, mic: mic)
+        model.start()
+        BreathingSessionModelTests.feeder(model, now)(4, 0.01)
+        #expect(!model.micChangedWhilePaused)
+        model.pause()                                       // manual or a phone call: no line
+        #expect(model.status == .paused && !model.micChangedWhilePaused)
+        model.resume()
+        route.inputPortID = "wired-headset"
+        model.audioRouteChanged()                           // EarPods plugged in: paused, with the line
+        #expect(model.status == .paused && model.micChangedWhilePaused)
+        model.resume()
+        #expect(model.status == .running && !model.micChangedWhilePaused)
+        model.pause()                                       // paused by hand later: the line stays away
+        #expect(!model.micChangedWhilePaused)
+    }
+
+    /// If the old microphone is back before Resume, nothing is learned again, so the line (which promises 3 seconds of
+    /// listening) must go away. A new session never starts with it.
+    @Test func theMicrophoneChangedLineGoesWhenTheOldMicrophoneIsBack() {
+        let now = FakeBreathingNow(), route = FakeBreathingRoute(false), mic = FakeBreathingMicrophone()
+        route.inputPortID = "built-in"
+        let model = Self.model(now, route: route, mic: mic)
+        model.start()
+        BreathingSessionModelTests.feeder(model, now)(4, 0.01)
+        route.inputPortID = "wired-headset"
+        model.audioRouteChanged()
+        #expect(model.micChangedWhilePaused)
+        route.inputPortID = "built-in"
+        model.audioRouteChanged()
+        #expect(model.status == .paused && !model.micChangedWhilePaused)
+        route.inputPortID = "wired-headset"
+        model.audioRouteChanged()
+        #expect(model.micChangedWhilePaused)
+        model.end()
+        #expect(!model.micChangedWhilePaused)
+    }
+
+    @Test func theMicrophoneChangedLineSaysWhatReallyHappens() {
+        #expect(BreathingCopy.micChanged == "Your microphone changed. When you resume, Jabe will listen to the room for 3 seconds first.")
+        #expect(BreathingPlan.leadInSeconds == 3)
+    }
+
     // MARK: Decision 13 (b): the sign lights only for a sound that counts
 
     static let breatheIn = BreathShapeTests.breatheIn
@@ -6951,6 +7000,7 @@ struct ReviewPromptDelayTests {
     @Test func aWaitThatIsStillWantedAsksOnce() async {
         var asked = 0
         _ = ReviewPromptDelay.start(afterNanoseconds: 20_000_000, stillWanted: { true }) { asked += 1 }
+        for _ in 0..<100 where asked == 0 { try? await Task.sleep(nanoseconds: 100_000_000) }   // slow runners
         try? await Task.sleep(nanoseconds: 200_000_000)
         #expect(asked == 1)
     }

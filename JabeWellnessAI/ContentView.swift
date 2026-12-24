@@ -2727,6 +2727,14 @@ struct BreathingExerciseView: View {
                     if inSession {
                         if model.micAssistOn { activityLine }
                     }
+                    // Decision 14: why it paused, only for a microphone change. Clears on Resume.
+                    if model.status == .paused && model.micChangedWhilePaused {
+                        Text(BreathingCopy.micChanged)
+                            .font(.subheadline).foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("breathingMicChanged")
+                    }
                     #if DEBUG
                     // `-breathDetectLog` test builds only: the numbers-only detection CSV (BreathingDetectLog.swift).
                     if BreathingDetectLog.requested, !inSession, let url = model.detectLogURL {
