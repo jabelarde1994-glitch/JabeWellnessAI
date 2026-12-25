@@ -336,15 +336,23 @@ struct JabeWellnessAITests {
 // MARK: - AttestationManager (fakes only: no network, no App Attest hardware)
 
 final class FakeAttester: DeviceAttesting {
+    enum Step { case generateKey, attestKey, generateAssertion }
     var isSupported = true
     var generated = 0
     var failAssertionOnce = false
+    /// Where iOS answers DCError.featureUnsupported although isSupported said yes.
+    var featureUnsupportedAt: Step?
     func generateKey() async throws -> String {
         try await Task.sleep(nanoseconds: 20_000_000)   // suspend so overlapping callers interleave
+        if featureUnsupportedAt == .generateKey { throw DCError(.featureUnsupported) }
         generated += 1; return "key-\(generated)"
     }
-    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { Data([1]) }
+    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
+        if featureUnsupportedAt == .attestKey { throw DCError(.featureUnsupported) }
+        return Data([1])
+    }
     func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+        if featureUnsupportedAt == .generateAssertion { throw DCError(.featureUnsupported) }
         if failAssertionOnce { failAssertionOnce = false; throw DCError(.invalidKey) }
         return Data([2])
     }
@@ -352,11 +360,14 @@ final class FakeAttester: DeviceAttesting {
 
 final class FakeTransport: AttestationTransport {
     var knownKeys: Set<String> = []
-    var attestCalls = 0, tokenCalls = 0
+    var attestCalls = 0, tokenCalls = 0, challengeCalls = 0
     var tokenToReturn = "tok-1"
     var rejectAttest = false
     var rejectTokenTimes = 0
-    func challenge() async throws -> String { try await Task.sleep(nanoseconds: 5_000_000); return "chal" }
+    func challenge() async throws -> String {
+        challengeCalls += 1
+        try await Task.sleep(nanoseconds: 5_000_000); return "chal"
+    }
     func attest(keyId: String, attestation: Data, challenge: String) async throws {
         attestCalls += 1
         if rejectAttest { throw AttestationTransportError.rejected }
@@ -538,7 +549,7 @@ struct AttestationManagerTests {
         let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
         let carried = try await m.validToken()
         t.tokenToReturn = "tok-2"
-        @MainActor func request(refusedAfter delay: UInt64) async throws -> String? {
+        @Sendable @MainActor func request(refusedAfter delay: UInt64) async throws -> String? {
             var retriedWith: String?
             var first = true
             _ = try await AIService.retryingOnce401 {
@@ -580,6 +591,50 @@ struct AttestationManagerTests {
         #expect((response as? HTTPURLResponse)?.statusCode == 401)
         #expect(sends == 2)
         #expect(invalidated.isEmpty)
+    }
+
+    // MARK: DCError.featureUnsupported means this device cannot attest; retrying cannot help
+
+    @Test func featureUnsupportedMapsToUnsupported() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        a.featureUnsupportedAt = .generateKey
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
+        await #expect(throws: AttestationError.unsupported) { _ = try await m.validToken() }
+    }
+
+    @Test func featureUnsupportedInAssertionMapsToUnsupported() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
+        _ = try await m.validToken()
+        m.invalidateToken("tok-1")
+        a.featureUnsupportedAt = .generateAssertion
+        await #expect(throws: AttestationError.unsupported) { _ = try await m.validToken() }
+        #expect(a.generated == 1, "the key is kept; featureUnsupported is not a lost key")
+    }
+
+    @Test func featureUnsupportedStopsRetryingThisLaunch() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        a.featureUnsupportedAt = .attestKey
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
+        await #expect(throws: AttestationError.unsupported) { _ = try await m.validToken() }
+        await #expect(throws: AttestationError.unsupported) { _ = try await m.validToken() }
+        #expect(t.challengeCalls == 1, "the second send must not spend another challenge (a KV write)")
+        #expect(a.generated == 1)
+    }
+
+    @Test func concurrentCallersBothSeeFeatureUnsupportedFromOneAttempt() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        a.featureUnsupportedAt = .attestKey
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
+        @Sendable @MainActor func outcome() async -> AttestationError? {
+            do { _ = try await m.validToken(); return nil } catch { return error as? AttestationError }
+        }
+        async let first = outcome()
+        async let second = outcome()
+        let (x, y) = await (first, second)
+        #expect(x == .unsupported)
+        #expect(y == .unsupported)
+        #expect(t.challengeCalls == 1)
     }
 }
 
