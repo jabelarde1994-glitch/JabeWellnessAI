@@ -59,7 +59,11 @@ final class AttestationManager {
         self.now = now
     }
 
-    func invalidateToken() {
+    /// Drops the cached token, but only if it is the one the Worker just refused. A 401 can arrive
+    /// after another request has already fetched a newer token; clearing that one would force a
+    /// needless App Attest round trip (an Apple assertion and three Worker KV writes).
+    func invalidateToken(_ refused: String) {
+        guard cachedToken == refused else { return }
         cachedToken = nil
         tokenExpiry = .distantPast
     }

@@ -422,7 +422,7 @@ struct AttestationManagerTests {
         let d = makeDefaults()
         let m = AttestationManager(attester: a, transport: t, defaults: d)
         _ = try await m.validToken()                       // attests key-1
-        m.invalidateToken()
+        m.invalidateToken("tok-1")
         a.failAssertionOnce = true                          // iOS deleted the key (reinstall)
         #expect(try await m.validToken() == "tok-1")
         #expect(a.generated == 2)
@@ -432,7 +432,7 @@ struct AttestationManagerTests {
         let a = FakeAttester(), t = FakeTransport()
         let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
         _ = try await m.validToken()                       // attests key-1
-        m.invalidateToken()
+        m.invalidateToken("tok-1")
         t.rejectTokenTimes = 1                              // counter desync: /token 403s once
         #expect(try await m.validToken() == "tok-1")
         #expect(a.generated == 2)                           // threw the key away and attested a fresh one
@@ -443,7 +443,7 @@ struct AttestationManagerTests {
         let a = FakeAttester(), t = FakeTransport()
         let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
         _ = try await m.validToken()
-        m.invalidateToken()
+        m.invalidateToken("tok-1")
         t.rejectTokenTimes = 99
         await #expect(throws: AttestationError.rejected) { _ = try await m.validToken() }
         #expect(a.generated == 2)                           // exactly one retry, no loop
@@ -473,6 +473,113 @@ struct AttestationManagerTests {
         #expect(a.generated == 1)
         #expect(t.attestCalls == 1)
         #expect(t.tokenCalls == 1)
+    }
+
+    // MARK: A 401 drops only the token it refused
+
+    private static func http(_ status: Int) -> URLResponse {
+        HTTPURLResponse(url: URL(fileURLWithPath: "/"), statusCode: status, httpVersion: nil, headerFields: nil) ?? URLResponse()
+    }
+
+    @Test func invalidatingAnOlderTokenKeepsTheNewerOne() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        var clock = Date(timeIntervalSince1970: 1_000)
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), now: { clock })
+        #expect(try await m.validToken() == "tok-1")
+        clock = clock.addingTimeInterval(900)
+        t.tokenToReturn = "tok-2"
+        #expect(try await m.validToken() == "tok-2")
+        m.invalidateToken("tok-1")                          // a late 401 for the old token
+        #expect(try await m.validToken() == "tok-2")
+        #expect(t.tokenCalls == 2, "the newer token must survive a refusal of the older one")
+    }
+
+    @Test func invalidatingTheCurrentTokenForcesOneRefresh() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        var clock = Date(timeIntervalSince1970: 1_000)
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), now: { clock })
+        _ = try await m.validToken()
+        clock = clock.addingTimeInterval(900)
+        t.tokenToReturn = "tok-2"
+        _ = try await m.validToken()
+        m.invalidateToken("tok-2")
+        t.tokenToReturn = "tok-3"
+        #expect(try await m.validToken() == "tok-3")
+        #expect(t.tokenCalls == 3)
+        #expect(t.attestCalls == 1, "a refused token is refreshed, the key is not re-attested")
+    }
+
+    // The AIService 401 path (chat and Weekly Insight both go through retryingOnce401): request A
+    // carried tok-1, another request has since refreshed to tok-2, then A's 401 arrives.
+    @Test func lateRefusalOfAnOlderTokenRetriesWithTheNewerOne() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        var clock = Date(timeIntervalSince1970: 1_000)
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), now: { clock })
+        let carried = try await m.validToken()
+        clock = clock.addingTimeInterval(900)
+        t.tokenToReturn = "tok-2"
+        _ = try await m.validToken()
+        var sent: [String] = []
+        let (_, response) = try await AIService.retryingOnce401 {
+            if sent.isEmpty { sent.append(carried); return (Data(), Self.http(401), carried) }
+            let token = try await m.validToken()
+            sent.append(token)
+            return (Data(), Self.http(200), token)
+        } invalidate: { m.invalidateToken($0) }
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(sent == ["tok-1", "tok-2"])
+        #expect(t.tokenCalls == 2, "no extra App Attest round trip for a token that was still good")
+    }
+
+    // Two requests both carried tok-1 and both get 401. The first refreshes to tok-2; the second's
+    // 401 lands after that and must not throw tok-2 away.
+    @Test func twoRequestsRefusedForTheSameTokenShareOneRefresh() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults())
+        let carried = try await m.validToken()
+        t.tokenToReturn = "tok-2"
+        @MainActor func request(refusedAfter delay: UInt64) async throws -> String? {
+            var retriedWith: String?
+            var first = true
+            _ = try await AIService.retryingOnce401 {
+                if first {
+                    first = false
+                    try await Task.sleep(nanoseconds: delay)
+                    return (Data(), Self.http(401), carried)
+                }
+                let token = try await m.validToken()
+                retriedWith = token
+                return (Data(), Self.http(200), token)
+            } invalidate: { m.invalidateToken($0) }
+            return retriedWith
+        }
+        async let early = request(refusedAfter: 0)
+        async let late = request(refusedAfter: 300_000_000)
+        let (x, y) = try await (early, late)
+        #expect(x == "tok-2")
+        #expect(y == "tok-2")
+        #expect(t.tokenCalls == 2, "one refresh for both refusals")
+    }
+
+    @Test func retryHelperDoesNotRetryOtherStatuses() async throws {
+        var sends = 0, invalidated: [String] = []
+        let (_, response) = try await AIService.retryingOnce401 {
+            sends += 1; return (Data(), Self.http(429), "tok-1")
+        } invalidate: { invalidated.append($0) }
+        #expect((response as? HTTPURLResponse)?.statusCode == 429)
+        #expect(sends == 1)
+        #expect(invalidated.isEmpty)
+    }
+
+    // The simulator bypass carries no token: still exactly one retry, nothing to invalidate.
+    @Test func retryHelperRetriesOnceWithoutATokenAndNeverLoops() async throws {
+        var sends = 0, invalidated: [String] = []
+        let (_, response) = try await AIService.retryingOnce401 {
+            sends += 1; return (Data(), Self.http(401), nil)
+        } invalidate: { invalidated.append($0) }
+        #expect((response as? HTTPURLResponse)?.statusCode == 401)
+        #expect(sends == 2)
+        #expect(invalidated.isEmpty)
     }
 }
 
