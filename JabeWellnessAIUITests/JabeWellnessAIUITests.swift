@@ -34,11 +34,20 @@ final class JabeWellnessAIUITests: XCTestCase {
         }
     }
 
+    // Since 1.0.6 a chat left open by an earlier run comes back on launch. "+" moves it to History,
+    // so a test that counts reply bubbles starts from an empty chat (the chat list only loads the
+    // bubbles near the screen, so a long restored chat made those counts unreliable).
+    private func startFromAnEmptyChat(_ app: XCUIApplication) {
+        let plus = app.buttons["Comment"]
+        if plus.waitForExistence(timeout: 30) { plus.tap() }
+    }
+
     @MainActor
     func testChatSendAndNavigateTabs() throws {
         let app = XCUIApplication()
         app.launch()
         dismissOnboardingIfPresent(app)
+        startFromAnEmptyChat(app)
 
         let textView = app.textViews.firstMatch
         XCTAssertTrue(textView.waitForExistence(timeout: 5), "Chat text editor should exist")
@@ -86,6 +95,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         dismissOnboardingIfPresent(app)
+        startFromAnEmptyChat(app)
 
         let textView = app.textViews.firstMatch
         XCTAssertTrue(textView.waitForExistence(timeout: 5), "Chat text editor should exist")
@@ -103,6 +113,48 @@ final class JabeWellnessAIUITests: XCTestCase {
         let firstCell = app.cells.firstMatch
         XCTAssertTrue(firstCell.waitForExistence(timeout: 5), "History should list the session just saved")
         firstCell.tap()
+    }
+
+    // Until 1.0.6 the open chat lived only in memory: closing the app before tapping "+" lost it.
+    // This closes the app straight after sending, while the reply is still on its way (the
+    // force-quit case), then checks the message is back after relaunch, that "+" empties the chat,
+    // and that the emptied chat stays empty after another relaunch. It needs no AI reply, so it
+    // passes with or without a working Worker secret.
+    @MainActor
+    func testOpenChatSurvivesTheAppClosing() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+
+        let text = "Relaunch check \(UUID().uuidString.prefix(8))"
+        let textView = app.textViews.firstMatch
+        XCTAssertTrue(textView.waitForExistence(timeout: 30), "Chat text editor should exist")
+        textView.tap()
+        textView.typeText(text)
+        app.buttons["Up"].tap()
+        XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 5), "The sent message should be on screen")
+        attach(app, "open-chat-1-sent")
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 30),
+                      "The open chat should come back after the app closes.\n\(app.debugDescription)")
+        // The text is in the accessibility tree while the splash is still fading out; wait until it is
+        // really on screen so the screenshot shows the restored chat.
+        let onScreen = NSPredicate(format: "isHittable == true")
+        _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: onScreen, object: app.staticTexts[text])], timeout: 10)
+        attach(app, "open-chat-2-restored-after-relaunch")
+
+        app.buttons["Comment"].tap()
+        XCTAssertFalse(app.staticTexts[text].waitForExistence(timeout: 2), "\"+\" should empty the chat")
+        attach(app, "open-chat-3-after-plus")
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 30), "Chat text editor should exist")
+        XCTAssertFalse(app.staticTexts[text].waitForExistence(timeout: 3),
+                       "A chat moved to History by \"+\" must not be restored again")
+        attach(app, "open-chat-4-relaunch-after-plus")
     }
 
     // The trial anchor moved from UserDefaults to the Keychain and the purchased flag is now
