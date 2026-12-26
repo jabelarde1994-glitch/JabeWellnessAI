@@ -1152,14 +1152,7 @@ final class AIService {
         request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        var (data, response) = try await authorizedData(for: request)
-
-        // A 401 means the cached token was refused (expired early, or the Worker lost the key).
-        // Drop it and retry once with a fresh one before surfacing anything to the user.
-        if (response as? HTTPURLResponse)?.statusCode == 401 {
-            await Self.attestation.invalidateToken()
-            (data, response) = try await authorizedData(for: request)
-        }
+        let (data, response) = try await authorizedDataRetryingOnce401(for: request)
 
         guard let http = response as? HTTPURLResponse else { return Self.serviceUnavailableMessage }
 
@@ -1178,15 +1171,41 @@ final class AIService {
     /// Sends the request with whatever credential this build can present. On a device that is a
     /// short-lived App Attest token; the simulator cannot attest, so a Debug simulator build
     /// presents the dev bypass secret instead (that branch, and the secret, exist in no other build).
-    private func authorizedData(for request: URLRequest) async throws -> (Data, URLResponse) {
+    /// Also returns the token it sent (nil on the simulator bypass), so a 401 can drop exactly that one.
+    private func authorizedData(for request: URLRequest) async throws -> (Data, URLResponse, String?) {
         var request = request
         #if DEBUG && targetEnvironment(simulator)
         request.setValue(Secrets.devBypassSecret, forHTTPHeaderField: "X-Dev-Bypass")
+        let token: String? = nil
         #else
         let token = try await Self.attestation.validToken()
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         #endif
-        return try await session.data(for: request)
+        let (data, response) = try await session.data(for: request)
+        return (data, response, token)
+    }
+
+    private func authorizedDataRetryingOnce401(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await Self.retryingOnce401 {
+            try await self.authorizedData(for: request)
+        } invalidate: { refused in
+            Self.attestation.invalidateToken(refused)
+        }
+    }
+
+    /// A 401 means the token this request carried was refused (expired early, or the Worker lost
+    /// the key). Drop that token, and only that one, then send once more before surfacing anything
+    /// to the user. Dropping whatever is cached instead would throw away a newer token another
+    /// request had already fetched, and force a needless App Attest round trip.
+    static func retryingOnce401(
+        _ send: () async throws -> (Data, URLResponse, String?),
+        invalidate: (String) -> Void
+    ) async throws -> (Data, URLResponse) {
+        let (data, response, sent) = try await send()
+        guard (response as? HTTPURLResponse)?.statusCode == 401 else { return (data, response) }
+        if let sent { invalidate(sent) }
+        let (retryData, retryResponse, _) = try await send()
+        return (retryData, retryResponse)
     }
 
     // Generates a short weekly emotional summary from recent sessions and journal entries
@@ -1221,12 +1240,7 @@ final class AIService {
         req.timeoutInterval = 30
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        guard var (data, resp) = try? await authorizedData(for: req) else { return "" }
-        if (resp as? HTTPURLResponse)?.statusCode == 401 {
-            await Self.attestation.invalidateToken()
-            guard let retry = try? await authorizedData(for: req) else { return "" }
-            (data, resp) = retry
-        }
+        guard let (data, resp) = try? await authorizedDataRetryingOnce401(for: req) else { return "" }
 
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(GroqResponse.self, from: data)
@@ -2159,7 +2173,7 @@ extension AIService {
     func tikTokConnectURL() async throws -> URL {
         var request = URLRequest(url: Self.workerBaseURL.appendingPathComponent("tiktok/connect/start"))
         request.httpMethod = "POST"
-        let (data, response) = try await authorizedData(for: request)
+        let (data, response, _) = try await authorizedData(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let link = json["authorize_url"] as? String,

@@ -48,6 +48,10 @@ final class AttestationManager {
     private var cachedToken: String?
     private var tokenExpiry: Date = .distantPast
     private var inFlight: Task<String, Error>?
+    /// Set when iOS answers DCError.featureUnsupported although isSupported said yes. Retrying
+    /// cannot help, and every retry would spend a Worker challenge (a KV write), so this launch
+    /// stops asking. A new launch tries once more.
+    private var unsupportedThisLaunch = false
 
     init(attester: DeviceAttesting,
          transport: AttestationTransport,
@@ -59,7 +63,11 @@ final class AttestationManager {
         self.now = now
     }
 
-    func invalidateToken() {
+    /// Drops the cached token, but only if it is the one the Worker just refused. A 401 can arrive
+    /// after another request has already fetched a newer token; clearing that one would force a
+    /// needless App Attest round trip (an Apple assertion and three Worker KV writes).
+    func invalidateToken(_ refused: String) {
+        guard cachedToken == refused else { return }
         cachedToken = nil
         tokenExpiry = .distantPast
     }
@@ -67,7 +75,7 @@ final class AttestationManager {
     /// A token good for at least another minute, refreshing (and attesting, if needed) on demand.
     func validToken() async throws -> String {
         if let token = cachedToken, now() < tokenExpiry.addingTimeInterval(-60) { return token }
-        guard attester.isSupported else { throw AttestationError.unsupported }
+        guard attester.isSupported, !unsupportedThisLaunch else { throw AttestationError.unsupported }
 
         // Coalesce: concurrent callers join one refresh. Separate refreshes would each take a counter
         // from the same key and the Worker rejects out-of-order counters (spurious .rejected).
@@ -77,6 +85,9 @@ final class AttestationManager {
                 return try await refreshToken(allowReattest: true)
             } catch let error as AttestationError {
                 throw error
+            } catch let error as DCError where error.code == .featureUnsupported {
+                unsupportedThisLaunch = true
+                throw AttestationError.unsupported
             } catch {
                 throw AttestationError.unavailable
             }
