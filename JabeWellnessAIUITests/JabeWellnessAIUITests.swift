@@ -172,6 +172,37 @@ final class JabeWellnessAIUITests: XCTestCase {
         attach(app, "open-chat-4-relaunch-after-plus")
     }
 
+    // Reported 2026-12-27: "I'm so angry at work", then "I made pancakes", showed Angry on BOTH bubbles.
+    // Each message now shows the mood found in that message, so the second one reads Neutral. The header
+    // shows only an emoji, so a "Neutral" label on screen can only be a message's mood tag. It needs no
+    // AI reply, so it passes with or without a working Worker secret.
+    @MainActor
+    func testEachMessageShowsItsOwnMoodTag() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+        startFromAnEmptyChat(app)
+
+        let textView = app.textViews.firstMatch
+        let anyReply = app.staticTexts.matching(NSPredicate(format: "identifier IN %@", ["chatReply", "chatReplyFailed"]))
+        for (index, text) in ["I'm so angry at work", "I made pancakes"].enumerated() {
+            XCTAssertTrue(textView.waitForExistence(timeout: 30), "Chat text editor should exist")
+            textView.tap()
+            textView.typeText(text)
+            app.buttons["Up"].tap()
+            let arrived = NSPredicate { _, _ in anyReply.count > index }
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: arrived, object: nil)], timeout: 40),
+                           .completed, "A reply or an error message should arrive after message \(index + 1)")
+        }
+
+        XCTAssertTrue(app.staticTexts["I made pancakes"].waitForExistence(timeout: 5))
+        attach(app, "mood-tag-each-message")
+        XCTAssertTrue(app.staticTexts["Angry"].exists, "The first message should be tagged Angry")
+        XCTAssertTrue(app.staticTexts["Neutral"].exists,
+                      "The second message has no feeling words and should be tagged Neutral, not Angry")
+        XCTAssertEqual(app.staticTexts.matching(identifier: "Angry").count, 1, "Only the first message is Angry")
+    }
+
     // The trial anchor moved from UserDefaults to the Keychain and the purchased flag is now
     // re-derived from StoreKit entitlements. Both feed the Settings row and the paywall, so
     // this guards that a fresh install still lands in a working trial rather than locked out.

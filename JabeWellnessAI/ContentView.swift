@@ -1354,10 +1354,13 @@ final class JournalViewModel: ObservableObject {
             return
         }
 
+        // The message is tagged with the mood found in THIS message. Until 1.0.6 it was tagged with the
+        // header mood, so "I made pancakes" after "I'm so angry at work" was tagged Angry too. The header
+        // still shows the last feeling in the chat, so a "thanks" or "ok" does not flip it to Neutral.
         let mood = emotionDetector.detectEmotion(from: text)
         if mood != .neutral { currentMood = mood }
 
-        append(ChatMessage(content: text, isUser: true, mood: currentMood, timestamp: Date()))
+        append(ChatMessage(content: text, isUser: true, mood: mood, timestamp: Date()))
 
         isLoading = true
         defer { isLoading = false }
