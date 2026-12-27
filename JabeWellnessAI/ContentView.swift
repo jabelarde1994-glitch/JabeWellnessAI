@@ -420,6 +420,41 @@ struct JournalEntry: Identifiable, Codable {
     }
 }
 
+// The chat that is open on the Chat tab, kept until "+" moves it into History. Before 1.0.6 it lived
+// only in memory, so closing the app before "+" lost the conversation. It has its own key so the saved
+// History ("mm_sessions") and journal keep exactly the shape they had. The header mood is saved as
+// shown, not worked out again from the tags, so a restored chat looks the way it did when it closed.
+struct ChatDraft: Codable {
+    let messages:   [ChatMessage]
+    let headerMood: MoodType
+}
+
+struct ChatDraftStore {
+
+    static let key = "mm_openChat"
+
+    let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    // Unreadable data (damaged, or written by a later version) gives an empty chat, as before 1.0.6.
+    func load() -> ChatDraft? {
+        guard let data = defaults.data(forKey: Self.key),
+              let draft = try? JSONDecoder().decode(ChatDraft.self, from: data),
+              !draft.messages.isEmpty else { return nil }
+        return draft
+    }
+
+    func save(_ draft: ChatDraft) {
+        guard !draft.messages.isEmpty else { clear(); return }
+        if let data = try? JSONEncoder().encode(draft) {
+            defaults.set(data, forKey: Self.key)
+        }
+    }
+
+    func clear() { defaults.removeObject(forKey: Self.key) }
+}
+
 //*======================================================================*//
 // MARK: - Storage Manager
 //*======================================================================*//
@@ -437,8 +472,18 @@ final class StorageManager: ObservableObject {
     init() { loadAll() }
 
     func saveSession(_ session: ChatSession) {
-        sessions.insert(session, at: 0)
+        sessions = Self.inserting(session, into: sessions)
         persist(sessions, key: sessionsKey)
+    }
+
+    // Saved chats are kept newest first: History (within a day), the chart's latest 20 and the Weekly
+    // Insight's latest 7 all rely on it. Since 1.0.6 a chat is dated by its newest message, so one
+    // restored and saved days later goes in its date's place rather than on top. Others are not moved.
+    static func inserting(_ session: ChatSession, into sessions: [ChatSession]) -> [ChatSession] {
+        var result = sessions
+        let index  = result.firstIndex { $0.date <= session.date } ?? result.endIndex
+        result.insert(session, at: index)
+        return result
     }
 
     func deleteSession(_ session: ChatSession) {
@@ -1257,15 +1302,41 @@ final class AIService {
 @MainActor
 final class JournalViewModel: ObservableObject {
 
-    @Published var messages:     [ChatMessage] = []
+    // Every change to the open chat or its header mood is written to the iPhone straight away, so the
+    // user's message is kept even if the app is closed while Jabe is still answering.
+    @Published var messages:     [ChatMessage] = []        { didSet { saveDraft() } }
     @Published var currentInput: String        = ""
     @Published var isLoading:    Bool          = false
-    @Published var currentMood:  MoodType      = .neutral
+    @Published var currentMood:  MoodType      = .neutral  { didSet { saveDraft() } }
 
     private let sentimentAnalyzer = SentimentAnalyzer()
     private let emotionDetector   = EmotionDetector()
     private let safetyChecker     = SafetyChecker()
-    private let aiService         = AIService()
+    private let aiService:   AIService
+    private let draftStore:  ChatDraftStore
+    private let saveSession:   (ChatSession) -> Void
+    private let recordCheckIn: () -> Void
+
+    // Changes whenever the open chat is cleared, so a reply that arrives afterwards can tell its chat is gone.
+    private var chatGeneration = 0
+
+    // The defaults are what the app uses; tests pass their own store, AI service, History and streak.
+    init(
+        draftStore:    ChatDraftStore = ChatDraftStore(),
+        aiService:     AIService = AIService(),
+        saveSession:   @escaping (ChatSession) -> Void = { StorageManager.shared.saveSession($0) },
+        recordCheckIn: @escaping () -> Void = { StreakManager.shared.recordCheckIn() }
+    ) {
+        self.draftStore    = draftStore
+        self.aiService     = aiService
+        self.saveSession   = saveSession
+        self.recordCheckIn = recordCheckIn
+        // Set through the wrappers' storage: a plain assignment here would run didSet and write the chat
+        // straight back on every launch. Restoring only reads.
+        let draft     = draftStore.load()
+        _messages     = Published(initialValue: draft?.messages ?? [])
+        _currentMood  = Published(initialValue: draft?.headerMood ?? .neutral)
+    }
 
     func send() async {
 
@@ -1292,24 +1363,47 @@ final class JournalViewModel: ObservableObject {
         defer { isLoading = false }
 
         let history = messages
+        let chat    = chatGeneration
 
+        // If Clear Chat History emptied the chat while Jabe was replying, the reply is dropped: shown alone
+        // in the emptied chat it would make no sense, and it would be kept as the open chat.
         do {
             let reply = try await aiService.send(history: history, mood: mood)
+            recordCheckIn()
+            guard chat == chatGeneration else { return }
             append(ChatMessage(content: reply, isUser: false, mood: nil, timestamp: Date()))
             haptic(.success)
-            StreakManager.shared.recordCheckIn()
         } catch {
+            guard chat == chatGeneration else { return }
             append(ChatMessage(content: AIService.userFacingError(for: error), isUser: false, mood: nil, timestamp: Date()))
             haptic(.error)
         }
     }
 
     func newChat() {
-        guard !messages.isEmpty else { return }
-        StorageManager.shared.saveSession(ChatSession(messages: messages))
+        // Not while Jabe is replying (the header button is disabled then too): the reply would land alone in
+        // the new chat. It comes back when the reply or the error message arrives (send's defer).
+        guard !messages.isEmpty, !isLoading else { return }
+        // History first, then the open chat's copy is removed (messages' didSet): if the app stopped
+        // between the two, the chat would show twice rather than be lost. Dated by its newest message, so a
+        // chat restored and saved days later files under the day it happened.
+        let newest = messages.map(\.timestamp).max() ?? Date()
+        saveSession(ChatSession(messages: messages, date: newest))
         withAnimation(.easeInOut(duration: 0.25)) { messages = [] }
         currentMood  = .neutral
         currentInput = ""
+    }
+
+    // Settings → Clear Chat History empties the open chat as well; its saved copy goes with it.
+    func clearOpenChat() {
+        chatGeneration += 1
+        messages     = []
+        currentMood  = .neutral
+        currentInput = ""
+    }
+
+    private func saveDraft() {
+        draftStore.save(ChatDraft(messages: messages, headerMood: currentMood))
     }
 
     private func append(_ message: ChatMessage) {
@@ -1477,6 +1571,7 @@ struct AppHeader: View {
     let mood:           MoodType
     var onNewChat:      (() -> Void)? = nil
     var onJournalEntry: (() -> Void)? = nil
+    var newChatDisabled = false
 
     var body: some View {
 
@@ -1502,11 +1597,15 @@ struct AppHeader: View {
                     }
 
                     if let onNewChat {
+                        // Disabled while Jabe is replying; grey like the send button when it can't be used.
+                        // VoiceOver reads a disabled button as "dimmed".
                         Button(action: onNewChat) {
                             Image(systemName: "plus.bubble")
                                 .font(.system(size: 18, weight: .medium))
-                                .foregroundColor(Color(red: 0.52, green: 0.22, blue: 0.88))
+                                .foregroundColor(newChatDisabled ? Color(.systemGray4) : Color(red: 0.52, green: 0.22, blue: 0.88))
                         }
+                        .disabled(newChatDisabled)
+                        .animation(.easeInOut(duration: 0.2), value: newChatDisabled)
                     }
 
                     ZStack {
@@ -1688,6 +1787,7 @@ struct ContentView: View {
 
     @StateObject private var viewModel  = JournalViewModel()
     @State private var showJournalEntry = false
+    @State private var didShowRestoredChat = false
 
     var body: some View {
 
@@ -1696,7 +1796,8 @@ struct ContentView: View {
             AppHeader(
                 mood:           viewModel.currentMood,
                 onNewChat:      { viewModel.newChat() },
-                onJournalEntry: { showJournalEntry = true }
+                onJournalEntry: { showJournalEntry = true },
+                newChatDisabled: viewModel.isLoading
             )
 
             ScrollViewReader { proxy in
@@ -1731,6 +1832,16 @@ struct ContentView: View {
                     .animation(.easeInOut(duration: 0.25), value: viewModel.isLoading)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                // A chat restored at launch starts at its latest message, like a chat that just got a reply.
+                // Once per launch only, so coming back from another tab keeps the place the user scrolled to.
+                .onAppear {
+                    guard !didShowRestoredChat else { return }
+                    didShowRestoredChat = true
+                    guard !viewModel.messages.isEmpty else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
                 .onChange(of: viewModel.messages.count) { _, _ in
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         withAnimation(.easeOut(duration: 0.25)) {
@@ -1757,9 +1868,7 @@ struct ContentView: View {
             NewJournalEntryView(preselectedMood: viewModel.currentMood)
         }
         .onReceive(NotificationCenter.default.publisher(for: .init("ClearActiveChat"))) { _ in
-            viewModel.messages = []
-            viewModel.currentMood = .neutral
-            viewModel.currentInput = ""
+            viewModel.clearOpenChat()
         }
     }
 }
