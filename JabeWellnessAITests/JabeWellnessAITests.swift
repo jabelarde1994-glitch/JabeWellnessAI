@@ -1873,6 +1873,104 @@ struct MoodTagPerMessageTests {
     }
 }
 
+// MARK: - A chat's overall mood (1.0.6, Joel's decision 2026-12-27: option A)
+
+// Once each message carries its own tag, most messages in a real chat are Neutral (questions, follow-ups,
+// "thanks"). Counting Neutral as a vote turned chats with a clear feeling into "Neutral Conversation" in
+// History, the mood chart and the Weekly Insight. Neutral now counts only when no message has a feeling.
+// The chats below are the ones worked through in docs/agent-logs/2026-12-27-mood-tag-carry-over.md,
+// tagged by the real detector exactly as send() tags them.
+@MainActor
+struct ChatOverallMoodTests {
+
+    /// A saved chat as send() builds it: each user message tagged by the detector, each reply untagged.
+    private func chat(_ texts: [String]) -> ChatSession {
+        let messages = texts.flatMap { text in [
+            ChatMessage(content: text, isUser: true, mood: EmotionDetector().detectEmotion(from: text), timestamp: Date()),
+            ChatMessage(content: "I'm here with you.", isUser: false, mood: nil, timestamp: Date()),
+        ] }
+        return ChatSession(messages: messages)
+    }
+
+    private func tagged(_ moods: [MoodType?]) -> ChatSession {
+        ChatSession(messages: moods.map { ChatMessage(content: "x", isUser: $0 != nil, mood: $0, timestamp: Date()) })
+    }
+
+    @Test(arguments: [
+        (["I'm so angry at work", "I made pancakes"], MoodType.angry),
+        (["I'm so stressed about my exam", "It's tomorrow morning", "I haven't studied the last two chapters", "What should I do?"], .anxious),
+        (["hey", "I miss my dad", "He passed away last spring"], .sad),
+        (["I'm happy, I got the job", "But I'm nervous about the first day", "It starts on Monday"], .happy),
+        (["I feel really anxious about my job interview tomorrow", "It's at 9"], .anxious),
+        (["I had a fight with my partner", "I'm so frustrated", "He never listens", "Anyway, how do I talk to him calmly?"], .angry),
+        (["Just checking in, feeling okay today", "thanks"], .neutral),
+    ])
+    func aChatWithAFeelingFilesUnderThatFeeling(_ texts: [String], _ expected: MoodType) {
+        #expect(chat(texts).dominantMood == expected)
+    }
+
+    // Small talk first no longer outvotes the feeling that follows it.
+    @Test func greetingsBeforeAFeelingDoNotMakeTheChatNeutral() {
+        #expect(chat(["hi", "how are you", "I'm sad today"]).dominantMood == .sad)
+    }
+
+    @Test func aChatWithNoFeelingAtAllIsNeutral() {
+        #expect(tagged([.neutral, nil, .neutral, nil, .neutral]).dominantMood == .neutral)
+    }
+
+    @Test func anEmptyOrUntaggedChatIsNeutral() {
+        #expect(ChatSession(messages: []).dominantMood == .neutral)
+        #expect(tagged([nil, nil]).dominantMood == .neutral)
+    }
+
+    // Two feelings once each: the one that came first wins, however many Neutral messages surround them.
+    @Test func aTieBetweenTwoFeelingsGoesToTheFirst() {
+        #expect(tagged([.neutral, .sad, .neutral, .angry, .neutral]).dominantMood == .sad)
+        #expect(tagged([.angry, .neutral, .neutral, .sad]).dominantMood == .angry)
+    }
+
+    // The most common feeling still wins over an earlier one.
+    @Test func theMostCommonFeelingStillWins() {
+        #expect(tagged([.happy, .neutral, .anxious, .neutral, .anxious, .neutral, .neutral]).dominantMood == .anxious)
+    }
+
+    // A crisis message is tagged Neutral and its reply untagged (Joel's rule, 2026-10-11), so it never counts
+    // as a mood; a feeling elsewhere in the chat decides. Driven through the real send(), crisis path included.
+    @Test func aCrisisMessageNextToAFeelingLeavesTheFeelingInCharge() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [InstantReplyURLProtocol.self]
+        var saved: [ChatSession] = []
+        let vm = JournalViewModel(draftStore: scratch.store, aiService: AIService(session: URLSession(configuration: cfg)),
+                                  saveSession: { saved.append($0) }, recordCheckIn: {})
+        for text in ["Good day. I am sad today, due to full of problems, I am thinking to kill myself.",
+                     "I've been crying all night"] {
+            vm.currentInput = text
+            await vm.send()
+        }
+        vm.newChat()
+        #expect(saved.first?.messages.filter(\.isUser).map(\.mood) == [.neutral, .sad])
+        #expect(saved.first?.dominantMood == .sad)
+    }
+
+    // Chats saved before this change keep the overall mood they were saved with: it is stored, and loading
+    // does not work it out again. This one was stored as Neutral; the new rule would say Sad.
+    @Test func aSavedChatKeepsItsStoredOverallMood() throws {
+        let json = #"""
+        {"id":"7F1D2B6E-2C4B-4F0A-9E57-1B2C3D4E5F60","date":788000100,"dominantMood":"Neutral","messages":[
+          {"id":"4A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"hey","isUser":true,"mood":"Neutral","timestamp":788000000},
+          {"id":"5A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I miss my dad","isUser":true,"mood":"Sad","timestamp":788000050},
+          {"id":"6A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"He passed away last spring","isUser":true,"mood":"Neutral","timestamp":788000100}]}
+        """#
+        let session = try JSONDecoder().decode(ChatSession.self, from: Data(json.utf8))
+        #expect(session.dominantMood == .neutral)
+        #expect(ChatSession(messages: session.messages).dominantMood == .sad)
+        // And it is written back with the same stored value.
+        let again = try JSONDecoder().decode(ChatSession.self, from: JSONEncoder().encode(session))
+        #expect(again.dominantMood == .neutral)
+    }
+}
+
 // Every reader of saved chats assumes newest first: History within a day, the chart's latest 20 and
 // the Weekly Insight's latest 7. A chat dated in the past must go in its date's place, not on top.
 struct SessionOrderTests {
