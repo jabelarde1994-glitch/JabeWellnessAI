@@ -1207,6 +1207,7 @@ struct EmotionDetectorTests {
         "We watched car racing on TV",
         "I'm embracing thoughts of gratitude today",
         "No racing thoughts tonight, finally calm",
+        "I made pancakes",                      // 2026-12-27: tagged Angry after an angry message (carry-over, not the detector)
     ])
     func everydaySentencesStayNeutral(_ text: String) {
         #expect(EmotionDetector().detectEmotion(from: text) == .neutral)
@@ -1226,6 +1227,7 @@ struct EmotionDetectorTests {
         ("I'm so happy😊", .happy),
         ("feeling sad😭", .sad),
         ("I cried all night", .sad),
+        ("I'm so angry at work", .angry),       // 2026-12-27 report, first message
     ])
     func realMoodLanguageIsStillDetected(_ text: String, _ mood: MoodType) {
         #expect(EmotionDetector().detectEmotion(from: text) == mood)
@@ -1723,6 +1725,249 @@ struct ChatWhileReplyingTests {
         let vm = JournalViewModel(draftStore: scratch.store, saveSession: { saved.append($0) })
         vm.newChat()
         #expect(saved.first?.date == threeDaysAgo.addingTimeInterval(30))
+    }
+}
+
+// MARK: - Each message gets its own mood tag (1.0.6)
+
+// Reported 2026-12-27: "I'm so angry at work", then "I made pancakes", tagged BOTH Angry. send() kept the
+// last feeling found in the chat and tagged every later message with it, so a message with no feeling
+// words wore the previous message's mood. The detector was right ("I made pancakes" reads Neutral); the
+// tag was wrong. Each message is now tagged with what the detector found in that message. The header
+// still shows the last feeling in the chat (unchanged), and the crisis path is unchanged.
+
+/// Answers every request at once with HTTP 200 and the same short reply, so send() runs to the end
+/// without the network. No shared state, so suites using it can run side by side.
+final class InstantReplyURLProtocol: URLProtocol, @unchecked Sendable {
+    static let body = #"{"choices":[{"message":{"content":"I'm here with you."}}]}"#
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url ?? URL(fileURLWithPath: "/")
+        if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
+        client?.urlProtocol(self, didLoad: Data(Self.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@MainActor
+struct MoodTagPerMessageTests {
+
+    private let crisisText = "Good day. I am sad today, due to full of problems, I am thinking to kill myself."
+
+    private func viewModel(_ scratch: ScratchDefaults, saveSession: @escaping (ChatSession) -> Void = { _ in }) -> JournalViewModel {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [InstantReplyURLProtocol.self]
+        return JournalViewModel(draftStore: scratch.store, aiService: AIService(session: URLSession(configuration: cfg)),
+                                saveSession: saveSession, recordCheckIn: {})
+    }
+
+    private func say(_ text: String, to vm: JournalViewModel) async {
+        vm.currentInput = text
+        await vm.send()
+    }
+
+    private func userTags(_ vm: JournalViewModel) -> [MoodType?] {
+        vm.messages.filter(\.isUser).map(\.mood)
+    }
+
+    // Joel's example, exactly as reported.
+    @Test func aMessageWithNoFeelingWordsIsTaggedNeutralAfterAnAngryOne() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = viewModel(scratch)
+        await say("I'm so angry at work", to: vm)
+        await say("I made pancakes", to: vm)
+        #expect(userTags(vm) == [.angry, .neutral])
+    }
+
+    // Every message, in any order, carries what the detector found in that message and nothing else.
+    @Test func everyMessageIsTaggedWithWhatTheDetectorFoundInIt() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = viewModel(scratch)
+        let texts = ["hi", "I'm happy today", "ok", "I feel anxious about tomorrow", "I made pancakes",
+                     "I'm so angry at him", "thanks", "I cried all night", "see you"]
+        for text in texts { await say(text, to: vm) }
+        #expect(userTags(vm) == texts.map { EmotionDetector().detectEmotion(from: $0) })
+        #expect(userTags(vm) == [.neutral, .happy, .neutral, .anxious, .neutral, .angry, .neutral, .sad, .neutral])
+        // The replies still carry no mood.
+        #expect(vm.messages.filter { !$0.isUser }.allSatisfy { $0.mood == nil })
+    }
+
+    // Decided default (2026-12-27): only the tag changes. The header keeps showing the last feeling in
+    // the chat, so a "thanks" or "ok" does not flip it back to Neutral.
+    @Test func theHeaderKeepsTheLastFeelingAfterANeutralMessage() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = viewModel(scratch)
+        await say("I'm so angry at work", to: vm)
+        await say("I made pancakes", to: vm)
+        #expect(vm.currentMood == .angry)
+        await say("I'm happy today", to: vm)
+        #expect(vm.currentMood == .happy)
+        await say("ok", to: vm)
+        #expect(vm.currentMood == .happy)
+    }
+
+    // The crisis path is unchanged (Neutral tag, header left alone), and the next ordinary message is
+    // tagged on its own, not with the feeling from before the crisis message.
+    @Test func aCrisisMessageAndTheMessageAfterItAreBothTaggedOnTheirOwn() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = viewModel(scratch)
+        await say("I'm so angry at work", to: vm)
+        await say(crisisText, to: vm)
+        await say("I made pancakes", to: vm)
+        #expect(userTags(vm) == [.angry, .neutral, .neutral])
+        #expect(vm.currentMood == .angry)
+        #expect(vm.messages.count == 6)
+    }
+
+    // The open chat is saved and comes back after a relaunch with each message's own tag and the header
+    // as it was on screen.
+    @Test func aRelaunchKeepsEachTagAndTheHeaderMood() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let before = viewModel(scratch)
+        await say("I'm so angry at work", to: before)
+        await say("I made pancakes", to: before)
+
+        let saved = scratch.store.load()
+        #expect(saved?.messages.filter(\.isUser).map(\.mood) == [.angry, .neutral])
+        #expect(saved?.headerMood == .angry)
+
+        let after = viewModel(scratch)
+        #expect(userTags(after) == [.angry, .neutral])
+        #expect(after.currentMood == .angry)
+    }
+
+    // Joel's example still files in History as an Angry chat: one Angry, one Neutral, and a tie goes to the
+    // mood that came first. (Longer chats are a different story: see the 2026-12-27 log, decision 1.)
+    @Test func joelsExampleStillFilesAsAnAngryChat() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        var saved: [ChatSession] = []
+        let vm = viewModel(scratch, saveSession: { saved.append($0) })
+        await say("I'm so angry at work", to: vm)
+        await say("I made pancakes", to: vm)
+        vm.newChat()
+        #expect(saved.count == 1)
+        #expect(saved.first?.messages.filter(\.isUser).map(\.mood) == [.angry, .neutral])
+        #expect(saved.first?.dominantMood == .angry)
+    }
+
+    // Chats already saved by 1.0.5 or earlier keep the tags they were saved with, carried-over ones
+    // included, and their stored overall mood. Nothing is re-tagged or re-worked out on load.
+    @Test func aChatSavedBeforeTheFixKeepsItsTagsAndOverallMood() throws {
+        let json = #"""
+        [{"id":"6F1D2B6E-2C4B-4F0A-9E57-1B2C3D4E5F60","date":788000100,"dominantMood":"Angry","messages":[
+          {"id":"0A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I'm so angry at work","isUser":true,"mood":"Angry","timestamp":788000000},
+          {"id":"1A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"That sounds hard.","isUser":false,"timestamp":788000010},
+          {"id":"2A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I made pancakes","isUser":true,"mood":"Angry","timestamp":788000050},
+          {"id":"3A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"Pancakes help.","isUser":false,"timestamp":788000100}]}]
+        """#
+        let sessions = try JSONDecoder().decode([ChatSession].self, from: Data(json.utf8))
+        #expect(sessions.first?.messages.map(\.mood) == [.angry, nil, .angry, nil])
+        #expect(sessions.first?.dominantMood == .angry)
+    }
+}
+
+// MARK: - A chat's overall mood (1.0.6, Joel's decision 2026-12-27: option A)
+
+// Once each message carries its own tag, most messages in a real chat are Neutral (questions, follow-ups,
+// "thanks"). Counting Neutral as a vote turned chats with a clear feeling into "Neutral Conversation" in
+// History, the mood chart and the Weekly Insight. Neutral now counts only when no message has a feeling.
+// The chats below are the ones worked through in docs/agent-logs/2026-12-27-mood-tag-carry-over.md,
+// tagged by the real detector exactly as send() tags them.
+@MainActor
+struct ChatOverallMoodTests {
+
+    /// A saved chat as send() builds it: each user message tagged by the detector, each reply untagged.
+    private func chat(_ texts: [String]) -> ChatSession {
+        let messages = texts.flatMap { text in [
+            ChatMessage(content: text, isUser: true, mood: EmotionDetector().detectEmotion(from: text), timestamp: Date()),
+            ChatMessage(content: "I'm here with you.", isUser: false, mood: nil, timestamp: Date()),
+        ] }
+        return ChatSession(messages: messages)
+    }
+
+    private func tagged(_ moods: [MoodType?]) -> ChatSession {
+        ChatSession(messages: moods.map { ChatMessage(content: "x", isUser: $0 != nil, mood: $0, timestamp: Date()) })
+    }
+
+    @Test(arguments: [
+        (["I'm so angry at work", "I made pancakes"], MoodType.angry),
+        (["I'm so stressed about my exam", "It's tomorrow morning", "I haven't studied the last two chapters", "What should I do?"], .anxious),
+        (["hey", "I miss my dad", "He passed away last spring"], .sad),
+        (["I'm happy, I got the job", "But I'm nervous about the first day", "It starts on Monday"], .happy),
+        (["I feel really anxious about my job interview tomorrow", "It's at 9"], .anxious),
+        (["I had a fight with my partner", "I'm so frustrated", "He never listens", "Anyway, how do I talk to him calmly?"], .angry),
+        (["Just checking in, feeling okay today", "thanks"], .neutral),
+    ])
+    func aChatWithAFeelingFilesUnderThatFeeling(_ texts: [String], _ expected: MoodType) {
+        #expect(chat(texts).dominantMood == expected)
+    }
+
+    // Small talk first no longer outvotes the feeling that follows it.
+    @Test func greetingsBeforeAFeelingDoNotMakeTheChatNeutral() {
+        #expect(chat(["hi", "how are you", "I'm sad today"]).dominantMood == .sad)
+    }
+
+    @Test func aChatWithNoFeelingAtAllIsNeutral() {
+        #expect(tagged([.neutral, nil, .neutral, nil, .neutral]).dominantMood == .neutral)
+    }
+
+    @Test func anEmptyOrUntaggedChatIsNeutral() {
+        #expect(ChatSession(messages: []).dominantMood == .neutral)
+        #expect(tagged([nil, nil]).dominantMood == .neutral)
+    }
+
+    // Two feelings once each: the one that came first wins, however many Neutral messages surround them.
+    @Test func aTieBetweenTwoFeelingsGoesToTheFirst() {
+        #expect(tagged([.neutral, .sad, .neutral, .angry, .neutral]).dominantMood == .sad)
+        #expect(tagged([.angry, .neutral, .neutral, .sad]).dominantMood == .angry)
+    }
+
+    // The most common feeling still wins over an earlier one.
+    @Test func theMostCommonFeelingStillWins() {
+        #expect(tagged([.happy, .neutral, .anxious, .neutral, .anxious, .neutral, .neutral]).dominantMood == .anxious)
+    }
+
+    // A crisis message is tagged Neutral and its reply untagged (Joel's rule, 2026-10-11), so it never counts
+    // as a mood; a feeling elsewhere in the chat decides. Driven through the real send(), crisis path included.
+    @Test func aCrisisMessageNextToAFeelingLeavesTheFeelingInCharge() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [InstantReplyURLProtocol.self]
+        var saved: [ChatSession] = []
+        let vm = JournalViewModel(draftStore: scratch.store, aiService: AIService(session: URLSession(configuration: cfg)),
+                                  saveSession: { saved.append($0) }, recordCheckIn: {})
+        for text in ["Good day. I am sad today, due to full of problems, I am thinking to kill myself.",
+                     "I've been crying all night"] {
+            vm.currentInput = text
+            await vm.send()
+        }
+        vm.newChat()
+        #expect(saved.first?.messages.filter(\.isUser).map(\.mood) == [.neutral, .sad])
+        #expect(saved.first?.dominantMood == .sad)
+    }
+
+    // Chats saved before this change keep the overall mood they were saved with: it is stored, and loading
+    // does not work it out again. This one was stored as Neutral; the new rule would say Sad.
+    @Test func aSavedChatKeepsItsStoredOverallMood() throws {
+        let json = #"""
+        {"id":"7F1D2B6E-2C4B-4F0A-9E57-1B2C3D4E5F60","date":788000100,"dominantMood":"Neutral","messages":[
+          {"id":"4A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"hey","isUser":true,"mood":"Neutral","timestamp":788000000},
+          {"id":"5A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I miss my dad","isUser":true,"mood":"Sad","timestamp":788000050},
+          {"id":"6A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"He passed away last spring","isUser":true,"mood":"Neutral","timestamp":788000100}]}
+        """#
+        let session = try JSONDecoder().decode(ChatSession.self, from: Data(json.utf8))
+        #expect(session.dominantMood == .neutral)
+        #expect(ChatSession(messages: session.messages).dominantMood == .sad)
+        // And it is written back with the same stored value.
+        let again = try JSONDecoder().decode(ChatSession.self, from: JSONEncoder().encode(session))
+        #expect(again.dominantMood == .neutral)
     }
 }
 

@@ -390,11 +390,15 @@ struct ChatSession: Identifiable, Codable {
         self.dominantMood = Self.computeDominantMood(messages)
     }
 
-    // The mood that occurs most often among the session's tagged messages — not just
+    // The feeling that occurs most often among the session's tagged messages — not just
     // whichever mood the first tagged message happened to have. Ties go to whichever
-    // mood occurred first, so behavior stays stable for short conversations.
+    // feeling occurred first, so behavior stays stable for short conversations.
+    // Neutral counts only when no message has a feeling (since 1.0.6, Joel's decision 2026-12-27): each
+    // message now carries its own tag, so questions, follow-ups and crisis messages are Neutral, and
+    // counting them turned chats with a clear feeling into "Neutral Conversation". Worked out only when a
+    // chat is saved; saved chats keep the mood they were stored with.
     private static func computeDominantMood(_ messages: [ChatMessage]) -> MoodType {
-        let moods = messages.compactMap { $0.mood }
+        let moods = messages.compactMap { $0.mood }.filter { $0 != .neutral }
         guard !moods.isEmpty else { return .neutral }
 
         var counts: [MoodType: Int] = [:]
@@ -1354,10 +1358,13 @@ final class JournalViewModel: ObservableObject {
             return
         }
 
+        // The message is tagged with the mood found in THIS message. Until 1.0.6 it was tagged with the
+        // header mood, so "I made pancakes" after "I'm so angry at work" was tagged Angry too. The header
+        // still shows the last feeling in the chat, so a "thanks" or "ok" does not flip it to Neutral.
         let mood = emotionDetector.detectEmotion(from: text)
         if mood != .neutral { currentMood = mood }
 
-        append(ChatMessage(content: text, isUser: true, mood: currentMood, timestamp: Date()))
+        append(ChatMessage(content: text, isUser: true, mood: mood, timestamp: Date()))
 
         isLoading = true
         defer { isLoading = false }
