@@ -43,6 +43,9 @@ enum MoodType: String, Codable {
     case angry   = "Angry"
     case neutral = "Neutral"
 
+    // The order the journal's mood picker uses; the chat's tag correction menu offers the same five.
+    static let choices: [MoodType] = [.happy, .neutral, .sad, .anxious, .angry]
+
     var emoji: String {
         switch self {
         case .happy:   return "😊"
@@ -114,7 +117,9 @@ struct ChatMessage: Identifiable, Codable {
     let id:        UUID
     let content:   String
     let isUser:    Bool
-    let mood:      MoodType?
+    // `var` since 1.0.6 so the user can correct a tag in the open chat. Saved exactly as before
+    // (same key "mood", same values), so saved chats and older versions read it unchanged.
+    var mood:      MoodType?
     let timestamp: Date
 
     init(content: String, isUser: Bool, mood: MoodType?, timestamp: Date) {
@@ -1409,6 +1414,26 @@ final class JournalViewModel: ObservableObject {
         currentInput = ""
     }
 
+    // Tag correction (1.0.6): only the user's own messages, and never a crisis message (Joel's rule: a
+    // crisis is not a mood data point). A crisis message is recognised by reading its text again with
+    // the same SafetyChecker send() used, so the answer is the same after the app closes and reopens,
+    // whichever build saved the open chat. Nothing about it is stored.
+    func canCorrectMood(of message: ChatMessage) -> Bool {
+        message.isUser && message.mood != nil && !safetyChecker.containsRisk(message.content)
+    }
+
+    // Sets the tag the user chose; it is saved with the open chat straight away (messages' didSet).
+    // Correcting the user's latest message also moves the header (and the journal shortcut) to that
+    // mood; correcting an older one leaves the header alone. Choosing the current mood does nothing.
+    func correctMood(of id: UUID, to mood: MoodType) {
+        guard let index = messages.firstIndex(where: { $0.id == id }),
+              canCorrectMood(of: messages[index]),
+              messages[index].mood != mood else { return }
+        let isLatest = messages.lastIndex(where: \.isUser) == index
+        messages[index].mood = mood
+        if isLatest { currentMood = mood }
+    }
+
     private func saveDraft() {
         draftStore.save(ChatDraft(messages: messages, headerMood: currentMood))
     }
@@ -1497,12 +1522,16 @@ struct TypingIndicator: View {
 struct MoodBadge: View {
 
     let mood: MoodType
+    var showsChevron = false     // only on a tag the user can change
 
     var body: some View {
 
         HStack(spacing: 4) {
             Text(mood.emoji).font(.caption2)
             Text(mood.rawValue).font(.caption2).fontWeight(.semibold)
+            if showsChevron {
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold)).imageScale(.small)
+            }
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
@@ -1513,6 +1542,47 @@ struct MoodBadge: View {
     }
 }
 
+// The tag on the user's own message in the open chat: tap it to pick the right mood (1.0.6). It looks
+// like the plain tag plus a small chevron. The tap area is padded to 44 points, and the padding is taken
+// back from the layout, so the chat's spacing is unchanged.
+struct CorrectableMoodBadge: View {
+
+    let mood: MoodType
+    let onCorrect: (MoodType) -> Void
+
+    private static let tapTop: CGFloat = 16
+    private static let tapBottom: CGFloat = 8
+    private static let tapSide: CGFloat = 8
+
+    var body: some View {
+
+        Menu {
+            Picker(selection: Binding(get: { mood }, set: { onCorrect($0) })) {
+                ForEach(MoodType.choices, id: \.self) { choice in
+                    Text(choice.emoji + " " + choice.rawValue)
+                        .accessibilityLabel(choice.rawValue)
+                        .tag(choice)
+                }
+            } label: {
+                Text("Change mood")
+            }
+            .pickerStyle(.inline)
+        } label: {
+            MoodBadge(mood: mood, showsChevron: true)
+                .padding(.top, Self.tapTop)
+                .padding(.bottom, Self.tapBottom)
+                .padding(.horizontal, Self.tapSide)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Mood, \(mood.rawValue)")
+        .accessibilityHint("Double-tap to change")
+        .accessibilityIdentifier("moodTag")
+        .padding(.top, -Self.tapTop)
+        .padding(.bottom, -Self.tapBottom)
+        .padding(.horizontal, -Self.tapSide)
+    }
+}
+
 //*======================================================================*//
 // MARK: - Chat Bubble
 //*======================================================================*//
@@ -1520,6 +1590,9 @@ struct MoodBadge: View {
 struct ChatBubble: View {
 
     let message: ChatMessage
+    // Set only for a tag the user may correct (their own message in the open chat, not a crisis message).
+    // History passes nothing, so saved chats show the plain tag.
+    var onCorrectMood: ((MoodType) -> Void)? = nil
 
     private var timeString: String {
         message.timestamp.formatted(date: .omitted, time: .shortened)
@@ -1534,7 +1607,13 @@ struct ChatBubble: View {
                 Spacer(minLength: 56)
 
                 VStack(alignment: .trailing, spacing: 5) {
-                    if let mood = message.mood { MoodBadge(mood: mood) }
+                    if let mood = message.mood {
+                        if let onCorrectMood {
+                            CorrectableMoodBadge(mood: mood, onCorrect: onCorrectMood)
+                        } else {
+                            MoodBadge(mood: mood)
+                        }
+                    }
                     Text(message.content)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
@@ -1820,7 +1899,12 @@ struct ContentView: View {
                         }
 
                         ForEach(viewModel.messages) { message in
-                            ChatBubble(message: message)
+                            ChatBubble(
+                                message: message,
+                                onCorrectMood: viewModel.canCorrectMood(of: message)
+                                    ? { viewModel.correctMood(of: message.id, to: $0) }
+                                    : nil
+                            )
                         }
 
                         if viewModel.isLoading {
