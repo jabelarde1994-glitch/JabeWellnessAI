@@ -1576,6 +1576,184 @@ struct OpenChatDraftTests {
     }
 }
 
+// MARK: - "+" and Clear Chat History while Jabe is replying; History dates (1.0.6)
+
+/// Holds every request until the test calls `release`, then answers with the configured reply.
+/// This lets a test act while Jabe is "still typing".
+final class GatedReplyURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var _status = 503
+    nonisolated(unsafe) private static var _body = ""
+    nonisolated(unsafe) private static var _started = 0
+    nonisolated(unsafe) private static var _gate = DispatchSemaphore(value: 0)
+
+    static func prepare(status: Int, body: String = "") {
+        lock.lock(); defer { lock.unlock() }
+        _status = status; _body = body; _started = 0; _gate = DispatchSemaphore(value: 0)
+    }
+    static var started: Int { lock.lock(); defer { lock.unlock() }; return _started }
+    static func release() {
+        lock.lock(); let gate = _gate; lock.unlock()
+        for _ in 0..<4 { gate.signal() }               // enough for the request and any retry
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self._started += 1
+        let gate = Self._gate, status = Self._status, body = Self._body
+        Self.lock.unlock()
+        DispatchQueue.global().async { [weak self] in
+            gate.wait()
+            guard let self else { return }
+            let url = self.request.url ?? URL(fileURLWithPath: "/")
+            if let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) {
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            self.client?.urlProtocol(self, didLoad: Data(body.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite(.serialized)
+@MainActor
+struct ChatWhileReplyingTests {
+
+    private let okBody = #"{"choices":[{"message":{"content":"I'm glad you told me."}}]}"#
+
+    private func gatedService() -> AIService {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [GatedReplyURLProtocol.self]
+        return AIService(session: URLSession(configuration: cfg))
+    }
+
+    /// Waits (up to 5 s) until Jabe is replying and the request has left.
+    private func waitUntilReplying(_ vm: JournalViewModel) async {
+        for _ in 0..<500 where !(vm.isLoading && GatedReplyURLProtocol.started > 0) {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    @Test func plusDoesNothingWhileJabeIsReplyingAndWorksAfterAnError() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        GatedReplyURLProtocol.prepare(status: 503)
+        var saved: [ChatSession] = []
+        let vm = JournalViewModel(draftStore: scratch.store, aiService: gatedService(),
+                                  saveSession: { saved.append($0) }, recordCheckIn: {})
+        vm.currentInput = "I had a rough day at work"
+        let sending = Task { await vm.send() }
+        await waitUntilReplying(vm)
+        #expect(vm.isLoading)
+
+        vm.newChat()
+        #expect(saved.isEmpty, "\"+\" must not save while Jabe is replying")
+        #expect(vm.messages.count == 1)
+
+        GatedReplyURLProtocol.release()
+        await sending.value
+        #expect(!vm.isLoading)
+        #expect(vm.messages.count == 2, "the error message lands in the same chat")
+
+        vm.newChat()
+        #expect(saved.count == 1)
+        #expect(saved.first?.messages.count == 2)
+    }
+
+    @Test func plusWorksAgainAfterASuccessfulReply() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        GatedReplyURLProtocol.prepare(status: 200, body: okBody)
+        var saved: [ChatSession] = []
+        var checkIns = 0
+        let vm = JournalViewModel(draftStore: scratch.store, aiService: gatedService(),
+                                  saveSession: { saved.append($0) }, recordCheckIn: { checkIns += 1 })
+        vm.currentInput = "I finally finished the report"
+        let sending = Task { await vm.send() }
+        await waitUntilReplying(vm)
+        GatedReplyURLProtocol.release()
+        await sending.value
+
+        #expect(!vm.isLoading)
+        #expect(vm.messages.last?.content == "I'm glad you told me.")
+        #expect(checkIns == 1)
+        vm.newChat()
+        #expect(saved.count == 1)
+    }
+
+    // Settings → Clear Chat History while Jabe is replying: the late reply belongs to a chat that no
+    // longer exists. It must not appear alone in the emptied chat, nor be kept as the open chat.
+    @Test func aReplyToAClearedChatIsDropped() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        GatedReplyURLProtocol.prepare(status: 200, body: okBody)
+        let vm = JournalViewModel(draftStore: scratch.store, aiService: gatedService(),
+                                  saveSession: { _ in }, recordCheckIn: {})
+        vm.currentInput = "Something I'd rather delete"
+        let sending = Task { await vm.send() }
+        await waitUntilReplying(vm)
+
+        vm.clearOpenChat()
+        GatedReplyURLProtocol.release()
+        await sending.value
+
+        #expect(vm.messages.isEmpty)
+        #expect(!vm.isLoading)
+        #expect(scratch.defaults.object(forKey: ChatDraftStore.key) == nil)
+
+        // The next conversation works normally (crisis path: no network needed).
+        vm.currentInput = "Good day. I am sad today, due to full of problems, I am thinking to kill myself."
+        await vm.send()
+        #expect(vm.messages.count == 2)
+    }
+
+    // History is dated by the chat's newest message, not by when "+" was tapped, so a chat restored
+    // days later files under the day it happened.
+    @Test func plusDatesTheChatByItsNewestMessage() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let threeDaysAgo = Date().addingTimeInterval(-3 * 86_400)
+        let messages = [
+            ChatMessage(content: "Monday night", isUser: true, mood: .sad, timestamp: threeDaysAgo),
+            ChatMessage(content: "I'm here.", isUser: false, mood: nil, timestamp: threeDaysAgo.addingTimeInterval(30)),
+        ]
+        scratch.store.save(ChatDraft(messages: messages, headerMood: .sad))
+        var saved: [ChatSession] = []
+        let vm = JournalViewModel(draftStore: scratch.store, saveSession: { saved.append($0) })
+        vm.newChat()
+        #expect(saved.first?.date == threeDaysAgo.addingTimeInterval(30))
+    }
+}
+
+// Every reader of saved chats assumes newest first: History within a day, the chart's latest 20 and
+// the Weekly Insight's latest 7. A chat dated in the past must go in its date's place, not on top.
+struct SessionOrderTests {
+
+    private let base = Date(timeIntervalSince1970: 1_800_000_000)
+    private func session(daysAgo: Double) -> ChatSession {
+        ChatSession(messages: [ChatMessage(content: "x", isUser: true, mood: .neutral, timestamp: base)],
+                    date: base.addingTimeInterval(-daysAgo * 86_400))
+    }
+
+    @Test func aChatGoesInItsDatePlaceAndOthersKeepTheirOrderAndDates() {
+        let existing = [session(daysAgo: 1), session(daysAgo: 3), session(daysAgo: 5)]
+        let older = session(daysAgo: 4)
+        let result = StorageManager.inserting(older, into: existing)
+        #expect(result.map(\.id) == [existing[0].id, existing[1].id, older.id, existing[2].id])
+        #expect(Array(result.map(\.date).filter { $0 != older.date }) == existing.map(\.date))
+    }
+
+    @Test func theNewestChatStillGoesOnTopAndTheOldestAtTheEnd() {
+        let existing = [session(daysAgo: 1), session(daysAgo: 3)]
+        let newest = session(daysAgo: 0)
+        let oldest = session(daysAgo: 9)
+        #expect(StorageManager.inserting(newest, into: existing).first?.id == newest.id)
+        #expect(StorageManager.inserting(oldest, into: existing).last?.id == oldest.id)
+        #expect(StorageManager.inserting(newest, into: []).map(\.id) == [newest.id])
+    }
+}
+
 // MARK: - Microphone breath spike (DEBUG only, prototype)
 // The spike screen (`-breathSpike mic`) turns microphone sound into one loudness number per 50 ms (RMS),
 // smooths it (EMA, 0.1 s), and logs it against a 3 s in / 3 s out pacer. These pin the maths on made-up

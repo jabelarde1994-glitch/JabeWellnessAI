@@ -116,8 +116,8 @@ final class JabeWellnessAIUITests: XCTestCase {
     }
 
     // Until 1.0.6 the open chat lived only in memory: closing the app before tapping "+" lost it.
-    // This closes the app straight after sending, while the reply is still on its way (the
-    // force-quit case), then checks the message is back after relaunch, that "+" empties the chat,
+    // This sends a message (checking "+" is disabled while Jabe replies and comes back after), closes
+    // the app, then checks the chat is back after relaunch, that "+" empties the chat,
     // and that the emptied chat stays empty after another relaunch. It needs no AI reply, so it
     // passes with or without a working Worker secret.
     @MainActor
@@ -132,6 +132,21 @@ final class JabeWellnessAIUITests: XCTestCase {
         textView.tap()
         textView.typeText(text)
         app.buttons["Up"].tap()
+
+        // "+" is disabled while Jabe is replying. Its state and the screenshot are read first, then the
+        // replies are counted: if none has arrived yet, both were taken while Jabe was still replying.
+        let plus = app.buttons["Comment"]
+        let anyReply = app.staticTexts.matching(NSPredicate(format: "identifier IN %@", ["chatReply", "chatReplyFailed"]))
+        let plusEnabledWhileReplying = plus.isEnabled
+        attach(app, "open-chat-0-plus-while-replying")
+        if anyReply.count == 0 {
+            XCTAssertFalse(plusEnabledWhileReplying, "\"+\" should be disabled while Jabe is replying")
+        } else {
+            add(XCTAttachment(string: "The reply arrived before \"+\" could be read; the disabled check was skipped."))
+        }
+        XCTAssertTrue(anyReply.firstMatch.waitForExistence(timeout: 40), "A reply or an error message should arrive")
+        XCTAssertTrue(plus.isEnabled, "\"+\" should come back once the reply or error message arrives")
+
         XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 5), "The sent message should be on screen")
         attach(app, "open-chat-1-sent")
 
