@@ -197,10 +197,50 @@ final class JabeWellnessAIUITests: XCTestCase {
 
         XCTAssertTrue(app.staticTexts["I made pancakes"].waitForExistence(timeout: 5))
         attach(app, "mood-tag-each-message")
-        XCTAssertTrue(app.staticTexts["Angry"].exists, "The first message should be tagged Angry")
-        XCTAssertTrue(app.staticTexts["Neutral"].exists,
+        // Since tag correction (1.0.6) each tag on the user's own message is a button read as "Mood, <mood>".
+        XCTAssertTrue(moodTag(app, "Angry").exists, "The first message should be tagged Angry")
+        XCTAssertTrue(moodTag(app, "Neutral").exists,
                       "The second message has no feeling words and should be tagged Neutral, not Angry")
-        XCTAssertEqual(app.staticTexts.matching(identifier: "Angry").count, 1, "Only the first message is Angry")
+        XCTAssertEqual(moodTags(app, "Angry").count, 1, "Only the first message is Angry")
+    }
+
+    // The mood tag on the user's own message is a button (VoiceOver: "Mood, Angry").
+    private func moodTags(_ app: XCUIApplication, _ mood: String) -> XCUIElementQuery {
+        app.buttons.matching(NSPredicate(format: "identifier == 'moodTag' AND label == %@", "Mood, \(mood)"))
+    }
+    private func moodTag(_ app: XCUIApplication, _ mood: String) -> XCUIElement { moodTags(app, mood).firstMatch }
+
+    // Tag correction (1.0.6): tap the tag on your message, choose Sad, the tag reads Sad. The tap area
+    // is at least 44 points tall. It needs no AI reply, so it passes with or without a working Worker secret.
+    @MainActor
+    func testTappingAMoodTagCorrectsIt() throws {
+        let app = XCUIApplication()
+        app.launch()
+        dismissOnboardingIfPresent(app)
+        startFromAnEmptyChat(app)
+
+        let textView = app.textViews.firstMatch
+        XCTAssertTrue(textView.waitForExistence(timeout: 30), "Chat text editor should exist")
+        textView.tap()
+        textView.typeText("I'm so angry at work")
+        app.buttons["Up"].tap()
+        let anyReply = app.staticTexts.matching(NSPredicate(format: "identifier IN %@", ["chatReply", "chatReplyFailed"]))
+        XCTAssertTrue(anyReply.firstMatch.waitForExistence(timeout: 40), "A reply or an error message should arrive")
+
+        let angry = moodTag(app, "Angry")
+        XCTAssertTrue(angry.waitForExistence(timeout: 5), "The message should be tagged Angry.\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(angry.frame.height, 44, "The tag's tap area should be at least 44 points tall")
+        attach(app, "tag-correction-1-before")
+        angry.tap()
+
+        let sad = app.buttons["Sad"].firstMatch
+        XCTAssertTrue(sad.waitForExistence(timeout: 5), "The menu should list Sad.\n\(app.debugDescription)")
+        attach(app, "tag-correction-2-menu-open")
+        sad.tap()
+
+        XCTAssertTrue(moodTag(app, "Sad").waitForExistence(timeout: 5), "The tag should now read Sad")
+        XCTAssertFalse(moodTag(app, "Angry").exists, "The Angry tag should be gone")
+        attach(app, "tag-correction-3-after")
     }
 
     // The trial anchor moved from UserDefaults to the Keychain and the purchased flag is now

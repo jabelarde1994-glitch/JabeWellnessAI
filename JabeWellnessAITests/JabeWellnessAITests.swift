@@ -1726,6 +1726,39 @@ struct ChatWhileReplyingTests {
         vm.newChat()
         #expect(saved.first?.date == threeDaysAgo.addingTimeInterval(30))
     }
+
+    // Tag correction (1.0.6): the user corrects their message's tag while Jabe is still replying. The
+    // correction must not be overwritten when the reply lands, and the reply must not be lost.
+    @Test func correctingATagWhileJabeIsReplyingKeepsTheCorrectionAndTheReply() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        GatedReplyURLProtocol.prepare(status: 200, body: okBody)
+        let vm = JournalViewModel(draftStore: scratch.store, aiService: gatedService(),
+                                  saveSession: { _ in }, recordCheckIn: {})
+        vm.currentInput = "I'm so angry at work"
+        let sending = Task { await vm.send() }
+        await waitUntilReplying(vm)
+        #expect(vm.isLoading)
+        let sent = vm.messages.first
+        #expect(sent?.mood == .angry)
+
+        vm.correctMood(of: sent?.id ?? UUID(), to: .sad)
+        #expect(vm.messages.first?.mood == .sad)
+        #expect(vm.currentMood == .sad)
+
+        GatedReplyURLProtocol.release()
+        await sending.value
+
+        #expect(vm.messages.count == 2)
+        #expect(vm.messages.first?.id == sent?.id)
+        #expect(vm.messages.first?.mood == .sad, "the reply must not undo the correction")
+        #expect(vm.messages.last?.content == "I'm glad you told me.")
+        #expect(vm.currentMood == .sad)
+        // And both are in the saved open chat.
+        let saved = scratch.store.load()
+        #expect(saved?.messages.first?.mood == .sad)
+        #expect(saved?.messages.count == 2)
+        #expect(saved?.headerMood == .sad)
+    }
 }
 
 // MARK: - Each message gets its own mood tag (1.0.6)
@@ -1968,6 +2001,240 @@ struct ChatOverallMoodTests {
         // And it is written back with the same stored value.
         let again = try JSONDecoder().decode(ChatSession.self, from: JSONEncoder().encode(session))
         #expect(again.dominantMood == .neutral)
+    }
+}
+
+// MARK: - Tap a mood tag to correct it (1.0.6, Joel's decisions 2026-12-27: Option 1, decisions 1-7)
+
+// The detector is keyword-based, so a tag is sometimes wrong. The user can now tap the tag on their own
+// message in the open chat and pick the right mood. Only the open chat (saved History is not edited),
+// only the user's messages, never a crisis message, five moods, nothing learned, nothing sent anywhere.
+// A crisis message is recognised by re-reading its text with the existing SafetyChecker (read-only), so
+// it stays uncorrectable after the app closes and reopens, whatever build saved the open chat.
+@MainActor
+struct MoodTagCorrectionTests {
+
+    private let crisisText = "Good day. I am sad today, due to full of problems, I am thinking to kill myself."
+    private let base = Date(timeIntervalSince1970: 1_800_000_000)
+
+    /// An open chat as send() leaves it: user messages tagged, replies untagged. Restored from the
+    /// scratch store, the way the app opens it at launch.
+    private func openChat(_ scratch: ScratchDefaults, _ user: [(String, MoodType)], header: MoodType) -> JournalViewModel {
+        let messages = user.enumerated().flatMap { index, pair in [
+            ChatMessage(content: pair.0, isUser: true, mood: pair.1, timestamp: base.addingTimeInterval(Double(index) * 60)),
+            ChatMessage(content: "I'm here with you.", isUser: false, mood: nil, timestamp: base.addingTimeInterval(Double(index) * 60 + 5)),
+        ] }
+        scratch.store.save(ChatDraft(messages: messages, headerMood: header))
+        return JournalViewModel(draftStore: scratch.store, saveSession: { _ in }, recordCheckIn: {})
+    }
+
+    private func userMessages(_ vm: JournalViewModel) -> [ChatMessage] { vm.messages.filter(\.isUser) }
+
+    // 1. Only the tag changes: the message keeps its id, text and time, and the others are untouched.
+    @Test func correctingAMessageChangesOnlyItsTag() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I made pancakes", .neutral)], header: .angry)
+        let before = vm.messages
+        let target = before[0]
+
+        #expect(vm.canCorrectMood(of: target))
+        vm.correctMood(of: target.id, to: .sad)
+
+        #expect(vm.messages.count == before.count)
+        #expect(vm.messages[0].id == target.id)
+        #expect(vm.messages[0].content == target.content)
+        #expect(vm.messages[0].timestamp == target.timestamp)
+        #expect(vm.messages[0].isUser)
+        #expect(vm.messages[0].mood == .sad)
+        for (now, was) in zip(vm.messages.dropFirst(), before.dropFirst()) {
+            #expect(now.id == was.id && now.mood == was.mood && now.content == was.content)
+        }
+    }
+
+    // 2. Your latest message: the header follows the correction (and so does the journal shortcut).
+    @Test func correctingYourLatestMessageChangesTheHeader() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I made pancakes", .neutral)], header: .angry)
+        vm.correctMood(of: userMessages(vm)[1].id, to: .happy)
+        #expect(userMessages(vm)[1].mood == .happy)
+        #expect(vm.currentMood == .happy)
+    }
+
+    // 2. An older message: the header is left alone.
+    @Test func correctingAnOlderMessageLeavesTheHeaderAlone() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I feel so anxious", .anxious)], header: .anxious)
+        vm.correctMood(of: userMessages(vm)[0].id, to: .sad)
+        #expect(userMessages(vm)[0].mood == .sad)
+        #expect(vm.currentMood == .anxious)
+    }
+
+    // Picking the mood a message already has does nothing, not even to the header.
+    @Test func pickingTheSameMoodChangesNothing() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I made pancakes", .neutral)], header: .angry)
+        vm.correctMood(of: userMessages(vm)[1].id, to: .neutral)
+        #expect(userMessages(vm).map(\.mood) == [.angry, .neutral])
+        #expect(vm.currentMood == .angry)
+    }
+
+    // 3. Jabe's replies carry no tag and cannot be given one.
+    @Test func aReplyCannotBeTagged() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry)], header: .angry)
+        let reply = vm.messages[1]
+        #expect(!reply.isUser)
+        #expect(!vm.canCorrectMood(of: reply))
+        vm.correctMood(of: reply.id, to: .happy)
+        #expect(vm.messages[1].mood == nil)
+        #expect(vm.currentMood == .angry)
+    }
+
+    // An id that is not in the chat (for example a message cleared a moment ago) changes nothing.
+    @Test func anUnknownMessageChangesNothing() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry)], header: .angry)
+        vm.correctMood(of: UUID(), to: .happy)
+        #expect(userMessages(vm).map(\.mood) == [.angry])
+        #expect(vm.currentMood == .angry)
+    }
+
+    // 4. A crisis message is not a mood data point (Joel, 2026-10-11): no choices are offered, it stays
+    // Neutral, and the header stays as it was. Driven through the real send(), crisis path included.
+    @Test func aCrisisMessageCannotBeCorrected() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = JournalViewModel(draftStore: scratch.store, saveSession: { _ in }, recordCheckIn: {})
+        vm.currentMood = .anxious
+        vm.currentInput = crisisText
+        await vm.send()
+        let crisis = vm.messages[0]
+        #expect(crisis.isUser && crisis.mood == .neutral)
+
+        #expect(!vm.canCorrectMood(of: crisis))
+        vm.correctMood(of: crisis.id, to: .sad)
+        #expect(vm.messages[0].mood == .neutral)
+        #expect(vm.messages[1].mood == nil)
+        #expect(vm.currentMood == .anxious)
+    }
+
+    // 5. "+" after a correction files the chat under the corrected mood: History, the chart and the
+    // Weekly Insight all read that saved overall mood.
+    @Test func savingAfterACorrectionGivesTheCorrectedOverallMood() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        var saved: [ChatSession] = []
+        scratch.store.save(ChatDraft(messages: [
+            ChatMessage(content: "I'm so angry at work", isUser: true, mood: .angry, timestamp: base),
+            ChatMessage(content: "He shouted at me again, I'm furious", isUser: true, mood: .angry, timestamp: base.addingTimeInterval(60)),
+            ChatMessage(content: "I made pancakes", isUser: true, mood: .neutral, timestamp: base.addingTimeInterval(120)),
+        ], headerMood: .angry))
+        let vm = JournalViewModel(draftStore: scratch.store, saveSession: { saved.append($0) }, recordCheckIn: {})
+        #expect(ChatSession(messages: vm.messages).dominantMood == .angry)
+
+        vm.correctMood(of: vm.messages[0].id, to: .happy)
+        vm.correctMood(of: vm.messages[1].id, to: .happy)
+        vm.newChat()
+
+        #expect(saved.first?.messages.map(\.mood) == [.happy, .happy, .neutral])
+        #expect(saved.first?.dominantMood == .happy)
+    }
+
+    // 6. The saved format is unchanged (ChatMessage.mood is now `var`; `let` and `var` save the same way).
+    // A chat saved in the 1.0.5 format still loads, and the new build writes exactly the same field names.
+    // This is what makes a downgrade safe.
+    @Test func theSavedFormatIsUnchanged() throws {
+        let json = #"""
+        {"id":"7F1D2B6E-2C4B-4F0A-9E57-1B2C3D4E5F60","date":788000100,"dominantMood":"Angry","messages":[
+          {"id":"4A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I'm so angry at work","isUser":true,"mood":"Angry","timestamp":788000000},
+          {"id":"5A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I'm here with you.","isUser":false,"timestamp":788000050}]}
+        """#
+        let session = try JSONDecoder().decode(ChatSession.self, from: Data(json.utf8))
+        #expect(session.messages.map(\.mood) == [.angry, nil])
+        #expect(session.dominantMood == .angry)
+
+        var message = ChatMessage(content: "I made pancakes", isUser: true, mood: .angry, timestamp: base)
+        message.mood = .neutral
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any]
+        #expect(Set(object?.keys.map { $0 } ?? []) == ["id", "content", "isUser", "mood", "timestamp"])
+        #expect(object?["mood"] as? String == "Neutral")
+
+        let sessionObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any]
+        #expect(Set(sessionObject?.keys.map { $0 } ?? []) == ["id", "date", "messages", "dominantMood"])
+        let again = try JSONDecoder().decode(ChatSession.self, from: JSONEncoder().encode(session))
+        #expect(again.messages.map(\.id) == session.messages.map(\.id))
+        #expect(again.messages.map(\.mood) == [.angry, nil])
+    }
+
+    // The choices are the five moods, in the journal's order. No "Remove tag" (decision 5).
+    @Test func theChoicesAreTheFiveMoodsInTheJournalsOrder() {
+        #expect(MoodType.choices == [.happy, .neutral, .sad, .anxious, .angry])
+    }
+
+    // A correction is saved with the open chat, so it is still there after the app closes and reopens,
+    // header included.
+    @Test func aCorrectionSurvivesTheAppClosingAndReopening() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let before = openChat(scratch, [("I'm so angry at work", .angry), ("I made pancakes", .neutral)], header: .angry)
+        before.correctMood(of: userMessages(before)[0].id, to: .sad)
+        before.correctMood(of: userMessages(before)[1].id, to: .happy)
+
+        let after = JournalViewModel(draftStore: scratch.store, saveSession: { _ in }, recordCheckIn: {})
+        #expect(after.messages.map(\.id) == before.messages.map(\.id))
+        #expect(userMessages(after).map(\.mood) == [.sad, .happy])
+        #expect(after.currentMood == .happy)
+    }
+
+    // After the app closes and reopens, a crisis message is still recognised and still cannot be
+    // corrected; the user's other messages still can.
+    @Test func aCrisisMessageStaysUncorrectableAfterReopening() async {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [InstantReplyURLProtocol.self]
+        let before = JournalViewModel(draftStore: scratch.store, aiService: AIService(session: URLSession(configuration: cfg)),
+                                      saveSession: { _ in }, recordCheckIn: {})
+        for text in [crisisText, "I've been crying all night"] {
+            before.currentInput = text
+            await before.send()
+        }
+        #expect(userMessages(before).map(\.mood) == [.neutral, .sad])
+
+        let after = JournalViewModel(draftStore: scratch.store, saveSession: { _ in }, recordCheckIn: {})
+        let crisis = userMessages(after)[0], other = userMessages(after)[1]
+        #expect(!after.canCorrectMood(of: crisis))
+        after.correctMood(of: crisis.id, to: .sad)
+        #expect(userMessages(after)[0].mood == .neutral)
+        #expect(after.canCorrectMood(of: other))
+    }
+
+    // An open chat saved by an earlier 1.0.6 build (the format written since 74ce44d, before tag
+    // correction) still loads unchanged, its crisis message is still not correctable, and its other
+    // messages are.
+    @Test func anOpenChatSavedBeforeThisChangeStillLoads() throws {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let json = #"""
+        {"headerMood":"Angry","messages":[
+          {"id":"1A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I'm so angry at work","isUser":true,"mood":"Angry","timestamp":788000000},
+          {"id":"2A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I'm here with you.","isUser":false,"timestamp":788000005},
+          {"id":"3A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"I don’t want to live anymore","isUser":true,"mood":"Neutral","timestamp":788000060},
+          {"id":"4A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9","content":"(crisis response)","isUser":false,"timestamp":788000061}]}
+        """#
+        scratch.defaults.set(Data(json.utf8), forKey: ChatDraftStore.key)
+
+        let vm = JournalViewModel(draftStore: scratch.store, saveSession: { _ in }, recordCheckIn: {})
+        #expect(vm.messages.count == 4)
+        #expect(vm.messages.map(\.mood) == [.angry, nil, .neutral, nil])
+        #expect(vm.currentMood == .angry)
+
+        let crisis = vm.messages[2]
+        #expect(!vm.canCorrectMood(of: crisis))
+        vm.correctMood(of: crisis.id, to: .sad)
+        #expect(vm.messages[2].mood == .neutral)
+
+        // The first message is not the latest one (the crisis message is), so the header stays.
+        #expect(vm.canCorrectMood(of: vm.messages[0]))
+        vm.correctMood(of: vm.messages[0].id, to: .anxious)
+        #expect(vm.messages[0].mood == .anxious)
+        #expect(vm.currentMood == .angry)
+        #expect(scratch.store.load()?.messages[0].mood == .anxious)
     }
 }
 
