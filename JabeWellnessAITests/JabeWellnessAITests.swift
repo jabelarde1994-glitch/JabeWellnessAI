@@ -258,7 +258,7 @@ struct JabeWellnessAITests {
 
     // The Worker being busy or failing during sign-in is not the device (2026-12-28, decision 4).
     @Test func signInServiceErrorsMapToBusyAndServiceCopy() async throws {
-        #expect(AIService.userFacingError(for: SignInServiceError.busy) == AIService.rateLimitedMessage)
+        #expect(AIService.userFacingError(for: SignInServiceError.busy) == AIService.signInBusyMessage)
         #expect(AIService.userFacingError(for: SignInServiceError.unavailable) == AIService.serviceUnavailableMessage)
         for error in [SignInServiceError.busy, .unavailable] {
             let message = AIService.userFacingError(for: error)
@@ -266,6 +266,22 @@ struct JabeWellnessAITests {
             #expect(message != AIService.verificationFailedMessage)
             #expect(!message.lowercased().contains("device"))
         }
+    }
+
+    // Decision 1 (Joel, 2026-12-28): the sign-in limit is per network address, so when sign-in is
+    // the busy step it is almost always other people on the same Wi-Fi. Its sentence must not say
+    // the person sent too much. The chat's own 429 (a per-iPhone limit) keeps its sentence.
+    @Test func aBusySignInDoesNotBlameThePerson() async throws {
+        let message = AIService.signInBusyMessage
+        #expect(message == "I need a moment to breathe. 🌿 Things are busy right now, so please wait about a minute and try again.")
+        #expect(AIService.failureMessages.contains(message), "the UI test must recognise it as a failure")
+        #expect(!message.contains("You've sent"))
+        #expect(message.contains("breathe") && message.contains("minute"))
+        for term in Self.forbiddenInUserCopy {
+            #expect(!message.contains(term), "sign-in busy copy leaks \"\(term)\"")
+        }
+        #expect(AIService.userFacingError(for: 429) == AIService.rateLimitedMessage, "the chat's own 429 is unchanged")
+        #expect(AIService.signInBusyMessage != AIService.rateLimitedMessage)
     }
 
     @Test func attestationErrorsMapToTheVerificationMessage() async throws {
@@ -1150,9 +1166,9 @@ struct WorkerTransportTests {
     @MainActor
     @Test func signInAnswersReachTheChatAsTheRightSentence() async {
         let cases: [(path: String, status: Int, body: String, expected: String)] = [
-            ("/attest/challenge", 429, #"{"error":"rate_limited"}"#, AIService.rateLimitedMessage),
-            ("/token", 429, #"{"error":"rate_limited"}"#, AIService.rateLimitedMessage),
-            ("/attest", 429, #"{"error":"rate_limited"}"#, AIService.rateLimitedMessage),
+            ("/attest/challenge", 429, #"{"error":"rate_limited"}"#, AIService.signInBusyMessage),
+            ("/token", 429, #"{"error":"rate_limited"}"#, AIService.signInBusyMessage),
+            ("/attest", 429, #"{"error":"rate_limited"}"#, AIService.signInBusyMessage),
             ("/attest/challenge", 503, #"{"error":"unavailable"}"#, AIService.serviceUnavailableMessage),
             ("/token", 503, #"{"error":"unavailable"}"#, AIService.serviceUnavailableMessage),
             ("/attest", 503, #"{"error":"unavailable"}"#, AIService.serviceUnavailableMessage),
