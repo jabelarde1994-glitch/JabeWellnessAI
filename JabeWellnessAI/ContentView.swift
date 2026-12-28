@@ -1044,9 +1044,19 @@ final class AIService {
 
     /// Injectable so tests can stub the Worker's responses; the app always uses `.shared`.
     private let session: URLSession
+    /// How long to wait before resending a chat or Weekly Insight whose connection dropped (tests use zero).
+    private let resendPause: Duration
+    private let now: () -> Date
 
-    init(session: URLSession = .shared) {
+    /// A dropped connection is resent only if it failed this quickly. A request that ran longer may
+    /// already have been answered by the AI (one of the requests every install shares each day), and
+    /// resending it would make the person wait the whole time again.
+    static let resendWindow: TimeInterval = 10
+
+    init(session: URLSession = .shared, resendPause: Duration = .seconds(1), now: @escaping () -> Date = Date.init) {
         self.session = session
+        self.resendPause = resendPause
+        self.now = now
     }
 
     private let systemPrompt = """
@@ -1082,6 +1092,15 @@ final class AIService {
     static let offlineMessage =
         "It looks like you're offline. Please check your connection and we'll pick this up. 🌿"
 
+    /// The connection failed, dropped or timed out (also during the device check that comes before
+    /// every chat). Until 1.0.6 the device check's failures all read as verificationFailedMessage.
+    static let connectionMessage =
+        "I'm having trouble connecting right now. Your internet connection may be unsteady, so please check it and try again in a moment. 🌿"
+
+    /// Shown in the Weekly Insight card, not the chat, so it points at the card's own refresh button.
+    static let insightConnectionMessage =
+        "I couldn't connect to write your insight just now. Please check your internet connection, then tap refresh to try again. 🌿"
+
     static let rateLimitedMessage =
         "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
 
@@ -1089,7 +1108,7 @@ final class AIService {
     /// accessibility identifier so the UI test can tell a failure from a real answer without
     /// guessing at wording. Add any new failure sentence here.
     static let failureMessages: Set<String> = [
-        serviceUnavailableMessage, verificationFailedMessage, offlineMessage, rateLimitedMessage
+        serviceUnavailableMessage, verificationFailedMessage, offlineMessage, connectionMessage, rateLimitedMessage
     ]
 
     /// Maps a thrown transport or decoding failure onto the sentence the user actually sees.
@@ -1098,16 +1117,15 @@ final class AIService {
     /// throws whenever the upstream returns 200 with a body shape that no longer matches. Both
     /// land in `JournalViewModel`'s catch and are appended as Jabe speaking, so a raw
     /// `DecodingError` or `URLError` description would otherwise reach a user in a chat bubble.
-    /// Only the offline case is actionable, so only that one gets its own advice.
+    /// Being offline and an unsteady connection are the actionable cases, so they get their own
+    /// advice. The device check passes connection failures through as URLError, so they land here too;
+    /// an AttestationError is only ever a real verification failure.
     static func userFacingError(for error: Error) -> String {
         if error is AttestationError { return verificationFailedMessage }
         if let urlError = error as? URLError {
-            switch urlError.code {
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                return offlineMessage
-            default:
-                return serviceUnavailableMessage
-            }
+            if urlError.isOffline { return offlineMessage }
+            if urlError.isConnectionProblem { return connectionMessage }
+            return serviceUnavailableMessage
         }
         return serviceUnavailableMessage
     }
@@ -1227,6 +1245,13 @@ final class AIService {
     /// presents the dev bypass secret instead (that branch, and the secret, exist in no other build).
     /// Also returns the token it sent (nil on the simulator bypass), so a 401 can drop exactly that one.
     private func authorizedData(for request: URLRequest) async throws -> (Data, URLResponse, String?) {
+        let (request, token) = try await authorized(request)
+        let (data, response) = try await session.data(for: request)
+        return (data, response, token)
+    }
+
+    /// The request with this build's credential added, and the token it carries (see authorizedData).
+    private func authorized(_ request: URLRequest) async throws -> (URLRequest, String?) {
         var request = request
         #if DEBUG && targetEnvironment(simulator)
         request.setValue(Secrets.devBypassSecret, forHTTPHeaderField: "X-Dev-Bypass")
@@ -1235,15 +1260,47 @@ final class AIService {
         let token = try await Self.attestation.validToken()
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         #endif
-        let (data, response) = try await session.data(for: request)
-        return (data, response, token)
+        return (request, token)
     }
 
+    /// Chat and Weekly Insight: the once-only 401 retry, plus at most one resend for the whole message
+    /// when the connection drops. Only the send itself is resent; the device check retries on its own
+    /// (AttestationManager), so a failed check is never repeated here on top of that.
     private func authorizedDataRetryingOnce401(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await Self.retryingOnce401 {
-            try await self.authorizedData(for: request)
+        var resendLeft = true
+        return try await Self.retryingOnce401 {
+            let (authorized, token) = try await self.authorized(request)
+            let (data, response) = try await Self.resendingOnceIfDropped(
+                pause: self.resendPause, now: self.now, resendLeft: &resendLeft
+            ) {
+                try await self.session.data(for: authorized)
+            }
+            return (data, response, token)
         } invalidate: { refused in
             Self.attestation.invalidateToken(refused)
+        }
+    }
+
+    /// Sends again, once, after a short pause, when the connection failed or dropped quickly. A
+    /// timeout is not resent (the person has already waited the full time, and the AI may have
+    /// answered), nor is offline (a second changes nothing), nor any HTTP answer: a 429 must never
+    /// be resent, and a 5xx is an outage a second will not fix. A dropped connection may still have
+    /// reached the AI, so this can cost one extra request from the shared daily allowance: the same
+    /// cost as the person pressing send again, which is what they would otherwise do.
+    static func resendingOnceIfDropped(
+        pause: Duration,
+        now: () -> Date,
+        resendLeft: inout Bool,
+        _ send: () async throws -> (Data, URLResponse)
+    ) async throws -> (Data, URLResponse) {
+        let started = now()
+        do {
+            return try await send()
+        } catch let error as URLError where resendLeft && error.isUnsteadyConnection && error.code != .timedOut
+                                            && now().timeIntervalSince(started) < resendWindow {
+            resendLeft = false
+            try await Task.sleep(for: pause)
+            return try await send()
         }
     }
 
@@ -1294,7 +1351,16 @@ final class AIService {
         req.timeoutInterval = 30
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        guard let (data, resp) = try? await authorizedDataRetryingOnce401(for: req) else { return "" }
+        // A connection failure says so (the card would otherwise fall back to its "tap refresh" prompt
+        // with no word of what happened); any other failure still falls back silently.
+        let data: Data, resp: URLResponse
+        do {
+            (data, resp) = try await authorizedDataRetryingOnce401(for: req)
+        } catch let error as URLError where error.isConnectionProblem {
+            return Self.insightConnectionMessage
+        } catch {
+            return ""
+        }
 
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(GroqResponse.self, from: data)
