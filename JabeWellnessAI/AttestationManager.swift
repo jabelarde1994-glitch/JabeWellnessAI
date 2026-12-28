@@ -18,6 +18,12 @@ protocol AttestationTransport {
 enum AttestationTransportError: Error { case unknownKey, rejected }
 enum AttestationError: Error { case unsupported, rejected, unavailable }
 
+/// The Worker answered a sign-in step, but with neither a token nor a refusal of this device: it was
+/// busy (429) or failing (5xx, a refused fresh challenge, an unreadable reply). Until 1.0.6 these
+/// read "I couldn't verify this device", which sent people looking for a fault in their iPhone
+/// (2026-12-28, decision 4). Never retried: a 429 must not be resent, and a second will not fix a 5xx.
+enum SignInServiceError: Error { case busy, unavailable }
+
 /// How a request that failed on the way to or from the Worker is told apart from a server or device
 /// problem. Until 1.0.6 every sign-in failure read "I couldn't verify this device", so a Wi-Fi that
 /// dropped packets sent people looking for a fault in their iPhone (2026-12-28).
@@ -115,11 +121,18 @@ final class AttestationManager {
                 return try await refreshRetryingOnceOnUnsteadyConnection()
             } catch let error as AttestationError {
                 throw error
+            } catch let error as SignInServiceError {
+                throw error                                         // shown as busy or the service, not the device
+            } catch AttestationTransportError.unknownKey {
+                // Still unknown after the one start-over: the Worker lost a key it had just accepted.
+                throw SignInServiceError.unavailable
             } catch let error as DCError where error.code == .featureUnsupported {
                 unsupportedThisLaunch = true
                 throw AttestationError.unsupported
             } catch let error as URLError where error.isConnectionProblem {
                 throw error                                         // shown as the connection, not the device
+            } catch is URLError {
+                throw SignInServiceError.unavailable                // a reply the phone could not use: the service
             } catch {
                 throw AttestationError.unavailable
             }
@@ -208,10 +221,11 @@ final class AttestationManager {
 }
 
 /// HTTP transport to the Jabe Worker. Only 401 `unknown_key` and 403 `attestation_rejected` /
-/// `assertion_rejected` are definitive; everything else non-200 (including a transient
-/// 403 `bad_challenge`) surfaces as URLError(.badServerResponse) so the manager treats it as
-/// "unavailable". A failed or dropped connection keeps URLSession's own URLError code, which the
-/// manager passes on so the person is told it is the connection.
+/// `assertion_rejected` are about this device's key. A 429 is SignInServiceError.busy (the
+/// Worker's per-network sign-in limit); everything else that is not a token, including a
+/// 403 `bad_challenge` and an unreadable reply, is SignInServiceError.unavailable. A failed or
+/// dropped connection keeps URLSession's own URLError code, which the manager passes on so the
+/// person is told it is the connection.
 struct WorkerTransport: AttestationTransport {
     let baseURL: URL
     let session: URLSession
@@ -233,7 +247,7 @@ struct WorkerTransport: AttestationTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: json)
         let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard let http = resp as? HTTPURLResponse else { throw SignInServiceError.unavailable }
         if http.statusCode == 200 { return data }
         let code = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
         switch (http.statusCode, code) {
@@ -241,21 +255,23 @@ struct WorkerTransport: AttestationTransport {
             throw AttestationTransportError.unknownKey
         case (403, "attestation_rejected"), (403, "assertion_rejected"):
             throw AttestationTransportError.rejected
+        case (429, _):
+            throw SignInServiceError.busy
         default:
-            throw URLError(.badServerResponse)
+            throw SignInServiceError.unavailable
         }
     }
 
     private func object(_ data: Data) throws -> [String: Any] {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw URLError(.cannotParseResponse)
+            throw SignInServiceError.unavailable
         }
         return obj
     }
 
     func challenge() async throws -> String {
         let obj = try object(try await post("attest/challenge", [:]))
-        guard let c = obj["challenge"] as? String else { throw URLError(.cannotParseResponse) }
+        guard let c = obj["challenge"] as? String else { throw SignInServiceError.unavailable }
         return c
     }
 
@@ -265,7 +281,7 @@ struct WorkerTransport: AttestationTransport {
 
     func token(keyId: String, assertion: Data, challenge: String) async throws -> (token: String, expiresIn: Int) {
         let obj = try object(try await post("token", ["keyId": keyId, "assertion": assertion.base64EncodedString(), "challenge": challenge]))
-        guard let t = obj["token"] as? String else { throw URLError(.cannotParseResponse) }
+        guard let t = obj["token"] as? String else { throw SignInServiceError.unavailable }
         return (t, (obj["expiresIn"] as? Int) ?? 900)
     }
 }

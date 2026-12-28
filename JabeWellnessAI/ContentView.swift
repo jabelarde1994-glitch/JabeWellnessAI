@@ -1119,8 +1119,15 @@ final class AIService {
     /// `DecodingError` or `URLError` description would otherwise reach a user in a chat bubble.
     /// Being offline and an unsteady connection are the actionable cases, so they get their own
     /// advice. The device check passes connection failures through as URLError, so they land here too;
-    /// an AttestationError is only ever a real verification failure.
+    /// the Worker being busy or failing during that check arrives as SignInServiceError and reads
+    /// like the same answer from the chat itself; an AttestationError is only ever a real
+    /// verification failure.
     static func userFacingError(for error: Error) -> String {
+        switch error as? SignInServiceError {
+        case .busy:        return rateLimitedMessage
+        case .unavailable: return serviceUnavailableMessage
+        case nil:          break
+        }
         if error is AttestationError { return verificationFailedMessage }
         if let urlError = error as? URLError {
             if urlError.isOffline { return offlineMessage }
