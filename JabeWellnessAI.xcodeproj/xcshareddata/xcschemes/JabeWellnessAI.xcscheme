@@ -74,6 +74,12 @@
             ReferencedContainer = "container:JabeWellnessAI.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <CommandLineArguments>
+         <CommandLineArgument
+            argument = "-breathDetectLog"
+            isEnabled = "NO">
+         </CommandLineArgument>
+      </CommandLineArguments>
       <StoreKitConfigurationFileReference
          identifier = "../../JabeWellnessAI/Storekit.storekit">
       </StoreKitConfigurationFileReference>
