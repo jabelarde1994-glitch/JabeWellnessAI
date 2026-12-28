@@ -185,7 +185,8 @@ struct JabeWellnessAITests {
                     "HTTP \(status) message is not in AIService.failureMessages")
         }
         for code in [URLError.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
-                     .timedOut, .cannotFindHost, .badServerResponse] {
+                     .timedOut, .cannotFindHost, .badServerResponse, .cannotConnectToHost,
+                     .dnsLookupFailed, .secureConnectionFailed, .serverCertificateUntrusted] {
             let message = AIService.userFacingError(for: URLError(code))
             #expect(AIService.failureMessages.contains(message), "URLError \(code) message is not tagged")
         }
@@ -292,6 +293,38 @@ struct JabeWellnessAITests {
                 "offline copy should mention the connection: \(message)")
     }
 
+    // 2026-12-28: an unsteady connection (packets to the Worker dropped) showed "I couldn't verify
+    // this device", which sends the person looking for a problem with their iPhone. Every way a
+    // connection can fail or drop now says it is the connection; the device copy is kept for real
+    // verification failures, and outages keep the service copy.
+    @Test func connectionFailuresSayItIsTheConnection() async throws {
+        for code in [URLError.Code.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                     .dnsLookupFailed, .secureConnectionFailed, .serverCertificateUntrusted,
+                     .serverCertificateHasUnknownRoot, .serverCertificateHasBadDate, .serverCertificateNotYetValid] {
+            #expect(AIService.userFacingError(for: URLError(code)) == AIService.connectionMessage, "\(code)")
+        }
+        for code in [URLError.Code.notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff] {
+            #expect(AIService.userFacingError(for: URLError(code)) == AIService.offlineMessage, "\(code)")
+        }
+        for code in [URLError.Code.badServerResponse, .cannotParseResponse, .badURL] {
+            #expect(AIService.userFacingError(for: URLError(code)) == AIService.serviceUnavailableMessage, "\(code)")
+        }
+    }
+
+    @Test func connectionCopyIsKindSafeAndNotTheDeviceCopy() async throws {
+        for message in [AIService.connectionMessage, AIService.insightConnectionMessage] {
+            #expect(message != AIService.verificationFailedMessage)
+            #expect(message.lowercased().contains("connect"), "should say it is the connection: \(message)")
+            #expect(!message.lowercased().contains("device"), "must not blame the iPhone: \(message)")
+            #expect(message.count > 20 && message.contains("."))
+            for term in Self.forbiddenInUserCopy {
+                #expect(!message.contains(term), "connection copy leaks \"\(term)\": \(message)")
+            }
+        }
+        #expect(AIService.failureMessages.contains(AIService.connectionMessage))
+        #expect(AIService.insightConnectionMessage.contains("refresh"), "the card's own button is how to try again")
+    }
+
     // Server-side outages are the transient case the calm retry copy exists for. They must not
     // surface a raw HTTP status code in a wellness chat bubble.
     @Test func serverErrorsDoNotSurfaceRawStatusCodes() async throws {
@@ -347,13 +380,18 @@ final class FakeAttester: DeviceAttesting {
         if featureUnsupportedAt == .generateKey { throw DCError(.featureUnsupported) }
         generated += 1; return "key-\(generated)"
     }
+    /// Errors attestKey throws, one per call, before it starts succeeding (Apple's server is unreachable).
+    var attestKeyFailures: [Error] = []
+    var assertions = 0
     func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
         if featureUnsupportedAt == .attestKey { throw DCError(.featureUnsupported) }
+        if !attestKeyFailures.isEmpty { throw attestKeyFailures.removeFirst() }
         return Data([1])
     }
     func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
         if featureUnsupportedAt == .generateAssertion { throw DCError(.featureUnsupported) }
         if failAssertionOnce { failAssertionOnce = false; throw DCError(.invalidKey) }
+        assertions += 1
         return Data([2])
     }
 }
@@ -364,19 +402,42 @@ final class FakeTransport: AttestationTransport {
     var tokenToReturn = "tok-1"
     var rejectAttest = false
     var rejectTokenTimes = 0
+    /// Connection failures, one per call, before each step starts answering normally.
+    var challengeFailures: [URLError.Code] = []
+    var tokenFailures: [URLError.Code] = []
+    var attestFailures: [URLError.Code] = []
+    /// The Worker registered the key but its answer to /attest was lost on the way back.
+    var attestRegistersBeforeFailing = false
+    /// The Worker spent the challenge for /token but its answer was lost on the way back.
+    var tokenProcessedBeforeFailing = false
+    /// Every challenge handed to /attest or /token, in order. Like the Worker, a second use is refused.
+    var spentChallenges: [String] = []
     func challenge() async throws -> String {
         challengeCalls += 1
-        try await Task.sleep(nanoseconds: 5_000_000); return "chal"
+        try await Task.sleep(nanoseconds: 5_000_000)
+        if !challengeFailures.isEmpty { throw URLError(challengeFailures.removeFirst()) }
+        return "chal-\(challengeCalls)"
     }
     func attest(keyId: String, attestation: Data, challenge: String) async throws {
         attestCalls += 1
+        guard !spentChallenges.contains(challenge) else { throw URLError(.badServerResponse) }   // bad_challenge
+        spentChallenges.append(challenge)
         if rejectAttest { throw AttestationTransportError.rejected }
+        if !attestFailures.isEmpty {
+            if attestRegistersBeforeFailing { knownKeys.insert(keyId) }
+            throw URLError(attestFailures.removeFirst())
+        }
+        guard !knownKeys.contains(keyId) else { throw AttestationTransportError.rejected }      // never re-registers
         knownKeys.insert(keyId)
     }
     func token(keyId: String, assertion: Data, challenge: String) async throws -> (token: String, expiresIn: Int) {
         tokenCalls += 1
         try await Task.sleep(nanoseconds: 5_000_000)
+        if !tokenFailures.isEmpty && !tokenProcessedBeforeFailing { throw URLError(tokenFailures.removeFirst()) }
         guard knownKeys.contains(keyId) else { throw AttestationTransportError.unknownKey }
+        guard !spentChallenges.contains(challenge) else { throw URLError(.badServerResponse) }   // bad_challenge
+        spentChallenges.append(challenge)
+        if !tokenFailures.isEmpty { throw URLError(tokenFailures.removeFirst()) }   // processed, answer lost
         if rejectTokenTimes > 0 { rejectTokenTimes -= 1; throw AttestationTransportError.rejected }
         return (tokenToReturn, 900)
     }
@@ -636,6 +697,126 @@ struct AttestationManagerTests {
         #expect(y == .unsupported)
         #expect(t.challengeCalls == 1)
     }
+
+    // MARK: A dropped connection is not a device problem (2026-12-28: an unsteady Wi-Fi showed the device message)
+
+    private func signedIn(_ a: FakeAttester, _ t: FakeTransport) async throws -> AttestationManager {
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        _ = try await m.validToken()          // key-1 attested, tok-1 cached
+        m.invalidateToken("tok-1")            // the next call has to sign in again
+        return m
+    }
+
+    private func connectionCode(_ op: () async throws -> String) async -> URLError.Code? {
+        do { _ = try await op(); return nil } catch { return (error as? URLError)?.code }
+    }
+
+    @Test func signInRetriesOnceAfterADroppedConnectionWithAFreshChallenge() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = try await signedIn(a, t)
+        let challengesBefore = t.challengeCalls, assertionsBefore = a.assertions
+        t.tokenFailures = [.networkConnectionLost]
+        t.tokenProcessedBeforeFailing = true          // the Worker spent the challenge, the answer was lost
+        t.tokenToReturn = "tok-2"
+        #expect(try await m.validToken() == "tok-2")
+        #expect(t.challengeCalls - challengesBefore == 2, "the retry asks for a new challenge; a spent one is refused")
+        #expect(a.assertions - assertionsBefore == 2, "the retry signs a new assertion (a higher counter)")
+        #expect(a.generated == 1, "a dropped connection is not a lost key: nothing is re-attested")
+        #expect(t.attestCalls == 1)
+    }
+
+    @Test func eachSteadyConnectionFailureIsRetriedOnce() async throws {
+        for code in [URLError.Code.timedOut, .networkConnectionLost, .cannotConnectToHost,
+                     .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed] {
+            let a = FakeAttester(), t = FakeTransport()
+            let m = try await signedIn(a, t)
+            t.challengeFailures = [code]
+            #expect(try await m.validToken() == "tok-1", "\(code) should get one more try")
+        }
+    }
+
+    @Test func signInGivesUpAfterOneRetryAndSaysItWasTheConnection() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = try await signedIn(a, t)
+        let challengesBefore = t.challengeCalls
+        t.challengeFailures = [.timedOut, .timedOut, .timedOut]
+        #expect(await connectionCode { try await m.validToken() } == .timedOut)
+        #expect(t.challengeCalls - challengesBefore == 2, "one retry, never a loop")
+        #expect(AIService.userFacingError(for: URLError(.timedOut)) == AIService.connectionMessage)
+    }
+
+    // Being offline does not change in a second, and every attempt would only make the person wait.
+    @Test func signInDoesNotRetryWhenThePhoneIsOffline() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = try await signedIn(a, t)
+        let challengesBefore = t.challengeCalls
+        t.challengeFailures = [.notConnectedToInternet, .notConnectedToInternet]
+        #expect(await connectionCode { try await m.validToken() } == .notConnectedToInternet)
+        #expect(t.challengeCalls - challengesBefore == 1)
+    }
+
+    // Worker 5xx, 429 and bad_challenge all arrive as badServerResponse: not the connection, not retried.
+    @Test func aServerRefusalIsNotRetriedAndKeepsItsOldMeaning() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = try await signedIn(a, t)
+        let challengesBefore = t.challengeCalls
+        t.challengeFailures = [.badServerResponse, .badServerResponse]
+        await #expect(throws: AttestationError.unavailable) { _ = try await m.validToken() }
+        #expect(t.challengeCalls - challengesBefore == 1)
+    }
+
+    // The Worker never re-registers a key it already has (it answers attestation_rejected), so a
+    // lost /attest answer must not be followed by /attest for the same key, and attesting a fresh
+    // key would spend another Apple call and Worker writes. The key is kept and /token decides.
+    @Test func aLostAttestAnswerKeepsTheKeyAndTheRetryUsesIt() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        t.attestFailures = [.networkConnectionLost]
+        t.attestRegistersBeforeFailing = true
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        #expect(try await m.validToken() == "tok-1")
+        #expect(a.generated == 1, "no second key")
+        #expect(t.attestCalls == 1, "no second /attest")
+    }
+
+    @Test func anAttestThatNeverArrivedIsRedoneOnceWithANewKey() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        t.attestFailures = [.cannotConnectToHost]     // the Worker never saw it
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        #expect(try await m.validToken() == "tok-1")  // kept key → unknown_key → one fresh attestation
+        #expect(a.generated == 2)
+        #expect(t.attestCalls == 2)
+    }
+
+    @Test func appleUnreachableDuringAttestationIsAConnectionProblem() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        a.attestKeyFailures = [DCError(.serverUnavailable), DCError(.serverUnavailable)]
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        let code = await connectionCode { try await m.validToken() }
+        #expect(code != nil, "Apple's attestation server being unreachable is shown as the connection, not the device")
+        #expect(a.attestKeyFailures.isEmpty, "retried once")
+        #expect(t.attestCalls == 0)
+    }
+
+    @Test func concurrentCallersShareOneRetry() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        let m = try await signedIn(a, t)
+        let challengesBefore = t.challengeCalls
+        t.challengeFailures = [.networkConnectionLost]
+        async let first = m.validToken()
+        async let second = m.validToken()
+        let (x, y) = try await (first, second)
+        #expect(x == "tok-1")
+        #expect(y == "tok-1")
+        #expect(t.challengeCalls - challengesBefore == 2, "one failed attempt and one retry, shared by both")
+    }
+
+    @Test func featureUnsupportedIsStillNotRetried() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        a.featureUnsupportedAt = .attestKey
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        await #expect(throws: AttestationError.unsupported) { _ = try await m.validToken() }
+        #expect(t.challengeCalls == 1)
+    }
 }
 
 // MARK: - WorkerTransport (URLProtocol stub)
@@ -733,7 +914,7 @@ struct WorkerTransportTests {
         #expect(req?.httpMethod == "POST")
         #expect(req?.url?.path == "/attest")
         #expect(req?.value(forHTTPHeaderField: "Content-Type") == "application/json")
-        #expect(req?.timeoutInterval == 30)
+        #expect(req?.timeoutInterval == 15)   // two tries fit in the 30 s one try used to take
         let body = StubURLProtocol.bodies.first ?? Data()
         let obj = try JSONSerialization.jsonObject(with: body) as? [String: String]
         #expect(obj?["keyId"] == "key-1")
@@ -962,10 +1143,14 @@ final class SequenceStubURLProtocol: URLProtocol, @unchecked Sendable {
 struct AIServiceErrorPathTests {
     private let okBody = #"{"choices":[{"message":{"content":"  You're doing well.  "}}]}"#
 
-    private func makeService() -> AIService {
+    private func makeService(now: @escaping () -> Date = Date.init) -> AIService {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [SequenceStubURLProtocol.self]
-        return AIService(session: URLSession(configuration: cfg))
+        return AIService(session: URLSession(configuration: cfg), resendPause: .zero, now: now)
+    }
+
+    private func thrownMessage(_ op: () async throws -> String) async -> String? {
+        do { _ = try await op(); return nil } catch { return AIService.userFacingError(for: error) }
     }
 
     private func sendChat(_ service: AIService) async throws -> String {
@@ -1062,13 +1247,89 @@ struct AIServiceErrorPathTests {
         #expect(SequenceStubURLProtocol.captured.count == 2)
     }
 
-    @Test func insightIsEmptyOnOutageOfflineOrMalformedBody() async {
+    @Test func insightIsEmptyOnOutageOrMalformedBody() async {
         SequenceStubURLProtocol.queue(.http(500, ""))
-        #expect(await insight(makeService()) == "")
-        SequenceStubURLProtocol.queue(.fail(.notConnectedToInternet))
         #expect(await insight(makeService()) == "")
         SequenceStubURLProtocol.queue(.http(200, #"{"unexpected":true}"#))
         #expect(await insight(makeService()) == "")
+    }
+
+    // Until 1.0.6 a dropped connection left the card on "Tap the refresh button…" with no word of
+    // what happened, so tapping again looked pointless.
+    @Test func insightSaysItIsTheConnectionWhenOfflineOrTheConnectionFails() async {
+        SequenceStubURLProtocol.queue(.fail(.notConnectedToInternet))
+        #expect(await insight(makeService()) == AIService.insightConnectionMessage)
+        SequenceStubURLProtocol.queue(.fail(.timedOut))
+        #expect(await insight(makeService()) == AIService.insightConnectionMessage)
+    }
+
+    @Test func insightResendsOnceAfterADroppedConnection() async {
+        SequenceStubURLProtocol.queue(.fail(.networkConnectionLost), .http(200, okBody))
+        #expect(await insight(makeService()) == "You're doing well.")
+        #expect(SequenceStubURLProtocol.captured.count == 2)
+    }
+
+    // MARK: Chat over an unsteady connection (2026-12-28)
+
+    @Test func chatResendsOnceAfterADroppedConnection() async throws {
+        for code in [URLError.Code.networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                     .dnsLookupFailed, .secureConnectionFailed] {
+            SequenceStubURLProtocol.queue(.fail(code), .http(200, okBody))
+            #expect(try await sendChat(makeService()) == "You're doing well.", "\(code)")
+            #expect(SequenceStubURLProtocol.captured.count == 2, "\(code)")
+        }
+    }
+
+    @Test func chatResendsOnlyOnceThenSaysItIsTheConnection() async {
+        SequenceStubURLProtocol.queue(.fail(.networkConnectionLost), .fail(.networkConnectionLost), .http(200, okBody))
+        #expect(await thrownMessage { try await sendChat(makeService()) } == AIService.connectionMessage)
+        #expect(SequenceStubURLProtocol.captured.count == 2, "one resend per message, never a loop")
+    }
+
+    // A timed-out chat may already have been answered by the AI (it costs the shared daily
+    // allowance), and the person has already waited the full minute: say so, do not wait again.
+    @Test func chatDoesNotResendATimeout() async {
+        SequenceStubURLProtocol.queue(.fail(.timedOut), .http(200, okBody))
+        #expect(await thrownMessage { try await sendChat(makeService()) } == AIService.connectionMessage)
+        #expect(SequenceStubURLProtocol.captured.count == 1)
+    }
+
+    @Test func chatDoesNotResendWhenThePhoneIsOffline() async {
+        SequenceStubURLProtocol.queue(.fail(.notConnectedToInternet), .http(200, okBody))
+        #expect(await thrownMessage { try await sendChat(makeService()) } == AIService.offlineMessage)
+        #expect(SequenceStubURLProtocol.captured.count == 1)
+    }
+
+    // A connection that drops after a long wait may have been answered already, and resending
+    // would double the wait: only a quick failure is resent.
+    @Test func chatDoesNotResendAConnectionThatDroppedAfterALongWait() async {
+        var calls = 0
+        let clock: () -> Date = {
+            calls += 1
+            return Date(timeIntervalSince1970: calls == 1 ? 1_000 : 1_000 + AIService.resendWindow + 1)
+        }
+        SequenceStubURLProtocol.queue(.fail(.networkConnectionLost), .http(200, okBody))
+        #expect(await thrownMessage { try await sendChat(makeService(now: clock)) } == AIService.connectionMessage)
+        #expect(SequenceStubURLProtocol.captured.count == 1)
+    }
+
+    @Test func chatDoesNotResendAnHTTPFailure() async throws {
+        for status in [429, 500, 502, 503] {
+            SequenceStubURLProtocol.queue(.http(status, ""), .http(200, okBody))
+            #expect(try await sendChat(makeService()) == AIService.userFacingError(for: status))
+            #expect(SequenceStubURLProtocol.captured.count == 1, "HTTP \(status) must not be resent")
+        }
+    }
+
+    // The 401 retry and the connection resend share one message: at most three sends, ever.
+    @Test func the401RetryAndTheConnectionResendTogetherStayBounded() async throws {
+        SequenceStubURLProtocol.queue(.http(401, ""), .fail(.networkConnectionLost), .http(200, okBody))
+        #expect(try await sendChat(makeService()) == "You're doing well.")
+        #expect(SequenceStubURLProtocol.captured.count == 3)
+
+        SequenceStubURLProtocol.queue(.fail(.networkConnectionLost), .http(401, ""), .fail(.networkConnectionLost), .http(200, okBody))
+        #expect(await thrownMessage { try await sendChat(makeService()) } == AIService.connectionMessage)
+        #expect(SequenceStubURLProtocol.captured.count == 3, "one resend and one 401 retry per message")
     }
 }
 

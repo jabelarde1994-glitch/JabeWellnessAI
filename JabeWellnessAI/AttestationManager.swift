@@ -18,6 +18,32 @@ protocol AttestationTransport {
 enum AttestationTransportError: Error { case unknownKey, rejected }
 enum AttestationError: Error { case unsupported, rejected, unavailable }
 
+/// How a request that failed on the way to or from the Worker is told apart from a server or device
+/// problem. Until 1.0.6 every sign-in failure read "I couldn't verify this device", so a Wi-Fi that
+/// dropped packets sent people looking for a fault in their iPhone (2026-12-28).
+extension URLError {
+    /// The iPhone has no usable internet at all. Waiting a second does not change that, so these are
+    /// never retried; the person is told straight away.
+    nonisolated var isOffline: Bool {
+        [.notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff].contains(code)
+    }
+
+    /// The internet is there, but the connection to the Worker failed, dropped or timed out. A second
+    /// try a moment later often works on an unsteady Wi-Fi or mobile signal.
+    nonisolated var isUnsteadyConnection: Bool {
+        [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+         .dnsLookupFailed, .secureConnectionFailed].contains(code)
+    }
+
+    /// Anything the person should hear about as their connection, including a secure connection the
+    /// network interfered with (a hotel or café Wi-Fi sign-in page). Not retried: a retry meets the
+    /// same network.
+    nonisolated var isConnectionProblem: Bool {
+        isOffline || isUnsteadyConnection || [.serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                                              .serverCertificateHasBadDate, .serverCertificateNotYetValid].contains(code)
+    }
+}
+
 /// Real App Attest. Not available on the simulator or on devices that don't support it.
 struct SystemDeviceAttester: DeviceAttesting {
     private let service = DCAppAttestService.shared
@@ -53,14 +79,18 @@ final class AttestationManager {
     /// stops asking. A new launch tries once more.
     private var unsupportedThisLaunch = false
 
+    private let retryPause: Duration
+
     init(attester: DeviceAttesting,
          transport: AttestationTransport,
          defaults: UserDefaults = .standard,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init,
+         retryPause: Duration = .seconds(1)) {
         self.attester = attester
         self.transport = transport
         self.defaults = defaults
         self.now = now
+        self.retryPause = retryPause
     }
 
     /// Drops the cached token, but only if it is the one the Worker just refused. A 401 can arrive
@@ -82,12 +112,14 @@ final class AttestationManager {
         if let running = inFlight { return try await running.value }
         let task = Task { [self] () throws -> String in
             do {
-                return try await refreshToken(allowReattest: true)
+                return try await refreshRetryingOnceOnUnsteadyConnection()
             } catch let error as AttestationError {
                 throw error
             } catch let error as DCError where error.code == .featureUnsupported {
                 unsupportedThisLaunch = true
                 throw AttestationError.unsupported
+            } catch let error as URLError where error.isConnectionProblem {
+                throw error                                         // shown as the connection, not the device
             } catch {
                 throw AttestationError.unavailable
             }
@@ -95,6 +127,35 @@ final class AttestationManager {
         inFlight = task
         defer { inFlight = nil }
         return try await task.value
+    }
+
+    /// One more try, after a short pause, when the connection failed or dropped. The whole sign-in is
+    /// repeated, never a single step: the Worker spends a challenge on first use and refuses an
+    /// assertion whose counter is not higher than the last, so the retry needs a fresh challenge and a
+    /// fresh assertion. Offline, a server refusal or a device answer is not retried. Runs inside the
+    /// coalesced refresh, so callers waiting on it share this one retry.
+    private func refreshRetryingOnceOnUnsteadyConnection() async throws -> String {
+        do {
+            return try await refreshToken(allowReattest: true)
+        } catch {
+            guard let failure = Self.connectionFailure(error), failure.isUnsteadyConnection else {
+                throw Self.connectionFailure(error) ?? error
+            }
+            try await Task.sleep(for: retryPause)
+            do {
+                return try await refreshToken(allowReattest: true)
+            } catch {
+                throw Self.connectionFailure(error) ?? error
+            }
+        }
+    }
+
+    /// The connection failure behind `error`, if that is what it is. Apple's attestation server being
+    /// unreachable (first use only) is the person's connection too, so it counts as one.
+    private static func connectionFailure(_ error: Error) -> URLError? {
+        if let urlError = error as? URLError, urlError.isConnectionProblem { return urlError }
+        if let dcError = error as? DCError, dcError.code == .serverUnavailable { return URLError(.cannotConnectToHost) }
+        return nil
     }
 
     private func refreshToken(allowReattest: Bool) async throws -> String {
@@ -129,6 +190,13 @@ final class AttestationManager {
             try await transport.attest(keyId: keyId, attestation: attestation, challenge: challenge)
         } catch AttestationTransportError.rejected {
             throw AttestationError.rejected
+        } catch let error as URLError where error.isConnectionProblem {
+            // The Worker may have registered the key before its answer was lost. Sending /attest again
+            // for this key would be refused (the Worker never re-registers a key), and attesting a new
+            // one spends another Apple call and more Worker writes. So the key is kept and the next
+            // /token decides: it works if the Worker has the key, and unknown_key starts over once.
+            defaults.set(keyId, forKey: Self.keyIdDefaultsKey)
+            throw error
         }
         defaults.set(keyId, forKey: Self.keyIdDefaultsKey)
         return keyId
@@ -141,7 +209,9 @@ final class AttestationManager {
 
 /// HTTP transport to the Jabe Worker. Only 401 `unknown_key` and 403 `attestation_rejected` /
 /// `assertion_rejected` are definitive; everything else non-200 (including a transient
-/// 403 `bad_challenge`) surfaces as a plain URLError so the manager treats it as "unavailable".
+/// 403 `bad_challenge`) surfaces as URLError(.badServerResponse) so the manager treats it as
+/// "unavailable". A failed or dropped connection keeps URLSession's own URLError code, which the
+/// manager passes on so the person is told it is the connection.
 struct WorkerTransport: AttestationTransport {
     let baseURL: URL
     let session: URLSession
@@ -156,7 +226,10 @@ struct WorkerTransport: AttestationTransport {
     private func post(_ path: String, _ json: [String: String]) async throws -> Data {
         var req = URLRequest(url: baseURL.appendingPathComponent(path))
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
+        // These answers are tiny and normally take well under a second. 15 s still covers the slow
+        // connects seen on an unsteady Wi-Fi (up to 11 s, 2026-12-28), and with one retry the worst
+        // wait stays about the 30 s a single try used to take.
+        req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: json)
         let (data, resp) = try await session.data(for: req)
