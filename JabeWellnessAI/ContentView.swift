@@ -1104,11 +1104,18 @@ final class AIService {
     static let rateLimitedMessage =
         "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
 
+    /// The device check before every chat was refused as busy. That limit is per network address, so
+    /// it is almost always other people on the same Wi-Fi, not this person sending too much
+    /// (Joel, 2026-12-28, decision 1). The chat's own 429 is per iPhone and keeps rateLimitedMessage.
+    static let signInBusyMessage =
+        "I need a moment to breathe. 🌿 Things are busy right now, so please wait about a minute and try again."
+
     /// Every sentence the app appends in place of an AI reply. ChatBubble tags these with an
     /// accessibility identifier so the UI test can tell a failure from a real answer without
     /// guessing at wording. Add any new failure sentence here.
     static let failureMessages: Set<String> = [
-        serviceUnavailableMessage, verificationFailedMessage, offlineMessage, connectionMessage, rateLimitedMessage
+        serviceUnavailableMessage, verificationFailedMessage, offlineMessage, connectionMessage, rateLimitedMessage,
+        signInBusyMessage
     ]
 
     /// Maps a thrown transport or decoding failure onto the sentence the user actually sees.
@@ -1119,8 +1126,15 @@ final class AIService {
     /// `DecodingError` or `URLError` description would otherwise reach a user in a chat bubble.
     /// Being offline and an unsteady connection are the actionable cases, so they get their own
     /// advice. The device check passes connection failures through as URLError, so they land here too;
-    /// an AttestationError is only ever a real verification failure.
+    /// the Worker being busy or failing during that check arrives as SignInServiceError (busy gets its
+    /// own sentence, failing reads like the chat's own outage); an AttestationError is only ever a real
+    /// verification failure.
     static func userFacingError(for error: Error) -> String {
+        switch error as? SignInServiceError {
+        case .busy:        return signInBusyMessage
+        case .unavailable: return serviceUnavailableMessage
+        case nil:          break
+        }
         if error is AttestationError { return verificationFailedMessage }
         if let urlError = error as? URLError {
             if urlError.isOffline { return offlineMessage }

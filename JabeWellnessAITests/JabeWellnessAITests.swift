@@ -256,6 +256,34 @@ struct JabeWellnessAITests {
         }
     }
 
+    // The Worker being busy or failing during sign-in is not the device (2026-12-28, decision 4).
+    @Test func signInServiceErrorsMapToBusyAndServiceCopy() async throws {
+        #expect(AIService.userFacingError(for: SignInServiceError.busy) == AIService.signInBusyMessage)
+        #expect(AIService.userFacingError(for: SignInServiceError.unavailable) == AIService.serviceUnavailableMessage)
+        for error in [SignInServiceError.busy, .unavailable] {
+            let message = AIService.userFacingError(for: error)
+            #expect(AIService.failureMessages.contains(message), "\(error) message is not tagged as a failure")
+            #expect(message != AIService.verificationFailedMessage)
+            #expect(!message.lowercased().contains("device"))
+        }
+    }
+
+    // Decision 1 (Joel, 2026-12-28): the sign-in limit is per network address, so when sign-in is
+    // the busy step it is almost always other people on the same Wi-Fi. Its sentence must not say
+    // the person sent too much. The chat's own 429 (a per-iPhone limit) keeps its sentence.
+    @Test func aBusySignInDoesNotBlameThePerson() async throws {
+        let message = AIService.signInBusyMessage
+        #expect(message == "I need a moment to breathe. 🌿 Things are busy right now, so please wait about a minute and try again.")
+        #expect(AIService.failureMessages.contains(message), "the UI test must recognise it as a failure")
+        #expect(!message.contains("You've sent"))
+        #expect(message.contains("breathe") && message.contains("minute"))
+        for term in Self.forbiddenInUserCopy {
+            #expect(!message.contains(term), "sign-in busy copy leaks \"\(term)\"")
+        }
+        #expect(AIService.userFacingError(for: 429) == AIService.rateLimitedMessage, "the chat's own 429 is unchanged")
+        #expect(AIService.signInBusyMessage != AIService.rateLimitedMessage)
+    }
+
     @Test func attestationErrorsMapToTheVerificationMessage() async throws {
         for error in [AttestationError.rejected, .unsupported, .unavailable] {
             #expect(AIService.userFacingError(for: error) == AIService.verificationFailedMessage)
@@ -406,6 +434,12 @@ final class FakeTransport: AttestationTransport {
     var challengeFailures: [URLError.Code] = []
     var tokenFailures: [URLError.Code] = []
     var attestFailures: [URLError.Code] = []
+    /// Worker answers that are not a token (429 busy, 5xx, bad_challenge), one per call, as WorkerTransport reports them.
+    var challengeServerErrors: [SignInServiceError] = []
+    var tokenServerErrors: [SignInServiceError] = []
+    var attestServerErrors: [SignInServiceError] = []
+    /// The Worker answers unknown_key every time, even for a key it has just registered.
+    var forgetsEveryKey = false
     /// The Worker registered the key but its answer to /attest was lost on the way back.
     var attestRegistersBeforeFailing = false
     /// The Worker spent the challenge for /token but its answer was lost on the way back.
@@ -416,12 +450,14 @@ final class FakeTransport: AttestationTransport {
         challengeCalls += 1
         try await Task.sleep(nanoseconds: 5_000_000)
         if !challengeFailures.isEmpty { throw URLError(challengeFailures.removeFirst()) }
+        if !challengeServerErrors.isEmpty { throw challengeServerErrors.removeFirst() }
         return "chal-\(challengeCalls)"
     }
     func attest(keyId: String, attestation: Data, challenge: String) async throws {
         attestCalls += 1
-        guard !spentChallenges.contains(challenge) else { throw URLError(.badServerResponse) }   // bad_challenge
+        guard !spentChallenges.contains(challenge) else { throw SignInServiceError.unavailable }   // bad_challenge
         spentChallenges.append(challenge)
+        if !attestServerErrors.isEmpty { throw attestServerErrors.removeFirst() }
         if rejectAttest { throw AttestationTransportError.rejected }
         if !attestFailures.isEmpty {
             if attestRegistersBeforeFailing { knownKeys.insert(keyId) }
@@ -434,8 +470,9 @@ final class FakeTransport: AttestationTransport {
         tokenCalls += 1
         try await Task.sleep(nanoseconds: 5_000_000)
         if !tokenFailures.isEmpty && !tokenProcessedBeforeFailing { throw URLError(tokenFailures.removeFirst()) }
-        guard knownKeys.contains(keyId) else { throw AttestationTransportError.unknownKey }
-        guard !spentChallenges.contains(challenge) else { throw URLError(.badServerResponse) }   // bad_challenge
+        if !tokenServerErrors.isEmpty { throw tokenServerErrors.removeFirst() }
+        guard knownKeys.contains(keyId), !forgetsEveryKey else { throw AttestationTransportError.unknownKey }
+        guard !spentChallenges.contains(challenge) else { throw SignInServiceError.unavailable }   // bad_challenge
         spentChallenges.append(challenge)
         if !tokenFailures.isEmpty { throw URLError(tokenFailures.removeFirst()) }   // processed, answer lost
         if rejectTokenTimes > 0 { rejectTokenTimes -= 1; throw AttestationTransportError.rejected }
@@ -755,14 +792,102 @@ struct AttestationManagerTests {
         #expect(t.challengeCalls - challengesBefore == 1)
     }
 
-    // Worker 5xx, 429 and bad_challenge all arrive as badServerResponse: not the connection, not retried.
-    @Test func aServerRefusalIsNotRetriedAndKeepsItsOldMeaning() async throws {
+    // MARK: The Worker being busy or failing is not a device problem (2026-12-28, decision 4)
+
+    // Until 1.0.6 a Worker 429 or 5xx during sign-in became AttestationError.unavailable, which the
+    // chat shows as "I couldn't verify this device". The Worker's answer now reaches the chat as it
+    // is, and is never retried: a 429 must not be resent, and a second will not fix a 5xx.
+    @Test func aBusySignInStepIsShownAsBusyAndNotRetried() async throws {
+        for step in ["challenge", "token", "attest"] {
+            let a = FakeAttester(), t = FakeTransport()
+            let m: AttestationManager
+            if step == "attest" {
+                m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+                t.attestServerErrors = [.busy, .busy]
+            } else {
+                m = try await signedIn(a, t)
+                if step == "challenge" { t.challengeServerErrors = [.busy, .busy] } else { t.tokenServerErrors = [.busy, .busy] }
+            }
+            let challengesBefore = t.challengeCalls
+            await #expect(throws: SignInServiceError.busy, "\(step)") { _ = try await m.validToken() }
+            #expect(t.challengeCalls - challengesBefore == 1, "\(step): a 429 is never retried")
+        }
+    }
+
+    @Test func aServerFailureDuringSignInIsShownAsTheServiceAndNotRetried() async throws {
+        for step in ["challenge", "token", "attest"] {
+            let a = FakeAttester(), t = FakeTransport()
+            let m: AttestationManager
+            if step == "attest" {
+                m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+                t.attestServerErrors = [.unavailable, .unavailable]
+            } else {
+                m = try await signedIn(a, t)
+                if step == "challenge" { t.challengeServerErrors = [.unavailable, .unavailable] } else { t.tokenServerErrors = [.unavailable, .unavailable] }
+            }
+            let challengesBefore = t.challengeCalls, keysBefore = a.generated
+            await #expect(throws: SignInServiceError.unavailable, "\(step)") { _ = try await m.validToken() }
+            #expect(t.challengeCalls - challengesBefore == 1, "\(step): a 5xx is never retried")
+            #expect(a.generated == keysBefore + (step == "attest" ? 1 : 0), "\(step): a server failure is not a lost key")
+        }
+    }
+
+    // A freshly issued challenge refused as bad_challenge means the Worker's own check failed (its
+    // storage or its signing key), not the iPhone. It reads as the service, the key is kept, and
+    // nothing is re-attested.
+    @Test func aRefusedFreshChallengeIsTheServiceNotTheDevice() async throws {
         let a = FakeAttester(), t = FakeTransport()
         let m = try await signedIn(a, t)
-        let challengesBefore = t.challengeCalls
-        t.challengeFailures = [.badServerResponse, .badServerResponse]
-        await #expect(throws: AttestationError.unavailable) { _ = try await m.validToken() }
-        #expect(t.challengeCalls - challengesBefore == 1)
+        t.spentChallenges.append("chal-\(t.challengeCalls + 1)")   // the Worker refuses the next challenge
+        await #expect(throws: SignInServiceError.unavailable) { _ = try await m.validToken() }
+        #expect(a.generated == 1, "bad_challenge never throws the key away")
+        #expect(t.attestCalls == 1)
+        t.spentChallenges.removeAll()
+        #expect(try await m.validToken() == "tok-1", "the kept key works on the next try")
+    }
+
+    // unknown_key starts over once. If the Worker still does not know the key it has just
+    // registered, that is the Worker's storage, so it reads as the service. Still exactly one start-over.
+    @Test func unknownKeyAfterTheStartOverIsTheServiceNotTheDevice() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        t.forgetsEveryKey = true
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        await #expect(throws: SignInServiceError.unavailable) { _ = try await m.validToken() }
+        #expect(a.generated == 2, "one start-over, never a loop")
+    }
+
+    // Unchanged, pinned so the open question in the log stays visible: after a 5xx on /attest the
+    // key is not kept, so the next try attests a fresh key (the Worker may or may not have stored
+    // the first one; if it did, that record expires on its own).
+    @Test func aServerFailureOnAttestDropsTheKeyAndTheNextTryAttestsAFreshOne() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        t.attestServerErrors = [.unavailable]
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        await #expect(throws: SignInServiceError.unavailable) { _ = try await m.validToken() }
+        #expect(try await m.validToken() == "tok-1")
+        #expect(a.generated == 2)
+        #expect(t.attestCalls == 2)
+    }
+
+    // Any other URLError (URLSession could not read or decode the Worker's reply) is the service too.
+    @Test func anUnusableReplyIsTheServiceAndNotRetried() async throws {
+        for code in [URLError.Code.badServerResponse, .cannotParseResponse, .cannotDecodeContentData, .zeroByteResource] {
+            let a = FakeAttester(), t = FakeTransport()
+            let m = try await signedIn(a, t)
+            let challengesBefore = t.challengeCalls
+            t.challengeFailures = [code, code]
+            await #expect(throws: SignInServiceError.unavailable, "\(code)") { _ = try await m.validToken() }
+            #expect(t.challengeCalls - challengesBefore == 1, "\(code)")
+        }
+    }
+
+    // The real refusals keep the device message.
+    @Test func realRefusalsStillReadAsTheDevice() async throws {
+        let a = FakeAttester(), t = FakeTransport()
+        t.rejectAttest = true
+        let m = AttestationManager(attester: a, transport: t, defaults: makeDefaults(), retryPause: .zero)
+        do { _ = try await m.validToken(); Issue.record("expected a throw") }
+        catch { #expect(AIService.userFacingError(for: error) == AIService.verificationFailedMessage) }
     }
 
     // The Worker never re-registers a key it already has (it answers attestation_rejected), so a
@@ -828,8 +953,12 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var _bodies: [Data] = []
 
     static func respond(_ status: Int, _ body: String) {
+        route { _ in (status, Data(body.utf8)) }
+    }
+    /// Answers each request by its path (for runs through more than one Worker step).
+    static func route(_ handler: @escaping (URLRequest) -> (Int, Data)) {
         lock.lock(); defer { lock.unlock() }
-        _handler = { _ in (status, Data(body.utf8)) }
+        _handler = handler
         _captured = []; _bodies = []
     }
     static var captured: [URLRequest] { lock.lock(); defer { lock.unlock() }; return _captured }
@@ -900,10 +1029,23 @@ struct WorkerTransportTests {
         #expect(c == "abc")
     }
 
-    @Test func challengeMissingFieldThrowsCannotParse() async {
+    private func expectServiceError<T>(_ expected: SignInServiceError, _ label: String = "", _ op: () async throws -> T) async {
+        do {
+            _ = try await op()
+            Issue.record("expected a throw \(label)")
+        } catch let e as SignInServiceError {
+            #expect(e == expected, "\(label)")
+        } catch {
+            Issue.record("expected SignInServiceError \(expected), got \(error) \(label)")
+        }
+    }
+
+    // An unreadable reply is the service, not the device (it was URLError.cannotParseResponse,
+    // which the manager turned into the device message).
+    @Test func challengeMissingFieldIsTheService() async {
         StubURLProtocol.respond(200, #"{"nope":"x"}"#)
         let t = makeTransport()
-        await expectURLError(.cannotParseResponse) { try await t.challenge() }
+        await expectServiceError(.unavailable) { try await t.challenge() }
     }
 
     @Test func attestSendsPathMethodHeadersAndBody() async throws {
@@ -950,10 +1092,12 @@ struct WorkerTransportTests {
         #expect(r.expiresIn == 900)
     }
 
-    @Test func tokenNonJSON200ThrowsCannotParse() async {
-        StubURLProtocol.respond(200, "not json at all")
-        let t = makeTransport()
-        await expectURLError(.cannotParseResponse) { try await tokenCall(t) }
+    @Test func tokenNonJSON200IsTheService() async {
+        for body in ["not json at all", #"{"nope":"x"}"#] {
+            StubURLProtocol.respond(200, body)
+            let t = makeTransport()
+            await expectServiceError(.unavailable, body) { try await tokenCall(t) }
+        }
     }
 
     @Test func unknownKeyMapsToUnknownKey() async {
@@ -984,21 +1128,78 @@ struct WorkerTransportTests {
         }
     }
 
-    @Test func otherFailuresAreBadServerResponse() async {
+    // 2026-12-28 (decision 4): a sign-in 429 or 5xx used to reach the chat as "I couldn't verify
+    // this device". A 429 is now busy; every other answer that is not a token or a real refusal
+    // is the service. Only unknown_key and the two *_rejected answers mean the key itself.
+    @Test func aRateLimitedSignInStepIsBusy() async {
+        for body in [#"{"error":"rate_limited"}"#, "", "garbage"] {
+            StubURLProtocol.respond(429, body)
+            let t = makeTransport()
+            await expectServiceError(.busy, "429 \(body)") { try await tokenCall(t) }
+            StubURLProtocol.respond(429, body)
+            await expectServiceError(.busy, "challenge 429 \(body)") { try await t.challenge() }
+        }
+    }
+
+    @Test func otherFailuresAreTheService() async {
         let cases: [(Int, String)] = [
             (403, #"{"error":"bad_challenge"}"#),
             (401, #"{"error":"something_else"}"#),
             (401, "garbage"),
             (403, "garbage"),
             (400, #"{"error":"bad_request"}"#),
+            (404, #"{"error":"not_found"}"#),
             (413, ""),
-            (429, #"{"error":"rate_limited"}"#),
+            (500, ""),
+            (502, "<html>Bad gateway</html>"),
             (503, #"{"error":"unavailable"}"#),
         ]
         for (status, body) in cases {
             StubURLProtocol.respond(status, body)
             let t = makeTransport()
-            await expectURLError(.badServerResponse) { try await tokenCall(t) }
+            await expectServiceError(.unavailable, "\(status) \(body)") { try await tokenCall(t) }
+        }
+    }
+
+    // End to end, the way a person meets it: the real transport (stubbed answers), the real
+    // manager, and the sentence the chat shows.
+    @MainActor
+    @Test func signInAnswersReachTheChatAsTheRightSentence() async {
+        let cases: [(path: String, status: Int, body: String, expected: String)] = [
+            ("/attest/challenge", 429, #"{"error":"rate_limited"}"#, AIService.signInBusyMessage),
+            ("/token", 429, #"{"error":"rate_limited"}"#, AIService.signInBusyMessage),
+            ("/attest", 429, #"{"error":"rate_limited"}"#, AIService.signInBusyMessage),
+            ("/attest/challenge", 503, #"{"error":"unavailable"}"#, AIService.serviceUnavailableMessage),
+            ("/token", 503, #"{"error":"unavailable"}"#, AIService.serviceUnavailableMessage),
+            ("/attest", 503, #"{"error":"unavailable"}"#, AIService.serviceUnavailableMessage),
+            ("/token", 502, "<html>Bad gateway</html>", AIService.serviceUnavailableMessage),
+            ("/token", 403, #"{"error":"bad_challenge"}"#, AIService.serviceUnavailableMessage),
+            ("/token", 200, "not json", AIService.serviceUnavailableMessage),
+            ("/attest", 403, #"{"error":"attestation_rejected"}"#, AIService.verificationFailedMessage),
+            ("/token", 403, #"{"error":"assertion_rejected"}"#, AIService.verificationFailedMessage),
+        ]
+        for c in cases {
+            StubURLProtocol.route { req in
+                guard req.url?.path == c.path else {
+                    switch req.url?.path {
+                    case "/attest/challenge": return (200, Data(#"{"challenge":"abc"}"#.utf8))
+                    case "/token":            return (200, Data(#"{"token":"tok"}"#.utf8))
+                    default:                  return (200, Data(#"{"ok":true}"#.utf8))
+                    }
+                }
+                return (c.status, Data(c.body.utf8))
+            }
+            let name = "e2e-\(UUID().uuidString)"
+            let d = UserDefaults(suiteName: name) ?? .standard
+            d.removePersistentDomain(forName: name)
+            let m = AttestationManager(attester: FakeAttester(), transport: makeTransport(), defaults: d, retryPause: .zero)
+            var shown: String?
+            do { _ = try await m.validToken() } catch { shown = AIService.userFacingError(for: error) }
+            #expect(shown == c.expected, "\(c.path) \(c.status) \(c.body)")
+            let failingStepCalls = StubURLProtocol.captured.filter { $0.url?.path == c.path }.count
+            if c.expected != AIService.verificationFailedMessage {
+                #expect(failingStepCalls == 1, "\(c.path) \(c.status): not retried")
+            }
         }
     }
 
