@@ -2522,8 +2522,43 @@ struct MoodTagCorrectionTests {
         #expect(vm.currentMood == .happy)
     }
 
-    // 2. An older message: the header is left alone.
-    @Test func correctingAnOlderMessageLeavesTheHeaderAlone() {
+    // 2. The header shows the last feeling in the chat, so correcting the latest message to Neutral goes
+    // back to the feeling before it, not to Neutral.
+    @Test func correctingTheLatestMessageToNeutralShowsTheFeelingBeforeIt() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm sad", .sad), ("I'm so angry", .angry)], header: .angry)
+        vm.correctMood(of: userMessages(vm)[1].id, to: .neutral)
+        #expect(vm.currentMood == .sad)
+        #expect(scratch.store.load()?.headerMood == .sad)
+    }
+
+    // 2. An older message that holds the last feeling moves the header too; otherwise the header would
+    // keep a mood that no message has.
+    @Test func correctingTheLastFeelingMovesTheHeaderEvenWhenNewerMessagesAreNeutral() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I made pancakes", .neutral)], header: .angry)
+        vm.correctMood(of: userMessages(vm)[0].id, to: .sad)
+        #expect(vm.currentMood == .sad)
+    }
+
+    // 2. No feeling left in the chat: Neutral.
+    @Test func correctingTheOnlyFeelingToNeutralMakesTheHeaderNeutral() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I made pancakes", .neutral)], header: .angry)
+        vm.correctMood(of: userMessages(vm)[0].id, to: .neutral)
+        #expect(vm.currentMood == .neutral)
+    }
+
+    // A crisis message never sets the header, even if its saved tag is not Neutral.
+    @Test func aCrisisMessageNeverSetsTheHeaderAfterACorrection() {
+        let scratch = ScratchDefaults(); defer { scratch.remove() }
+        let vm = openChat(scratch, [("I'm so angry at work", .angry), (crisisText, .sad)], header: .angry)
+        vm.correctMood(of: userMessages(vm)[0].id, to: .anxious)
+        #expect(vm.currentMood == .anxious)
+    }
+
+    // 2. An older message with a newer feeling after it: the header stays on the newer feeling.
+    @Test func correctingAnOlderMessageKeepsTheNewerFeelingInTheHeader() {
         let scratch = ScratchDefaults(); defer { scratch.remove() }
         let vm = openChat(scratch, [("I'm so angry at work", .angry), ("I feel so anxious", .anxious)], header: .anxious)
         vm.correctMood(of: userMessages(vm)[0].id, to: .sad)
@@ -2691,11 +2726,12 @@ struct MoodTagCorrectionTests {
         vm.correctMood(of: crisis.id, to: .sad)
         #expect(vm.messages[2].mood == .neutral)
 
-        // The first message is not the latest one (the crisis message is), so the header stays.
+        // The first message holds the only feeling in the chat, so the header follows its correction; the
+        // newer crisis message does not count.
         #expect(vm.canCorrectMood(of: vm.messages[0]))
         vm.correctMood(of: vm.messages[0].id, to: .anxious)
         #expect(vm.messages[0].mood == .anxious)
-        #expect(vm.currentMood == .angry)
+        #expect(vm.currentMood == .anxious)
         #expect(scratch.store.load()?.messages[0].mood == .anxious)
     }
 }

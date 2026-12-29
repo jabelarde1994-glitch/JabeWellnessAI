@@ -1503,15 +1503,14 @@ final class JournalViewModel: ObservableObject {
     }
 
     // Sets the tag the user chose; it is saved with the open chat straight away (messages' didSet).
-    // Correcting the user's latest message also moves the header (and the journal shortcut) to that
-    // mood; correcting an older one leaves the header alone. Choosing the current mood does nothing.
+    // The header (and the journal shortcut) then shows the last feeling left in the chat, the same rule
+    // send() follows, or Neutral if there is none. Choosing the current mood does nothing.
     func correctMood(of id: UUID, to mood: MoodType) {
         guard let index = messages.firstIndex(where: { $0.id == id }),
               canCorrectMood(of: messages[index]),
               messages[index].mood != mood else { return }
-        let isLatest = messages.lastIndex(where: \.isUser) == index
         messages[index].mood = mood
-        if isLatest { currentMood = mood }
+        currentMood = messages.last { canCorrectMood(of: $0) && $0.mood != .neutral }?.mood ?? .neutral
     }
 
     private func saveDraft() {
@@ -1771,6 +1770,7 @@ struct AppHeader: View {
                                 .foregroundColor(newChatDisabled ? Color(.systemGray4) : Color(red: 0.52, green: 0.22, blue: 0.88))
                         }
                         .disabled(newChatDisabled)
+                        .accessibilityLabel("New chat")
                         .animation(.easeInOut(duration: 0.2), value: newChatDisabled)
                     }
 

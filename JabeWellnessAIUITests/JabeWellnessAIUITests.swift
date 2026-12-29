@@ -38,7 +38,7 @@ final class JabeWellnessAIUITests: XCTestCase {
     // so a test that counts reply bubbles starts from an empty chat (the chat list only loads the
     // bubbles near the screen, so a long restored chat made those counts unreliable).
     private func startFromAnEmptyChat(_ app: XCUIApplication) {
-        let plus = app.buttons["Comment"]
+        let plus = app.buttons["New chat"]
         if plus.waitForExistence(timeout: 30) { plus.tap() }
     }
 
@@ -54,7 +54,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         textView.tap()
         textView.typeText("I'm feeling really anxious about my job interview tomorrow")
 
-        // SF Symbol "arrow.up" / "plus.bubble" get default accessibility labels "Up" / "Comment"
+        // SF Symbol "arrow.up" gets the default accessibility label "Up"; the "+" button is labelled "New chat"
         // History: this test passed while chat was returning HTTP 401, twice. First it waited on
         // staticTexts["Jabe"] (the nav header, always on screen). Then it accepted any text of 60+
         // characters that lacked three old failure phrases, and the current failure messages
@@ -81,7 +81,7 @@ final class JabeWellnessAIUITests: XCTestCase {
             + "check SecretsStore.swift matches the Worker's DEV_BYPASS_SECRET.")
         XCTAssertGreaterThan(replies.count, 0, "A genuine AI reply should be on screen")
 
-        app.buttons["Comment"].tap()
+        app.buttons["New chat"].tap()
 
         app.tabBars.buttons["Insights"].tap()
         app.tabBars.buttons["Exercises"].tap()
@@ -103,7 +103,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         textView.typeText("Just checking in, feeling okay today")
         app.buttons["Up"].tap()
         XCTAssertTrue(app.staticTexts["Jabe"].firstMatch.waitForExistence(timeout: 20), "AI reply bubble should appear")
-        app.buttons["Comment"].tap()
+        app.buttons["New chat"].tap()
 
         app.tabBars.buttons["Insights"].tap()
         let historyRow = app.staticTexts["Chat History"].firstMatch
@@ -135,7 +135,7 @@ final class JabeWellnessAIUITests: XCTestCase {
 
         // "+" is disabled while Jabe is replying. Its state and the screenshot are read first, then the
         // replies are counted: if none has arrived yet, both were taken while Jabe was still replying.
-        let plus = app.buttons["Comment"]
+        let plus = app.buttons["New chat"]
         let anyReply = app.staticTexts.matching(NSPredicate(format: "identifier IN %@", ["chatReply", "chatReplyFailed"]))
         let plusEnabledWhileReplying = plus.isEnabled
         attach(app, "open-chat-0-plus-while-replying")
@@ -160,7 +160,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: onScreen, object: app.staticTexts[text])], timeout: 10)
         attach(app, "open-chat-2-restored-after-relaunch")
 
-        app.buttons["Comment"].tap()
+        app.buttons["New chat"].tap()
         XCTAssertFalse(app.staticTexts[text].waitForExistence(timeout: 2), "\"+\" should empty the chat")
         attach(app, "open-chat-3-after-plus")
 
