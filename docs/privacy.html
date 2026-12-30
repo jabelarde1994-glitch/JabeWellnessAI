@@ -142,7 +142,7 @@
     <p class="updated">Last Updated: December 2026</p>
 
     <div class="summary-box">
-      <strong>The short version:</strong> Jabe has no account system and collects no personal data about you. Your journal entries never leave your device. The messages you send in chat are relayed through Jabe's secure relay (a Cloudflare Worker) to the Groq AI service to generate a reply &mdash; that, plus mood labels if you request a Weekly Insight, is everything that leaves your phone. The relay does not store your messages. We do not track you, sell your data, or require an account.
+      <strong>The short version:</strong> Jabe has no account system and collects no personal data about you. Your journal entries never leave your device. The messages you send in chat are relayed through Jabe's secure relay (a Cloudflare Worker) to the Groq AI service to generate a reply &mdash; that, plus mood labels if you request a Weekly Insight, and a TikTok sign-in if you choose to connect TikTok, is everything that leaves your phone. The relay does not store your messages. We do not track you, sell your data, or require an account.
     </div>
 
     <h2>Overview</h2>
@@ -151,7 +151,7 @@
     <h2>Information We Do Not Collect</h2>
     <p>Jabe never collects, receives, or stores:</p>
     <ul>
-      <li>Your name, email address, or any account information</li>
+      <li>Your name, email address, or any account information (the one exception is your TikTok display name, if you choose to connect TikTok)</li>
       <li>Your location</li>
       <li>Your Apple advertising identifier or any identifier that names you</li>
       <li>Advertising or tracking identifiers</li>
@@ -170,10 +170,11 @@
     <p>Uninstalling the app permanently deletes all of this data.</p>
 
     <h2>What Leaves Your Device</h2>
-    <p>Two things, both only in direct response to something you do:</p>
+    <p>Three things, all only in direct response to something you do:</p>
     <ul>
       <li><strong>Chat messages you send.</strong> The text goes to the Groq API to generate a reply, as described below. Your saved chat <em>history</em> stays on the device; only the conversation you are actively having is sent.</li>
       <li><strong>Mood labels and their dates</strong>, if you tap to generate a Weekly Insight. Never the text behind them.</li>
+      <li><strong>A TikTok sign-in</strong>, if you choose to connect TikTok. You sign in on TikTok's own page, and Jabe's relay asks TikTok for your display name so the app can show it.</li>
     </ul>
 
     <h2>AI Conversations (Groq API)</h2>
@@ -220,6 +221,11 @@
           <td data-label="Service">Cloudflare Workers</td>
           <td data-label="Purpose">Relay that forwards chat requests; processes request metadata such as IP address as the hosting provider</td>
           <td data-label="Privacy Policy"><a href="https://www.cloudflare.com/privacypolicy/" target="_blank">cloudflare.com/privacypolicy</a></td>
+        </tr>
+        <tr>
+          <td data-label="Service">TikTok Login Kit</td>
+          <td data-label="Purpose">Optional: shows your TikTok display name in Settings</td>
+          <td data-label="Privacy Policy"><a href="https://www.tiktok.com/legal/privacy-policy" target="_blank">tiktok.com/legal/privacy-policy</a></td>
         </tr>
         <tr>
           <td data-label="Service">Apple SFSpeechRecognizer</td>
