@@ -1101,6 +1101,20 @@ final class AIService {
     static let insightConnectionMessage =
         "I couldn't connect to write your insight just now. Please check your internet connection, then tap refresh to try again. 🌿"
 
+    /// Shown in the Weekly Insight card when the insight could not be written for any reason other
+    /// than the connection: a busy or failing service, a refused device check, or a reply with no
+    /// text (gpt-oss can spend its whole allowance thinking; 1.0.6 (11), 2026-12-30). Until then the
+    /// card went silently back to its "Generate Insight" prompt. "Wait a moment" covers a busy service.
+    static let insightFailedMessage =
+        "I couldn't write your insight just now. Please wait a moment, then tap refresh to try again. 🌿"
+
+    /// Weekly Insight's sentence for a thrown failure: the connection one for a connection problem,
+    /// insightFailedMessage for anything else (the device check, an unreadable answer).
+    static func insightFailure(for error: Error) -> String {
+        if let urlError = error as? URLError, urlError.isConnectionProblem { return insightConnectionMessage }
+        return insightFailedMessage
+    }
+
     static let rateLimitedMessage =
         "I need a moment to breathe. 🌿 You've sent a lot of messages quickly — please wait about a minute and try again."
 
@@ -1357,7 +1371,7 @@ final class AIService {
             "max_tokens":  130
         ]
 
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return "" }
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return Self.insightFailedMessage }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1365,22 +1379,25 @@ final class AIService {
         req.timeoutInterval = 30
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        // A connection failure says so (the card would otherwise fall back to its "tap refresh" prompt
-        // with no word of what happened); any other failure still falls back silently.
+        // Every failure says so on the card, which would otherwise fall back to its "tap refresh" prompt
+        // with no word of what happened: the connection has its own sentence, anything else (a busy or
+        // failing service, the device check, a reply with no text) is insightFailedMessage.
         let data: Data, resp: URLResponse
         do {
             (data, resp) = try await authorizedDataRetryingOnce401(for: req)
-        } catch let error as URLError where error.isConnectionProblem {
-            return Self.insightConnectionMessage
         } catch {
-            return ""
+            return Self.insightFailure(for: error)
         }
 
+        // Null or missing content fails decoding; an empty or blank one is what a reasoning model sends
+        // when it thinks up its whole allowance. Both are a failure, never a blank card.
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
-              let decoded = try? JSONDecoder().decode(GroqResponse.self, from: data)
-        else { return "" }
+              let decoded = try? JSONDecoder().decode(GroqResponse.self, from: data),
+              let text = decoded.choices.first?.message.content.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty
+        else { return Self.insightFailedMessage }
 
-        return decoded.choices.first?.message.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return text
     }
 }
 
