@@ -353,6 +353,22 @@ struct JabeWellnessAITests {
         #expect(AIService.insightConnectionMessage.contains("refresh"), "the card's own button is how to try again")
     }
 
+    // 1.0.6 (11): Weekly Insight came back with no text and the card silently went back to its
+    // "Generate Insight" prompt, so tapping again looked pointless. Any failure that is not the
+    // connection now says so on the card, in the same voice as the connection sentence.
+    @Test func insightFailedCopyIsKindSafeAndPointsAtRefresh() {
+        let message = AIService.insightFailedMessage
+        #expect(message.contains("refresh"), "the card's own button is how to try again")
+        #expect(message.lowercased().contains("insight"))
+        #expect(message != AIService.insightConnectionMessage)
+        #expect(!message.lowercased().contains("connect"), "not a connection problem, so it must not send them to their Wi-Fi")
+        #expect(!message.lowercased().contains("device"), "must not blame the iPhone")
+        #expect(message.hasSuffix("🌿"))
+        for term in Self.forbiddenInUserCopy {
+            #expect(!message.contains(term), "insight copy leaks \"\(term)\": \(message)")
+        }
+    }
+
     // Server-side outages are the transient case the calm retry copy exists for. They must not
     // surface a raw HTTP status code in a wellness chat bubble.
     @Test func serverErrorsDoNotSurfaceRawStatusCodes() async throws {
@@ -1433,7 +1449,7 @@ struct AIServiceErrorPathTests {
         #expect(msgs.last?["content"]?.hasSuffix("#199") == true, "the newest message is always sent")
     }
 
-    // MARK: Weekly Insight — fails silently to "" so the card can fall back
+    // MARK: Weekly Insight — a failure says so on the card (insightFailedMessage, or the connection one)
 
     @Test func insightRetriesOnceAfter401AndReturnsTheText() async {
         SequenceStubURLProtocol.queue(.http(401, ""), .http(200, okBody))
@@ -1442,17 +1458,63 @@ struct AIServiceErrorPathTests {
         #expect(SequenceStubURLProtocol.captured.allSatisfy { $0.url?.path == "/insight" })
     }
 
-    @Test func insightIsEmptyWhenTheRetryIsAlsoRefused() async {
+    @Test func insightSaysItFailedWhenTheRetryIsAlsoRefused() async {
         SequenceStubURLProtocol.queue(.http(401, ""), .http(401, ""))
-        #expect(await insight(makeService()) == "")
+        #expect(await insight(makeService()) == AIService.insightFailedMessage)
         #expect(SequenceStubURLProtocol.captured.count == 2)
     }
 
-    @Test func insightIsEmptyOnOutageOrMalformedBody() async {
-        SequenceStubURLProtocol.queue(.http(500, ""))
-        #expect(await insight(makeService()) == "")
-        SequenceStubURLProtocol.queue(.http(200, #"{"unexpected":true}"#))
-        #expect(await insight(makeService()) == "")
+    @Test func insightSaysItFailedOnAnyServerAnswer() async {
+        for status in [400, 413, 429, 500, 502, 503] {
+            SequenceStubURLProtocol.queue(.http(status, #"{"error":"x"}"#))
+            #expect(await insight(makeService()) == AIService.insightFailedMessage, "\(status)")
+            #expect(SequenceStubURLProtocol.captured.count == 1, "never resent: \(status)")
+        }
+    }
+
+    // A reasoning model can use its whole allowance thinking and answer 200 with no text: the
+    // content empty, blank, null or missing (the 1.0.6 (11) failure). None of these may crash or
+    // leave the card silent.
+    @Test func insightSaysItFailedWhenTheReplyHasNoText() async {
+        let noText = [
+            #"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#,
+            #"{"choices":[{"message":{"content":"  \n "}}]}"#,
+            #"{"choices":[{"message":{"content":null,"reasoning":"thinking"},"finish_reason":"length"}]}"#,
+            #"{"choices":[{"message":{"role":"assistant"}}]}"#,
+            #"{"choices":[]}"#,
+            #"{"unexpected":true}"#,
+            "not json",
+        ]
+        for body in noText {
+            SequenceStubURLProtocol.queue(.http(200, body))
+            #expect(await insight(makeService()) == AIService.insightFailedMessage, "\(body)")
+        }
+    }
+
+    // The device check before the request fails with these on a real iPhone (the simulator uses the
+    // bypass, so they are tested through the mapping the service uses).
+    @Test func insightFailureMapsSignInErrorsToTheFailedCopyAndConnectionToTheConnectionCopy() {
+        let failed: [Error] = [AttestationError.unsupported, AttestationError.rejected, AttestationError.unavailable,
+                               SignInServiceError.busy, SignInServiceError.unavailable,
+                               URLError(.badServerResponse), URLError(.cannotParseResponse), CancellationError()]
+        for error in failed {
+            #expect(AIService.insightFailure(for: error) == AIService.insightFailedMessage, "\(error)")
+        }
+        for code in [URLError.Code.notConnectedToInternet, .timedOut, .networkConnectionLost, .cannotConnectToHost] {
+            #expect(AIService.insightFailure(for: URLError(code)) == AIService.insightConnectionMessage, "\(code)")
+        }
+    }
+
+    // Chat keeps its own behaviour: a reply with null content still throws and reads as the outage
+    // sentence (the Weekly Insight change must not touch chat).
+    @Test func chatNullContentStillThrowsAndMapsToServiceCopy() async {
+        SequenceStubURLProtocol.queue(.http(200, #"{"choices":[{"message":{"content":null}}]}"#))
+        do {
+            _ = try await sendChat(makeService())
+            Issue.record("expected a throw")
+        } catch {
+            #expect(AIService.userFacingError(for: error) == AIService.serviceUnavailableMessage)
+        }
     }
 
     // Until 1.0.6 a dropped connection left the card on "Tap the refresh button…" with no word of
