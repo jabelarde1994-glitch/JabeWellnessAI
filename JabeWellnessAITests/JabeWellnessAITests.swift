@@ -7026,6 +7026,58 @@ struct BreathAudioPathTests {
     }
 }
 
+// MARK: - Seven more breathing runs: six coach-off from 2026-12-13 00:01-00:21 and Joel's 2026-12-17 07:56 retest
+// Joel breathing in all seven. Six coach OFF (Natural, Standard, Slower; AirPods or speaker; fan in or off); the seventh
+// is his 2026-12-17 iPhone retest (Standard, coach ON, AirPods for the sound, iPhone microphone; the phone showed 4 of 4,
+// counted). The replay must give back exactly what the phone wrote in its `phase` and `end` rows. Analysis:
+// docs/agent-logs/2026-12-17-six-unread-breath-runs.md (question 4) and docs/agent-logs/2026-12-17-seven-breath-run-fixtures.md.
+
+@MainActor
+struct SevenBreathRunsTests {
+    typealias Row = BreathDetectFixtures.Row
+
+    /// Each run with the phone's `phase` rows (heard, detected) and its `end` row (nil: no end row, he ended it early).
+    static let runs: [(name: String, rows: [Row], pace: BreathingPace, values: Int, coachValues: Int,
+                       heard: [Bool], detected: [Bool], counted: Bool?)] = [
+        ("000015 Natural, fan in", BreathDetectFixtures.breathingNaturalAirPodsOff000015, .natural, 260, 0,
+         [true, true], [true, true], nil),
+        ("001655 AirPods fan off", BreathDetectFixtures.breathingAirPodsFanOffStandard, .standard, 278, 0,
+         [true, true, true, true], [true, true, true, true], true),
+        ("001738 AirPods fan off", BreathDetectFixtures.breathingAirPodsFanOffSlower, .slower, 198, 0,
+         [true, true], [true, true], true),
+        ("001817 AirPods fan off", BreathDetectFixtures.breathingAirPodsFanOffNatural, .natural, 440, 0,
+         [true, true, true, true], [true, true, false, true], nil),
+        ("001912 speaker fan off", BreathDetectFixtures.breathingSpeakerFanOffStandard, .standard, 280, 0,
+         [true, true, true, true], [true, true, true, true], true),
+        ("002117 speaker fan off", BreathDetectFixtures.breathingSpeakerFanOffNatural, .natural, 164, 0,
+         [true], [true], nil),
+        ("075622 AirPods coach on", BreathDetectFixtures.breathingAirPodsCoachOnStandard, .standard, 288, 103,
+         [true, true, true, true], [true, true, true, true], true),
+    ]
+
+    @Test func joelsSevenBreathingRunsReplayAsOnThePhone() {
+        for run in Self.runs {
+            #expect(run.rows.count == run.values, "\(run.name)")
+            #expect(run.rows.filter(\.coachIgnored).count == run.coachValues, "\(run.name): coach values")
+            #expect(run.rows.allSatisfy { $0.hiss > 0 }, "\(run.name): hiss on every value")
+            let judged = BreathDetectFixtureTests.judge(run.rows, pace: run.pace)
+            #expect(judged.map(\.heard) == run.heard, "\(run.name): \(judged.map(\.heard))")
+            #expect(judged.map(\.detected) == run.detected, "\(run.name): \(judged.map(\.detected))")
+            guard let counted = run.counted else { continue }   // no end row: the replay would run on to the timer
+            let defaults = BreathDetectFixtureTests.defaults()
+            // The coach's stretches (075622) are replayed as the phone logged them: the model ignores those values.
+            let (model, lit) = BreathDetectFixtureTests.run(run.rows, pace: run.pace, defaults: defaults)
+            #expect(model.status == .finished, "\(run.name)")
+            #expect(model.heardPhases == run.heard.filter { $0 }.count, "\(run.name): \(model.heardPhases)")
+            #expect(model.phasesWithBreathing == run.detected.filter { $0 }.count,
+                    "\(run.name): \(model.phasesWithBreathing)")
+            #expect(model.sessionCounted == counted, "\(run.name)")
+            #expect(BreathingStreak.load(from: defaults).current == (counted ? 1 : 0), "\(run.name)")
+            #expect(lit.isEmpty == !run.detected.contains(true), "\(run.name): the sign lit at \(lit)")
+        }
+    }
+}
+
 // MARK: - Paced Breathing fixes, revision 2 (Joel, 2026-12-11)
 
 @MainActor
