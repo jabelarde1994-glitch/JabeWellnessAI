@@ -496,7 +496,7 @@ final class JabeWellnessAIUITests: XCTestCase {
         let proceed = app.buttons["breathingMicContinue"]
         if proceed.waitForExistence(timeout: 3) {
             proceed.tap()
-            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"].firstMatch
             if allow.waitForExistence(timeout: 5) { allow.tap() }
         }
         app.buttons["breathingStart"].tap()
